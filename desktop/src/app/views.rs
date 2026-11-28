@@ -2901,7 +2901,7 @@ impl Desktop {
     /// 设置页「关于」分区：logo、名称、版本和一句说明，下面是组成、运行平台和配置库位置。
     /// 版本是这个桌面端编译时的版本；后台状态里没有版本号，这里不显示正在运行的后台版本。
     fn about_page(&self) -> SettingPage {
-        const SUMMARY: &str = "接管选定的 WSL2 发行版新建的出站连接，每个环境用自己的住宅代理：命中直连规则的直接出网，其余经宿主 SOCKS5 和住宅代理两跳出网；其他发行版和 Windows 本身的网络不变。可以同时接管多个环境。";
+        const SUMMARY: &str = "接管选定的 WSL2 发行版新建的出站连接：白名单 TCP 直连，其余经宿主 SOCKS5 和住宅代理两跳出网，任何一跳失败都不会偷偷直连。每个环境用自己的住宅代理，可以同时接管多个环境；其他发行版和 Windows 本身的网络不变。";
         let version = env!("CARGO_PKG_VERSION");
         let profile_path: SharedString = self
             .profile_path
@@ -2951,6 +2951,10 @@ impl Desktop {
         SettingPage::new("关于").resettable(false).group(
             SettingGroup::new()
                 .item(header)
+                .item(value_item(
+                    "按环境",
+                    "住宅代理按环境保存在配置库里，Windows 入口端口由程序分配；新建环境可以指定主机名，写进 /etc/wsl.conf",
+                ))
                 .item(value_item(
                     "组成",
                     "桌面端 wsl-proxy-desktop.exe 和后台 wsl-proxyctl.exe，需同一版本、放在同一目录",

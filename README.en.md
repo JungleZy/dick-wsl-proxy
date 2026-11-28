@@ -2,7 +2,7 @@
 
 # dick-wsl-proxy
 
-**Takes over the outbound traffic of one WSL2 distribution: allowlisted TCP goes direct, everything else goes through a two-hop chain (host proxy → residential SOCKS5), and a failed hop never silently falls back to a direct connection.**
+**Takes over the outbound traffic of the WSL2 distributions you choose: allowlisted TCP goes direct, everything else goes through a two-hop chain (host proxy → residential SOCKS5), and a failed hop never silently falls back to a direct connection.**
 
 Windows desktop app `wsl-proxy-desktop` · controller and CLI `wsl-proxyctl`
 
@@ -39,7 +39,7 @@ dick-wsl-proxy takes over only the distribution you choose, from the Windows sid
 - It changes neither the Windows system proxy nor WSL's shared `resolv.conf` or `.wslconfig`, and installs no proxy software or listener inside WSL.
 - When something breaks, traffic is blocked rather than allowed to bypass the proxy. The original network path comes back only when you explicitly stop the takeover.
 
-It is not a general-purpose VPN: it handles the WSL2 distributions you choose, and the backend has been validated only in WSL2 NAT networking mode. Several distributions can be taken over at once, each with its own residential proxy and Windows ingress port and its rules in its own nft tables, without affecting each other; at most one of them may run Docker (they share one network stack, so `docker0` would clash).
+It is not a general-purpose VPN: it handles the WSL2 distributions you choose, and the backend has been validated only in WSL2 NAT networking mode. Several distributions can be taken over at once, each with its own residential proxy (the app assigns the Windows ingress port) and its rules in its own nft tables, without affecting each other; at most one of them may run Docker (they share one network stack, so `docker0` would clash).
 
 ## Features
 
@@ -52,7 +52,7 @@ It is not a general-purpose VPN: it handles the WSL2 distributions you choose, a
 - **IPv6**: taken over when the target has global IPv6; otherwise the target's external IPv6 is blocked.
 - **Docker containers**: traffic from Docker bridge networks in the target is proxied too.
 - **Timezone follows the exit**: the target's timezone is set to the residential exit's timezone so that the timezone and IP agree.
-- **Desktop app**: a home page that monitors protection and traffic; distribution management (create, edit, back up, delete, change timezone); rules, connection records, run log and settings; a tray icon.
+- **Desktop app**: the home page lists every environment as a card that starts, stops and restores its takeover directly, above the traffic chart and event timeline; the Environments page manages distributions (the create form has a hostname field, plus components, timezone, backup and delete) and their residential proxies, with a read-only detail that can test the proxy; rules, connection records, run log and settings; a tray icon.
 - **Crash recovery**: takeover state is written to recovery records. If the controller crashes, a separate holder process keeps the port and the rules keep blocking; `status` and `stop` restore explicitly.
 
 ## How it works
@@ -116,7 +116,7 @@ The residential server, username and password are kept in `desktop.sqlite` next 
 **6. Process exit does not mean the network is restored.**
 Closing the window, killing a process or a controller crash does not restore direct routing; the rules keep blocking. You must stop explicitly; see [Stopping and recovery](#stopping-and-recovery).
 
-The exception is a restart of the target or of WSL: after the target restarts on its own, shuts down when idle, or after `wsl --shutdown`, this takeover's rules no longer apply and the target's new connections go direct. The check that runs about every 30 seconds then puts drop-only rules in the target (every new connection its own processes start, except to loopback, is dropped), and the overview says the target is blocked. The block also drops what the target's Docker networks seen during the takeover forward; a network never seen during the takeover is not covered. Until that check, up to about 30 seconds, connections go direct. Without a running backend, the process holding the ingress ports does the same; once you reconnect, the backend does it.
+The exception is a restart of the target or of WSL: after the target restarts on its own, shuts down when idle, or after `wsl --shutdown`, this takeover's rules no longer apply and the target's new connections go direct. The check that runs about every 30 seconds then puts drop-only rules in the target (every new connection its own processes start, except to loopback, is dropped), and the environment is marked as needing recovery; click **Restore** to go direct. The block also drops what the target's Docker networks seen during the takeover forward; a network never seen during the takeover is not covered. Until that check, up to about 30 seconds, connections go direct. Without a running backend, the process holding the ingress ports does the same; once you reconnect, the backend does it.
 
 **7. Isolation has been measured on one kernel only.**
 "Other distributions are unaffected" was measured only on WSL kernel 6.18.58.1. A target whose kernel is older or cannot be read is refused by the preflight until WSL is updated. Whether an update gets past this floor has not been tested.
@@ -200,20 +200,19 @@ Keep `wsl-proxy-desktop.exe` and the matching version of `wsl-proxyctl.exe` in t
 
 1. **Settings**: under **Network and DNS**, check the host SOCKS5 address, adjust DNS if needed, and click **Save settings**. A fresh install must save once before any takeover can start.
 2. **Rules**: fill the direct rules one per line in three columns (IP / CIDR, exact domain, domain suffix), then click **Save rules**. A new configuration store comes pre-filled with suffixes of common services in mainland China.
-3. **Environments**: click the distribution to take over, and in the **Takeover** card of its details:
-   - pick the residential proxy's protocol (SOCKS5 or HTTP, whichever the provider gives for that port), then enter its server IPv4, port, username and password (the password is shown in plain text);
-   - leave **Windows ingress port** empty to let the app pick, on save, the first port from 43531 up that no other environment uses, or enter one;
-   - click **Save residential proxy**. Each environment's residential proxy and ingress port are saved separately.
-   - To check the residential proxy first, click **Test residential proxy**. It asks for confirmation, because the direct path sends the username and password in plain text without the first hop.
-4. Click **Start takeover**: every row of the environment list has it on the right, and so does the **Takeover** card. Without a saved residential proxy, or with unsaved changes on a page, it says why instead of starting.
+3. **Environments**: click the distribution to take over. The **Residential proxy** section of its details is read-only (protocol, server, username, password and ingress port; the app assigns the port). To change it, click **Edit** at the top right:
+   - in the **Residential proxy** section, pick the protocol (SOCKS5 or HTTP, whichever the provider gives for the address), then enter its server IPv4, port, username and password (the password is shown in plain text);
+   - click **Save residential proxy**. Each environment is saved separately.
+   - To check the residential proxy first, click **Test** at the bottom right of the **Residential proxy** section. It asks for confirmation, because the direct path sends the username and password in plain text without the first hop; the result opens in a dialog.
+4. Click **Start takeover**: every row of the environment list has it on the right, and so do the environment cards on the home page and **Takeover** at the top right of the details. Without a saved residential proxy, or with unsaved changes on a page, it says why instead of starting.
    - The preflight runs automatically.
    - If the distribution has no `nftables`, the app asks whether to install it with apt; once installed it runs the preflight again.
    - If kernel modules are missing, the app asks whether to load the ones already in the distribution.
    - A confirmation dialog then states that the timezone will change and the target will restart. The takeover starts once you confirm.
    - Several environments can be taken over at once, each started and stopped on its own. At most one of them may run Docker: starting an environment whose Docker is running is refused while another takeover already covers container networks.
-5. **Stop**: click **Stop takeover** in that environment's **Takeover** card, **Stop takeover** on Home, or **Stop all takeovers** in the tray menu.
+5. **Stop**: click **Stop takeover** on the environment list or a home card, or **Stop** at the top right of the details, or **Stop all takeovers** in the tray menu.
 
-When **creating an environment**, the default user name and password and the environment's residential proxy (protocol, server, port, username, password) are all required before **Create and set up** can be clicked; the proxy is saved to the new environment once it exists, and the app assigns its ingress port.
+When **creating an environment**, the default user name and password and the environment's residential proxy (protocol, server, port, username, password) are all required before **Create and set up** can be clicked; an optional hostname can be entered (empty means the environment name); the proxy is saved to the new environment once it exists, and the app assigns its ingress port.
 
 When upgrading from 0.1.17 or earlier, the single saved residential proxy and ingress port move to the distribution that was set as the target. If that distribution is gone, the environment details show a residential proxy that is "not assigned to any environment"; assign it to the environment you are viewing, or discard it.
 
@@ -223,8 +222,8 @@ The desktop UI is in Chinese; the labels above are translations.
 
 | Page | Purpose |
 | --- | --- |
-| Home | Takeover overview: the environments taken over or needing recovery (one row each when there are several, each with its own stop, restore or abandon button), protection chain, traffic chart summed over all environments, event timeline. The main button changes with the state: go to Environments / stop takeover / stop all takeovers / abandon this record / reconnect |
-| Environments | Distribution list (each row shows its takeover state) and details; the **Takeover** card in the details holds that environment's residential proxy, ingress port, test, start and stop; create, edit components, change timezone, back up, delete a distribution (these five need no takeover in progress) |
+| Home | One fixed-size card per environment, laid out horizontally and scrolled sideways when they overflow; each card starts, stops or restores its takeover, and clicking it opens the environment. Below is the traffic chart summed over all environments (a zero baseline and time axis while idle) and the event timeline |
+| Environments | Distribution list on the left (each row shows proxy/takeover state, with its start/stop button) and a read-only detail on the right: system information, residential proxy (test result in a dialog), capabilities and takeover basics. Changes go through **Edit WSL environment**. Create, edit components, change timezone, back up and delete require no takeover in progress |
 | Rules | Direct rules in three columns: IP / CIDR, exact domain, domain suffix |
 | Connections | Connection records (the newest 50,000 finished connections are kept), re-check public exit, export redacted diagnostics, reset DNS aliases |
 | Logs | Run log with search and All / Errors / Warnings filters |
@@ -411,7 +410,7 @@ The policy is a JSON file of at most 1 MiB; unknown fields are rejected. Minimal
 
 **Normal stop**
 
-- Desktop: **Stop takeover** in that environment's details or on Home, or **Stop all takeovers** in the tray.
+- Desktop: **Stop** at the top right of the details, **Stop takeover** on the environment list or a home card, or **Stop all takeovers** in the tray.
 - CLI: send `{"command":"stop"}` in the original session.
 
 **Window closed, backend still running**
@@ -440,7 +439,7 @@ The expected result is `phase` `idle` and `active_target` `null`. `controller_bu
 
 **Target unregistered during a takeover**
 
-`stop` reports `journal_distribution_no_longer_matches_registration`. Run `& $ctl abandon --confirm --target <GUID>` (on the desktop, **Abandon this record** on Home). While another environment is taken over, the backend deletes the abandoned one's rule tables from it by name; otherwise run `wsl --shutdown` once to clear any rules left inside WSL.
+`stop` reports `journal_distribution_no_longer_matches_registration`. Run `& $ctl abandon --confirm --target <GUID>` (on the desktop, **Abandon record** on the environment list or a home card, or **Abandon** at the top right of the details). While another environment is taken over, the backend deletes the abandoned one's rule tables from it by name; otherwise run `wsl --shutdown` once to clear any rules left inside WSL.
 
 > [!IMPORTANT]
 > Do not delete `m1-active.json` or `m3-operation.json` under `%LOCALAPPDATA%\WSLProxyLab`, and do not flush shared firewall rules or the connection-tracking table. Deleting recovery records does not restore the network; it only removes what recovery needs.
