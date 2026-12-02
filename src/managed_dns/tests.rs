@@ -1,6 +1,6 @@
 // Managed DNS wire, alias, ledger, and transport tests.
 use super::ledger::read_alias_highwater;
-use super::wire::{a_address, put_name, word};
+use super::wire::{FORMERR, REFUSED, SERVFAIL, a_address, put_name, word};
 use super::*;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -985,8 +985,12 @@ fn background_refreshes_are_capped_and_a_skipped_one_is_not_left_claimed() {
 }
 
 fn fake_ip_policy(fake_ip: bool) -> Arc<crate::policy::Policy> {
+    policy_via("127.0.0.1:19", fake_ip)
+}
+
+fn policy_via(first_hop: &str, fake_ip: bool) -> Arc<crate::policy::Policy> {
     let config: crate::policy::Config = serde_json::from_value(serde_json::json!({
-        "first_hop": "127.0.0.1:19",
+        "first_hop": first_hop,
         "credential": "fixture",
         "dns_upstream": "8.8.8.8:443",
         "dns_tls_name": "dns.google",
@@ -1099,4 +1103,111 @@ fn a_capped_alias_ledger_stops_at_its_limit() {
         vec![Ipv4Addr::from(ALIAS_START + 64)]
     );
     assert_eq!(read_alias_highwater(&path).unwrap(), 65);
+}
+
+/// The error answer `wire` got, checked to echo its ID and question as sent.
+fn error_reply(dns: &ManagedDns, wire: &[u8], question_end: usize) -> Vec<u8> {
+    let reply = dns
+        .answer(wire)
+        .unwrap_err()
+        .reply
+        .expect("a readable query gets an error answer");
+    assert_eq!(&reply[..2], &wire[..2]);
+    assert_eq!(&reply[4..12], &[0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(&reply[12..], &wire[12..question_end]);
+    reply
+}
+
+#[test]
+fn turned_down_queries_get_refused_or_formerr_with_their_question_as_sent() {
+    let dns = ManagedDns::new(fake_ip_policy(false)).unwrap();
+    // Malformed but readable: FORMERR, keeping the question's letter case.
+    let mut trailing = query("Media.Example.com");
+    trailing.push(0);
+    let reply = error_reply(&dns, &trailing, trailing.len() - 1);
+    assert_eq!(word(&reply, 2).unwrap(), 0x8180 | FORMERR);
+
+    // Declined on purpose: REFUSED.
+    let mut truncated = query("a.example");
+    truncated[2] |= 0x02;
+    let mut spaced = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    spaced.extend_from_slice(b"\x05a bcd\x07example\x00\x00\x01\x00\x01");
+    let mut new_edns = query("a.example");
+    new_edns[11] = 1;
+    new_edns.extend_from_slice(&[0, 0, 41, 16, 0, 0, 1, 0, 0, 0, 0]);
+    let opt_end = new_edns.len() - 11;
+    for (wire, end) in [
+        (truncated.clone(), truncated.len()),
+        (spaced.clone(), spaced.len()),
+        (typed("a.example", 252), typed("a.example", 252).len()),
+        (new_edns.clone(), opt_end),
+    ] {
+        let reply = error_reply(&dns, &wire, end);
+        assert_eq!(word(&reply, 2).unwrap() & 0x800f, 0x8000 | REFUSED);
+    }
+
+    // Unreadable, or a response rather than a query: no answer at all.
+    assert!(dns.answer(&[0; 5]).unwrap_err().reply.is_none());
+    let mut response = query("a.example");
+    response[2] |= 0x80;
+    assert!(dns.answer(&response).unwrap_err().reply.is_none());
+}
+
+#[test]
+fn an_upstream_failure_gets_servfail_every_time_and_is_never_cached() {
+    // A first hop that hangs up on every connection.
+    let first_hop = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = first_hop.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for stream in first_hop.incoming() {
+            drop(stream);
+        }
+    });
+    let dns = ManagedDns::new(policy_via(&address, false)).unwrap();
+    let wire = query("Media.Example.com");
+    // Asked twice: an error answer cached would turn the second into Ok.
+    for _ in 0..2 {
+        let reply = error_reply(&dns, &wire, wire.len());
+        assert_eq!(word(&reply, 2).unwrap(), 0x8180 | SERVFAIL);
+    }
+}
+
+#[test]
+fn only_fake_ip_and_fresh_cached_answers_are_given_without_a_worker() {
+    let dns = ManagedDns::new(fake_ip_policy(true)).unwrap();
+    dns.set_fake_ip(true).unwrap();
+    let fake = dns.answer_now(&query("media.example.com")).unwrap();
+    let parsed = Message::parse(&fake).unwrap();
+    assert!(dns.is_fake(a_address(&fake, &parsed.answers[0]).unwrap()));
+    // The same name then keeps its address on the worker path too.
+    assert_eq!(dns.answer(&query("media.example.com")).unwrap(), fake);
+
+    // A fresh cached answer is given at once; an expired one is the worker's,
+    // which serves it stale and refreshes it.
+    dns.set_fake_ip(false).unwrap();
+    let cached = query("cached.example");
+    let now = Instant::now();
+    dns.resolver.answers.put(
+        key_for(&cached),
+        &response(&cached, Ipv4Addr::new(93, 184, 216, 34)),
+        now,
+    );
+    let hit = dns.answer_now(&typed("cached.example", 1)).unwrap();
+    assert!(hit.ends_with(&[93, 184, 216, 34]));
+    let old = query("old.example");
+    dns.resolver.answers.put(
+        key_for(&old),
+        &response(&old, Ipv4Addr::new(93, 184, 216, 35)),
+        now - Duration::from_secs(61),
+    );
+    assert_eq!(dns.answer_now(&old), None);
+
+    // Allowlisted names need aliases, the probe must reach the upstream, and
+    // a malformed query gets its error answer from the worker.
+    assert_eq!(dns.answer_now(&query("allowed.example")), None);
+    dns.arm_probe("probe.example").unwrap();
+    assert_eq!(dns.answer_now(&query("probe.example")), None);
+    let mut trailing = query("media.example.com");
+    trailing.push(0);
+    assert_eq!(dns.answer_now(&trailing), None);
 }

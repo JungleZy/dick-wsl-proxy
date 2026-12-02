@@ -342,6 +342,82 @@ fn header(query: &Message, flags: u16, answers: u16) -> Vec<u8> {
     wire
 }
 
+pub(super) const FORMERR: u16 = 1;
+pub(super) const SERVFAIL: u16 = 2;
+pub(super) const REFUSED: u16 = 5;
+
+/// An error answer to the query in `wire` (decision 36): its ID, opcode, RD
+/// and CD, and its question exactly as sent, with no records. `None` when not
+/// even the ID and question can be read, or `wire` is itself a response:
+/// such a packet gets no answer at all.
+pub(super) fn error_answer(wire: &[u8], rcode: u16) -> Option<Vec<u8>> {
+    if !(12..=MAX_DNS).contains(&wire.len()) || word(wire, 4).ok()? != 1 {
+        return None;
+    }
+    let flags = word(wire, 2).ok()?;
+    if flags & 0x8000 != 0 {
+        return None;
+    }
+    let question_end = 12 + super::cache::question_length(wire)?;
+    let mut answer = Vec::with_capacity(question_end);
+    answer.extend_from_slice(&wire[..2]);
+    // QR and RA, with the query's opcode, RD and CD.
+    answer.extend_from_slice(&(0x8080 | (flags & 0x7910) | rcode).to_be_bytes());
+    answer.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    answer.extend_from_slice(&wire[12..question_end]);
+    Some(answer)
+}
+
+/// The error answer for a query `Message::query` turned down: REFUSED for
+/// what managed DNS declines on purpose, FORMERR for a malformed query.
+pub(super) fn rejection(wire: &[u8]) -> Option<Vec<u8>> {
+    error_answer(wire, if declined(wire) { REFUSED } else { FORMERR })
+}
+
+/// Whether a readable query asks for something managed DNS declines: flags
+/// or an opcode it does not support, a name with non-hostname bytes, a type
+/// or class it does not serve, or an EDNS version or flag it does not know.
+fn declined(wire: &[u8]) -> bool {
+    let Ok(flags) = word(wire, 2) else {
+        return false;
+    };
+    if flags & !0x0130 != 0 {
+        return true;
+    }
+    let Some(length) = super::cache::question_length(wire) else {
+        return false;
+    };
+    let end = 12 + length;
+    // `question_length` walked these labels inside `wire` already.
+    let mut at = 12;
+    while wire[at] != 0 {
+        let label = &wire[at + 1..at + 1 + usize::from(wire[at])];
+        if !label
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        {
+            return true;
+        }
+        at += 1 + label.len();
+    }
+    let (kind, class) = (word(wire, end - 4), word(wire, end - 2));
+    if class != Ok(1) || matches!(kind, Ok(0 | 41 | 249..=252)) {
+        return true;
+    }
+    // A lone OPT record after the question: its TTL field holds the extended
+    // RCODE and version, then the flags, of which only DO is known.
+    if word(wire, 6) == Ok(0)
+        && word(wire, 8) == Ok(0)
+        && word(wire, 10) == Ok(1)
+        && wire.get(end) == Some(&0)
+        && word(wire, end + 1) == Ok(41)
+    {
+        return word(wire, end + 5) != Ok(0)
+            || word(wire, end + 7).is_ok_and(|flags| flags & !0x8000 != 0);
+    }
+    false
+}
+
 pub(super) fn finish_answer(
     query: &Message,
     response_wire: &[u8],

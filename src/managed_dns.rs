@@ -67,6 +67,15 @@ pub struct ManagedDns {
     resolver: Arc<Resolver>,
 }
 
+/// A query managed DNS could not answer: why, and the error answer to send
+/// back for it, unless not even its ID and question could be read
+/// (decision 36).
+#[derive(Debug)]
+pub struct Unanswered {
+    pub reason: String,
+    pub reply: Option<Vec<u8>>,
+}
+
 impl ManagedDns {
     pub fn new(policy: Arc<crate::policy::Policy>) -> Result<Self, String> {
         Ok(Self {
@@ -82,12 +91,27 @@ impl ManagedDns {
         self.resolver.probe_seen()
     }
 
-    pub fn answer(&self, wire: &[u8]) -> Result<Vec<u8>, String> {
-        self.resolver.answer_for(wire, true)
+    pub fn answer(&self, wire: &[u8]) -> Result<Vec<u8>, Unanswered> {
+        self.resolver.answer_or_error(wire, true)
     }
 
-    pub fn answer_tcp(&self, wire: &[u8]) -> Result<Vec<u8>, String> {
-        self.resolver.answer_for(wire, false)
+    pub fn answer_tcp(&self, wire: &[u8]) -> Result<Vec<u8>, Unanswered> {
+        self.resolver.answer_or_error(wire, false)
+    }
+
+    /// The answer a UDP query gets at once, without asking upstream: a
+    /// fake-ip answer, or a cached answer that has not expired. `None` leaves
+    /// the query to `answer`. This runs on the ingress thread, ahead of the
+    /// DNS workers, so it never waits on upstream work, never scans the fake
+    /// range to reclaim an address and never touches the alias ledger.
+    pub fn answer_now(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        self.resolver.answer_now(wire)
+    }
+
+    /// The SERVFAIL answer for a query that cannot be taken on at all, such
+    /// as when every DNS worker is busy. `None` when the query cannot be read.
+    pub fn servfail(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        wire::error_answer(wire, wire::SERVFAIL)
     }
 
     pub fn direct_alias(&self, ip: Ipv4Addr) -> Result<Option<Ipv4Addr>, String> {
@@ -186,7 +210,9 @@ impl ManagedDns {
         wire::put_name(&mut query, name);
         query.extend_from_slice(&[0, 1, 0, 1]);
         Message::query(&query)?;
-        let response = self.answer_tcp(&query)?;
+        let response = self
+            .answer_tcp(&query)
+            .map_err(|unanswered| unanswered.reason)?;
         let parsed = Message::parse(&response)?;
         Ok(parsed
             .answers
@@ -419,6 +445,13 @@ impl Resolver {
     /// non-allowlisted A query, or no data for its AAAA, SVCB and HTTPS
     /// queries. `None` leaves the query to the upstream path.
     fn fake_answer(&self, query: &Message, wire: &[u8]) -> Option<Vec<u8>> {
+        self.fake_reply(query, wire, false)
+    }
+
+    /// `fake_answer`. `quick` is the ingress thread asking: it does not
+    /// reclaim an address when none is left unused, and does not count the
+    /// queries it leaves to a worker, which counts them itself.
+    fn fake_reply(&self, query: &Message, wire: &[u8], quick: bool) -> Option<Vec<u8>> {
         if !self.fake_enabled.load(Ordering::Acquire)
             || query.question.class != 1
             || query.dnssec
@@ -431,26 +464,81 @@ impl Resolver {
         if fake::excluded(&query.question.name, &lock(&self.search))
             || !crate::policy::valid_chain_name(&query.question.name)
         {
-            self.stats.fake_excluded.fetch_add(1, Ordering::Relaxed);
+            if !quick {
+                self.stats.fake_excluded.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
         if query.question.kind != 1 {
             self.stats.fake_empty.fetch_add(1, Ordering::Relaxed);
             return fake::empty_answer(wire, query);
         }
-        let address = lock(&self.fake)
-            .as_mut()?
-            .assign(&query.question.name, Instant::now());
+        let address = {
+            let mut fake = lock(&self.fake);
+            let pool = fake.as_mut()?;
+            if quick {
+                pool.assign_unused(&query.question.name, Instant::now())
+            } else {
+                pool.assign(&query.question.name, Instant::now())
+            }
+        };
         match address {
             Some(address) => {
                 self.stats.fake_answers.fetch_add(1, Ordering::Relaxed);
                 fake::address_answer(wire, query, address)
             }
             None => {
-                self.stats.fake_exhausted.fetch_add(1, Ordering::Relaxed);
+                if !quick {
+                    self.stats.fake_exhausted.fetch_add(1, Ordering::Relaxed);
+                }
                 None
             }
         }
+    }
+
+    /// See `ManagedDns::answer_now`. Anything it is unsure of, including a
+    /// malformed query, goes to the worker, which also gives error answers.
+    fn answer_now(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        let query = Message::query(wire).ok()?;
+        // The readiness probe must reach the upstream, never the cache.
+        if self.probe.lock().ok()?.name.as_deref() == Some(query.question.name.as_str()) {
+            return None;
+        }
+        if let Some(answer) = self.fake_reply(&query, wire, true) {
+            return Some(answer);
+        }
+        // An allowlisted A answer is rewritten with aliases, which needs the
+        // alias ledger; an expired one needs a refresh. Both are left to the
+        // worker.
+        if query.question.kind == 1
+            && !query.dnssec
+            && self.policy.allows_domain(&query.question.name)
+        {
+            return None;
+        }
+        let key = Key::new(
+            &query.question.name,
+            query.question.kind,
+            query.question.class,
+            query.flags,
+            query.dnssec,
+        );
+        let hit = self.answers.lookup(&key, wire, Instant::now())?;
+        if hit.stale {
+            return None;
+        }
+        let response = Message::response(&hit.wire, &query).ok()?;
+        let answer = finish_answer(
+            &query,
+            &hit.wire,
+            &response,
+            false,
+            &self.aliases,
+            query.udp_size,
+        )
+        .ok()?;
+        self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(answer)
     }
 
     fn arm_probe(&self, name: &str) -> Result<(), String> {
@@ -477,8 +565,27 @@ impl Resolver {
         self.probe.lock().map(|probe| probe.seen).unwrap_or(false)
     }
 
-    fn answer_for(self: &Arc<Self>, wire: &[u8], udp: bool) -> Result<Vec<u8>, String> {
-        let query = Message::query(wire)?;
+    /// `answer_for`, with the error answer a query it could not answer gets:
+    /// REFUSED or FORMERR when the query itself is turned down, SERVFAIL when
+    /// the upstream path fails. Error answers never reach the cache.
+    fn answer_or_error(self: &Arc<Self>, wire: &[u8], udp: bool) -> Result<Vec<u8>, Unanswered> {
+        let query = Message::query(wire).map_err(|reason| Unanswered {
+            reason,
+            reply: wire::rejection(wire),
+        })?;
+        self.answer_for(&query, wire, udp)
+            .map_err(|reason| Unanswered {
+                reason,
+                reply: wire::error_answer(wire, wire::SERVFAIL),
+            })
+    }
+
+    fn answer_for(
+        self: &Arc<Self>,
+        query: &Message,
+        wire: &[u8],
+        udp: bool,
+    ) -> Result<Vec<u8>, String> {
         let direct = query.question.kind == 1
             && !query.dnssec
             && self.policy.allows_domain(&query.question.name);
@@ -492,7 +599,7 @@ impl Resolver {
             .name
             .as_deref()
             == Some(query.question.name.as_str());
-        if !probing && let Some(answer) = self.fake_answer(&query, wire) {
+        if !probing && let Some(answer) = self.fake_answer(query, wire) {
             return Ok(answer);
         }
         let key = Key::new(
@@ -523,14 +630,14 @@ impl Resolver {
         let response_wire = match cached {
             Some(response_wire) => response_wire,
             // The probe must make its own trip through the chain.
-            None if probing => self.ask_upstream(&query, wire)?,
+            None if probing => self.ask_upstream(query, wire)?,
             None => self
                 .flights
-                .run(&key, wire, || self.ask_upstream(&query, wire))?,
+                .run(&key, wire, || self.ask_upstream(query, wire))?,
         };
-        let response = Message::response(&response_wire, &query)?;
+        let response = Message::response(&response_wire, query)?;
         let answer = finish_answer(
-            &query,
+            query,
             &response_wire,
             &response,
             direct,

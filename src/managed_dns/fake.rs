@@ -108,6 +108,16 @@ impl FakePool {
     /// The fake address for `name`, the same one for as long as it stays
     /// mapped. `None` when the range is full and nothing can be reclaimed.
     pub(super) fn assign(&mut self, name: &str, now: Instant) -> Option<Ipv4Addr> {
+        self.assign_or_reclaim(name, now, true)
+    }
+
+    /// Like `assign`, but never scans the range to reclaim an address: when
+    /// none is left unused, `None` leaves that to a caller that may wait.
+    pub(super) fn assign_unused(&mut self, name: &str, now: Instant) -> Option<Ipv4Addr> {
+        self.assign_or_reclaim(name, now, false)
+    }
+
+    fn assign_or_reclaim(&mut self, name: &str, now: Instant, reclaim: bool) -> Option<Ipv4Addr> {
         if let Some(address) = self.by_name.get(name).copied() {
             if let Some(entry) = self.by_address.get_mut(&address) {
                 entry.last_used = now;
@@ -123,8 +133,10 @@ impl FakePool {
                 address - 1
             };
             address
-        } else {
+        } else if reclaim {
             self.reclaim(now)?
+        } else {
+            return None;
         };
         self.by_name.insert(name.to_owned(), address);
         self.by_address.insert(

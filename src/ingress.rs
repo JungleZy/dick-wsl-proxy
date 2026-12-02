@@ -1201,7 +1201,31 @@ fn run(
                     Ok(Route::Dns) => {
                         stats.stage("dns");
                         let runtime = runtime.as_ref().expect("DNS route requires M2 runtime");
+                        // Fake-ip and unexpired cached answers need no
+                        // upstream: give them here, ahead of the workers, so
+                        // a stalled upstream holding every worker cannot hold
+                        // them up too (decision 36).
+                        if let Some(answer) = runtime.dns.answer_now(&datagram[..size]) {
+                            stats.tx(size);
+                            match udp.send_to(&answer, peer) {
+                                Ok(sent) if sent == answer.len() => stats.rx(sent),
+                                _ => {
+                                    stats.failed();
+                                    shared
+                                        .record_error("udp", "managed UDP DNS reply failed".into());
+                                }
+                            }
+                            continue;
+                        }
+                        // A query no worker can take gets SERVFAIL at once
+                        // rather than nothing (decision 36).
+                        let servfail = || {
+                            if let Some(reply) = runtime.dns.servfail(&datagram[..size]) {
+                                let _ = udp.send_to(&reply, peer);
+                            }
+                        };
                         if dns_workers.handles.len() >= MAX_DNS_UDP {
+                            servfail();
                             stats.failed();
                             let mut counters = lock(&shared.counters);
                             counters.dns_udp_capacity_rejections =
@@ -1219,6 +1243,7 @@ fn run(
                             new_stats.expect("DNS is never a retained direct UDP flow"),
                             &mut dns_workers,
                         ) {
+                            servfail();
                             shared.record_error("udp", error);
                         }
                         continue;
@@ -1388,10 +1413,18 @@ fn schedule_dns_udp(
                 if shared.is_stopping() {
                     return Ok(());
                 }
-                let answer = runtime
-                    .dns
-                    .answer(&request)
-                    .map_err(|error| dns_failure("UDP", &error))?;
+                // A query that cannot be answered still gets its error
+                // answer when it has one, then counts as failed.
+                let (answer, failure) = match runtime.dns.answer(&request) {
+                    Ok(answer) => (answer, None),
+                    Err(unanswered) => {
+                        let failure = dns_failure("UDP", &unanswered.reason);
+                        match unanswered.reply {
+                            Some(reply) => (reply, Some(failure)),
+                            None => return Err(failure),
+                        }
+                    }
+                };
                 stats.stage("metadata");
                 if destination(&plan, "udp", peer, &shared)? != original
                     || route(&plan, Some(&runtime), "udp", original)? != Route::Dns
@@ -1405,7 +1438,7 @@ fn schedule_dns_udp(
                 match socket.send_to(&answer, peer) {
                     Ok(size) if size == answer.len() => {
                         stats.rx(size);
-                        Ok(())
+                        failure.map_or(Ok(()), Err)
                     }
                     _ => Err("managed UDP DNS reply failed".into()),
                 }
@@ -1492,10 +1525,16 @@ fn serve_dns_tcp(
         {
             return Err("TCP DNS mapping changed before query".into());
         }
-        let answer = runtime
-            .dns
-            .answer_tcp(&request)
-            .map_err(|error| dns_failure("TCP", &error))?;
+        let (answer, failure) = match runtime.dns.answer_tcp(&request) {
+            Ok(answer) => (answer, None),
+            Err(unanswered) => {
+                let failure = dns_failure("TCP", &unanswered.reason);
+                match unanswered.reply {
+                    Some(reply) => (reply, Some(failure)),
+                    None => return Err(failure),
+                }
+            }
+        };
         let size = u16::try_from(answer.len())
             .map_err(|_| "managed TCP DNS response exceeds frame limit".to_string())?;
         if shared.is_stopping() {
@@ -1508,6 +1547,11 @@ fn serve_dns_tcp(
             .write_all(&size.to_be_bytes())
             .and_then(|()| client.write_all(&answer))
             .map_err(|_| "TCP DNS response write failed".to_string())?;
+        // After an error answer the connection ends as before, now with the
+        // client told why rather than left to time out.
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
     }
     Ok(())
 }
