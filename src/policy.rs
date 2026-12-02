@@ -205,6 +205,9 @@ impl Drop for Policy {
     }
 }
 
+/// The largest datagram a UDP socket can return.
+const MAX_UDP_DATAGRAM: usize = 65_535;
+
 /// A nested SOCKS5 UDP relay. The first-hop relay carries an inner SOCKS5
 /// datagram addressed to the residential relay, so the residential proxy's
 /// UDP association remains behind the configured first hop.
@@ -390,22 +393,32 @@ impl UdpChain {
         }
     }
 
+    /// Receives one reply's payload into the front of `buffer`. The ingress
+    /// polls every mapping each round, mostly finding nothing, so a full-size
+    /// buffer is received into directly and nothing is allocated per call.
     pub(crate) fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut packet = vec![0; 65_535];
-        let size = self.socket.recv(&mut packet)?;
+        if buffer.len() < MAX_UDP_DATAGRAM {
+            let mut packet = vec![0; MAX_UDP_DATAGRAM];
+            let size = self.recv(&mut packet)?;
+            if size > buffer.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "nested SOCKS5 UDP payload exceeds ingress buffer",
+                ));
+            }
+            buffer[..size].copy_from_slice(&packet[..size]);
+            return Ok(size);
+        }
+        let size = self.socket.recv(buffer)?;
         let payload = Self::parse_packet(
-            &packet[..size],
+            &buffer[..size],
             SocketAddr::V4(self.residential_relay),
             &self.target,
-        )?;
-        if payload.len() > buffer.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "nested SOCKS5 UDP payload exceeds ingress buffer",
-            ));
-        }
-        buffer[..payload.len()].copy_from_slice(payload);
-        Ok(payload.len())
+        )?
+        .len();
+        // The payload is always the tail of the datagram, after both headers.
+        buffer.copy_within(size - payload..size, 0);
+        Ok(payload)
     }
 
     pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
@@ -1531,13 +1544,15 @@ mod tests {
 
         let relay = thread::spawn(move || {
             let mut request = [0; 65_535];
-            let (size, client) = first_relay.recv_from(&mut request).unwrap();
-            let payload = &request[10..size];
-            let response = UdpChain::packet(
-                residential_relay_endpoint,
-                &UdpChain::packet(target, &payload[10..]),
-            );
-            first_relay.send_to(&response, client).unwrap();
+            for _ in 0..2 {
+                let (size, client) = first_relay.recv_from(&mut request).unwrap();
+                let payload = &request[10..size];
+                let response = UdpChain::packet(
+                    residential_relay_endpoint,
+                    &UdpChain::packet(target, &payload[10..]),
+                );
+                first_relay.send_to(&response, client).unwrap();
+            }
         });
 
         let chain = policy.chain_udp(target).unwrap();
@@ -1546,6 +1561,12 @@ mod tests {
         let mut response = [0; 64];
         assert_eq!(chain.recv(&mut response).unwrap(), 11);
         assert_eq!(&response[..11], b"udp-payload");
+        // A full-size buffer, as the ingress lends, gets the payload moved to
+        // its front with both SOCKS5 headers gone.
+        assert_eq!(chain.send(b"second").unwrap(), 6);
+        let mut full = vec![0xaa; 65_535];
+        assert_eq!(chain.recv(&mut full).unwrap(), 6);
+        assert_eq!(&full[..6], b"second");
         drop(chain);
         relay.join().unwrap();
         control.join().unwrap();
