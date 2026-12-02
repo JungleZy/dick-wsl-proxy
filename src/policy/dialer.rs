@@ -167,6 +167,8 @@ pub(super) struct Dialer {
     pool: Mutex<Vec<Pooled>>,
     next_id: AtomicUsize,
     in_flight: AtomicUsize,
+    /// Background threads still watching a pooled tunnel for its idle limit.
+    watching: AtomicUsize,
     /// When chains were asked for recently, oldest first.
     demand: Mutex<VecDeque<Instant>>,
     closed: AtomicBool,
@@ -228,6 +230,7 @@ impl Dialer {
             pool: Mutex::new(Vec::new()),
             next_id: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
+            watching: AtomicUsize::new(0),
             demand: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
             idle_limit: Mutex::new(IdleLimit {
@@ -592,14 +595,11 @@ impl Dialer {
         if !pooled {
             return;
         }
-        // Re-read after each wake: the limit may have shrunk meanwhile.
-        let since = Instant::now();
-        loop {
-            let left = self.idle_limit().saturating_sub(since.elapsed());
-            if left.is_zero() || self.closed.load(Ordering::Acquire) {
-                break;
-            }
-            thread::sleep(left.min(Duration::from_millis(500)));
+        self.watching.fetch_add(1, Ordering::AcqRel);
+        let watched = self.watch_until_idle(id);
+        self.watching.fetch_sub(1, Ordering::AcqRel);
+        if !watched {
+            return;
         }
         let expired = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -609,6 +609,31 @@ impl Dialer {
         };
         if expired {
             self.refill();
+        }
+    }
+
+    /// Sleeps until pooled tunnel `id` reaches its idle limit or the dialer
+    /// closes. Returns false as soon as the tunnel has been taken: it is the
+    /// caller's now, and leaving at once keeps these threads from piling up
+    /// at the rate chains are asked for.
+    fn watch_until_idle(&self, id: u64) -> bool {
+        // Re-read after each wake: the limit may have shrunk meanwhile.
+        let since = Instant::now();
+        loop {
+            let left = self.idle_limit().saturating_sub(since.elapsed());
+            if left.is_zero() || self.closed.load(Ordering::Acquire) {
+                return true;
+            }
+            thread::sleep(left.min(Duration::from_millis(500)));
+            let pooled = self
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|entry| entry.id == id);
+            if !pooled {
+                return false;
+            }
         }
     }
 
@@ -1010,6 +1035,36 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["fresh", "pooled"]);
         dialer.close();
         assert!(dialer.pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_taken_tunnel_does_not_keep_its_pool_thread_until_the_idle_limit() {
+        let (first_hop, _log) = proxies();
+        let dialer = dialer(first_hop);
+        let destination = SocketAddr::V4("192.0.2.1:443".parse().unwrap());
+        drop(dialer.chain(&ChainTarget::Address(destination)).unwrap());
+        wait_for_pool(&dialer, 2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dialer.watching.load(Ordering::Acquire) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "pool threads never started watching"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Taking the tunnels must free their threads well before the 20 s
+        // idle limit, not keep one sleeping per chain ever asked for.
+        assert!(dialer.take().is_some());
+        assert!(dialer.take().is_some());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dialer.watching.load(Ordering::Acquire) > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "pool threads outlived their tunnels"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        dialer.close();
     }
 
     #[test]
