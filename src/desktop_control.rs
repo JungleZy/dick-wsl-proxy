@@ -733,10 +733,84 @@ fn export(controller: &controller::Controller) -> Result<Value, String> {
 /// How long `wsl --terminate` may take after a stop.
 const TERMINATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Serves one desktop request. The controller is held only while the request
-/// itself runs: a stop's environment shutdown comes after, so a slow
-/// `wsl --terminate` never holds up status polls or other requests.
+/// Requests that never touch the controller: they look at or start programs
+/// in a distribution, or check a residential proxy, and each can spend up to
+/// a minute in `wsl.exe` or on the network.
+const WITHOUT_CONTROLLER: [&str; 4] = [
+    "environment_view",
+    "environment_apps",
+    "environment_launch",
+    "residential_probe",
+];
+
+fn without_controller(cmd: &str, request: &mut Value) -> Result<Value, crate::command::Failure> {
+    let bad = |m: String| crate::command::Failure::new("desktop_request_failed", m);
+    match cmd {
+        "environment_view" => {
+            let req: EnvironmentKey = fields(request, "invalid_environment_fields")?;
+            environment::view(&req.name).map_err(bad)
+        }
+        // Neither needs an idle controller: starting apps inside the
+        // environment being taken over is the point.
+        "environment_apps" => {
+            let req: EnvironmentKey = fields(request, "invalid_environment_fields")?;
+            environment::apps::list(&req.name).map_err(bad)
+        }
+        "environment_launch" => {
+            let req: EnvironmentLaunch = fields(request, "invalid_environment_fields")?;
+            environment::apps::launch(&req.name, &req.app).map_err(bad)
+        }
+        "residential_probe" => {
+            residential_probe_confirmed(request)?;
+            let distro_id = request["distro_id"]
+                .as_str()
+                .ok_or_else(|| bad("distro_id_required".into()))?;
+            residential_probe(distro_id).map_err(bad)
+        }
+        _ => Err(bad("command_not_available_on_desktop_channel".into())),
+    }
+}
+
+/// Refuses `cmd` while an environment operation that conflicts with it runs.
+fn refuse_during_environment_job(
+    cmd: &str,
+    request: &Value,
+) -> Result<(), crate::command::Failure> {
+    if let Some(job) = environment_job().as_ref().filter(|job| job.running())
+        && blocked_by_environment_job(cmd, request, job)
+    {
+        return Err(crate::command::Failure::new(
+            "environment_job_running",
+            format!("{} is still running for {}", job.command, job.target),
+        ));
+    }
+    Ok(())
+}
+
+/// Serves one desktop request. The controller lock is held only for what
+/// needs it: requests in `WITHOUT_CONTROLLER` run without it, and a stop's
+/// environment shutdown comes after it is released. A slow `wsl.exe` then
+/// never holds up the protection check or crash recovery, which need the
+/// lock. The pipe itself still serves one request at a time.
 pub fn serve(request: Value, controller: &Mutex<controller::Controller>) -> (Value, bool) {
+    if let Some(cmd) = request["command"]
+        .as_str()
+        .filter(|cmd| WITHOUT_CONTROLLER.contains(cmd))
+        .map(str::to_owned)
+    {
+        let mut request = request;
+        let response = refuse_during_environment_job(&cmd, &request)
+            .and_then(|()| without_controller(&cmd, &mut request))
+            .unwrap_or_else(|e| json!({"code":e.code,"message":e.message}));
+        // Only a logged result's context needs the controller, and briefly.
+        if log_command(&cmd) {
+            let guard = controller
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            record_runtime_result(&cmd, &response, &guard);
+        }
+        return (response, false);
+    }
     let stop_target = (request["command"] == "stop")
         .then(|| request["target"].as_str().map(str::to_owned))
         .flatten();
@@ -842,14 +916,7 @@ pub fn handle(mut request: Value, controller: &mut controller::Controller) -> (V
             .and_then(Value::as_str)
             .ok_or_else(|| bad("missing_command".into()))?
             .to_owned();
-        if let Some(job) = environment_job().as_ref().filter(|job| job.running())
-            && blocked_by_environment_job(&cmd, &request, job)
-        {
-            return Err(crate::command::Failure::new(
-                "environment_job_running",
-                format!("{} is still running for {}", job.command, job.target),
-            ));
-        }
+        refuse_during_environment_job(&cmd, &request)?;
         let data = match cmd.as_str() {
             "profile_get" => {
                 let p = profile_path().map_err(bad)?;
@@ -901,20 +968,7 @@ pub fn handle(mut request: Value, controller: &mut controller::Controller) -> (V
                 records["queue_dropped"] = json!(crate::ingress::flow_sink_dropped());
                 records
             }
-            "environment_view" => {
-                let req: EnvironmentKey = fields(&mut request, "invalid_environment_fields")?;
-                environment::view(&req.name).map_err(bad)?
-            }
-            // Neither needs an idle controller: starting apps inside the
-            // environment being taken over is the point.
-            "environment_apps" => {
-                let req: EnvironmentKey = fields(&mut request, "invalid_environment_fields")?;
-                environment::apps::list(&req.name).map_err(bad)?
-            }
-            "environment_launch" => {
-                let req: EnvironmentLaunch = fields(&mut request, "invalid_environment_fields")?;
-                environment::apps::launch(&req.name, &req.app).map_err(bad)?
-            }
+            cmd if WITHOUT_CONTROLLER.contains(&cmd) => without_controller(cmd, &mut request)?,
             // A new distribution touches no takeover: its setup's legacy
             // iptables writes cannot reach the private tables (decision 41).
             "environment_create" => {
@@ -1005,13 +1059,6 @@ pub fn handle(mut request: Value, controller: &mut controller::Controller) -> (V
                 })?
             }
             "export_diagnostics" => export(controller).map_err(bad)?,
-            "residential_probe" => {
-                residential_probe_confirmed(&request)?;
-                let distro_id = request["distro_id"]
-                    .as_str()
-                    .ok_or_else(|| bad("distro_id_required".into()))?;
-                residential_probe(distro_id).map_err(bad)?
-            }
             "probe_exit" => {
                 let generation = request["expected_generation"]
                     .as_u64()
@@ -1240,6 +1287,33 @@ mod tests {
         );
         let (level, _, message) = command_log("stop", &json!({"phase":"idle"}));
         assert_eq!((level, message.as_str()), ("info", "已停止接管并恢复直连"));
+    }
+
+    #[test]
+    fn looking_inside_an_environment_does_not_wait_for_the_controller() {
+        let controller = std::sync::Arc::new(Mutex::new(controller::Controller::default()));
+        // Something else, such as a start, holds the controller throughout.
+        let held = controller.lock().unwrap();
+        let shared = std::sync::Arc::clone(&controller);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Malformed, so it ends without running `wsl.exe`.
+            let request = json!({"command":"environment_view"});
+            done.send(serve(request, &shared)).unwrap();
+        });
+        let (response, shutdown) = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("environment_view waited for the controller lock");
+        assert_eq!(response["code"], "desktop_request_failed");
+        assert_eq!(response["message"], "invalid_environment_fields");
+        assert!(!shutdown);
+        drop(held);
+        // `handle` still serves them too, for callers that hold the lock.
+        let (response, _) = handle(
+            json!({"command":"environment_apps"}),
+            &mut controller.lock().unwrap(),
+        );
+        assert_eq!(response["message"], "invalid_environment_fields");
     }
 
     #[test]
