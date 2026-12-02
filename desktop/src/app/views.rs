@@ -1804,19 +1804,21 @@ impl Desktop {
     }
 
     /// 代理和接管两个两态标记：配置了代理 / 正在接管时着色，否则灰色；
-    /// 需要恢复时「接管」用红色。详情标题旁和左侧列表都用它。
+    /// 需要恢复时「接管」换成红色的「需恢复」：那时没有在转发，不能读成还在接管。
+    /// 详情标题旁和左侧列表都用它。
     fn environment_status_badges(&self, id: &str) -> Div {
         let configured = super::drafts::residential_configured(super::drafts::environment_row(
             &self.environments,
             id,
         ));
         let phase = self.phase_for(id);
-        let (takeover_color, takeover_background) = if phase == "recovery_required" {
-            (RUST, super::theme::DANGER_BG)
+        let (takeover_label, takeover_color, takeover_background) = if phase == "recovery_required"
+        {
+            ("需恢复", RUST, super::theme::DANGER_BG)
         } else if phase.starts_with("forwarding") {
-            (ACCENT, super::theme::TARGET_BG)
+            ("接管", ACCENT, super::theme::TARGET_BG)
         } else {
-            (MUTED, SURFACE_SOFT)
+            ("接管", MUTED, SURFACE_SOFT)
         };
         div()
             .flex()
@@ -1827,7 +1829,7 @@ impl Desktop {
             } else {
                 badge("代理", MUTED, SURFACE_SOFT)
             })
-            .child(badge("接管", takeover_color, takeover_background))
+            .child(badge(takeover_label, takeover_color, takeover_background))
     }
 
     /// 住宅代理的输入框，新建和编辑共用。新建时没有保存按钮；编辑时保存只写这个环境的
