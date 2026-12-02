@@ -9,6 +9,35 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long the recovery status reuses its look at a target. The desktop
+/// asks for status every two seconds, and each look runs the guest
+/// inspection; the protection round looks at most this often too.
+const RECOVERY_LOOK_TTL: Duration = Duration::from_secs(30);
+
+/// What the recovery status last saw of a target, and for which operation
+/// generation and takeover.
+pub(super) struct RecoveryLook {
+    generation: u64,
+    cookie: u32,
+    target_id: String,
+    at: Instant,
+    evidence: Value,
+    protected: bool,
+}
+
+/// Whether `p`'s target is running, found by its registry GUID: its name
+/// may have changed since the takeover was recorded.
+fn running(p: &Plan) -> Result<bool, String> {
+    let current = host::distributions()?
+        .into_iter()
+        .find(|d| d.id.eq_ignore_ascii_case(&p.target.id))
+        .ok_or("journal_distribution_no_longer_matches_registration")?;
+    Ok(host::running_distributions()?
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&current.name)))
+}
 
 fn registered(p: &Plan) -> Result<(), String> {
     // A WSL restart or storage move can refresh the display name/base path
@@ -107,21 +136,61 @@ impl Session {
             .or_else(|| intent.and_then(|i| i.old.as_ref()));
         let mut protected_target = None;
         let target_registered = subject.and_then(|p| registration_present(p).ok());
-        let evidence = subject.map(
-            |p| match inspect(p).and_then(|k| Ok((k, lease::alive(p)?))) {
-                Ok((k, custodian)) => {
-                    if k.identity_matches && k.rules_present {
-                        protected_target = Some(&p.target.name);
-                    }
-                    json!({"target":p.target.name,"kernel":k,"custodian":custodian})
-                }
-                Err(e) => json!({"target":p.target.name,"unverified":e}),
-            },
-        );
+        let evidence = subject.map(|p| {
+            let (evidence, protected) = self.recovery_look(p, op.generation);
+            if protected {
+                protected_target = Some(&p.target.name);
+            }
+            evidence
+        });
         Ok(
             json!({"phase":"recovery_required","operation_generation":op.generation,"active_target":protected_target,"recorded_target":owner.as_ref().map(|p|&p.target.name),"config_generation":owner.as_ref().map(|p|p.cookie),"dns_managed":false,"pending":intent.map(|i|json!({"kind":i.kind,"stage":i.stage,"old":i.old.as_ref().map(|p|&p.target.name),"new":i.new.as_ref().map(|p|&p.target.name)})),"observation":evidence,"target_registered":target_registered,"issue":self.readiness.as_ref().and_then(|r|r.as_ref().err()),"protection_check":owner.as_ref().map(|p|self.recovery_block_view(p))}),
         )
     }
+    /// The recovery status's look at `p`'s target, and whether its rules
+    /// still stand. Reused for `RECOVERY_LOOK_TTL` while the operation
+    /// generation and takeover stay the same. Like the protection round, it
+    /// never starts a stopped target just to look inside it.
+    fn recovery_look(&self, p: &Plan, generation: u64) -> (Value, bool) {
+        let mut cached = self
+            .recovery_look
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(look) = cached.as_ref()
+            && look.generation == generation
+            && look.cookie == p.cookie
+            && look.target_id == p.target.id
+            && look.at.elapsed() < RECOVERY_LOOK_TTL
+        {
+            return (look.evidence.clone(), look.protected);
+        }
+        let unverified =
+            |error: String| (json!({"target":p.target.name,"unverified":error}), false);
+        let (evidence, protected) = match running(p) {
+            Ok(true) => match inspect(p).and_then(|k| Ok((k, lease::alive(p)?))) {
+                Ok((k, custodian)) => {
+                    let protected = k.identity_matches && k.rules_present;
+                    (
+                        json!({"target":p.target.name,"kernel":k,"custodian":custodian}),
+                        protected,
+                    )
+                }
+                Err(error) => unverified(error),
+            },
+            Ok(false) => unverified("target_not_running".into()),
+            Err(error) => unverified(error),
+        };
+        *cached = Some(RecoveryLook {
+            generation,
+            cookie: p.cookie,
+            target_id: p.target.id.clone(),
+            at: Instant::now(),
+            evidence: evidence.clone(),
+            protected,
+        });
+        (evidence, protected)
+    }
+
     pub fn switch_source(&self, expected: u64) -> Result<(&Plan, &Runtime), String> {
         let current = checked(&self.scope, Some(expected))?;
         if current.pending.is_some() {
@@ -278,6 +347,38 @@ mod tests {
             cookie: 1,
             system_dns: Some(Ipv4Addr::new(10, 0, 0, 1)),
             ipv6: None,
+        }
+    }
+
+    #[test]
+    fn the_recovery_status_reuses_its_look_until_it_expires_or_the_takeover_changes() {
+        let session = Session::default();
+        let plan = plan();
+        let seeded = json!({"seeded":true});
+        let seed = |generation, at| {
+            *session.recovery_look.lock().unwrap() = Some(RecoveryLook {
+                generation,
+                cookie: plan.cookie,
+                target_id: plan.target.id.clone(),
+                at,
+                evidence: seeded.clone(),
+                protected: true,
+            });
+        };
+        seed(7, Instant::now());
+        assert_eq!(session.recovery_look(&plan, 7), (seeded.clone(), true));
+        // Another generation, takeover or an expired look looks again; the
+        // fixture's target is not registered, so that look is unverified.
+        assert_ne!(session.recovery_look(&plan, 8).0, seeded);
+        seed(7, Instant::now());
+        let mut other = plan.clone();
+        other.cookie = 2;
+        assert_ne!(session.recovery_look(&other, 7).0, seeded);
+        if let Some(old) = Instant::now().checked_sub(RECOVERY_LOOK_TTL) {
+            seed(7, old);
+            let (evidence, protected) = session.recovery_look(&plan, 7);
+            assert_ne!(evidence, seeded);
+            assert!(!protected);
         }
     }
 

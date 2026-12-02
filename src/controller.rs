@@ -30,6 +30,8 @@ pub struct Session {
     /// The target of the takeover this session last ended, so an idle
     /// status still says which environment it is (decision 40).
     last_target: Option<String>,
+    /// What the recovery status last saw of the target, reused for a while.
+    recovery_look: std::sync::Mutex<Option<lifecycle::RecoveryLook>>,
 }
 
 /// Periodic, read-only evidence that the live target still carries this
