@@ -437,8 +437,7 @@ fn run(command: Command) -> Result<u8, Failure> {
             Some(sink)
         });
         let watch = ProtectionWatch::spawn(Arc::clone(&controller), store);
-        let served =
-            wsl_proxyctl::ipc::serve(|req| desktop_control::handle(req, &mut owned(&controller)));
+        let served = wsl_proxyctl::ipc::serve(|req| desktop_control::serve(req, &controller));
         drop(watch);
         if let Some(sink) = &recorder {
             // shutdown_daemon is accepted only when idle, so every flow has already ended

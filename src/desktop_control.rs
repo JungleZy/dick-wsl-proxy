@@ -730,6 +730,94 @@ fn export(controller: &controller::Controller) -> Result<Value, String> {
     Ok(json!({"path":path}))
 }
 
+/// How long `wsl --terminate` may take after a stop.
+const TERMINATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Serves one desktop request. The controller is held only while the request
+/// itself runs: a stop's environment shutdown comes after, so a slow
+/// `wsl --terminate` never holds up status polls or other requests.
+pub fn serve(request: Value, controller: &Mutex<controller::Controller>) -> (Value, bool) {
+    let stop_target = (request["command"] == "stop")
+        .then(|| request["target"].as_str().map(str::to_owned))
+        .flatten();
+    let (mut response, shutdown) = {
+        let mut guard = controller
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handle(request, &mut guard)
+    };
+    if let Some(target) = stop_target
+        && response["phase"] == "idle"
+    {
+        let outcome = shut_down_environment(&target);
+        match &outcome {
+            Ok(_) => response["terminated"] = true.into(),
+            Err(error) => {
+                response["terminated"] = false.into();
+                response["terminate_error"] = error.clone().into();
+            }
+        }
+        if let Ok(path) = profile_path() {
+            let (level, message) = shutdown_log(&outcome);
+            let _ = desktop_store::append_runtime_log(
+                &path,
+                level,
+                "lifecycle",
+                &message,
+                Some("idle"),
+                outcome.as_ref().ok().map(String::as_str),
+                None,
+            );
+        }
+    }
+    (response, shutdown)
+}
+
+/// Stopping a takeover from the desktop also shuts its environment down, so
+/// programs started under the takeover do not carry on with direct
+/// networking. `target` is what the desktop sent: a scope, distribution ID or
+/// name. A distribution that is not running counts as shut down. Returns the
+/// distribution's name. A failure does not undo the stop, which has finished.
+fn shut_down_environment(target: &str) -> Result<String, String> {
+    let wanted = crate::transition::scope(target).ok();
+    let all = host::distributions()?;
+    let distro = all
+        .iter()
+        .find(|distro| {
+            (wanted.is_some() && crate::transition::scope(&distro.id).ok() == wanted)
+                || distro.name == target
+        })
+        .ok_or_else(|| format!("environment_not_found:{target}"))?;
+    let running = host::running_distributions()?;
+    if !running
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&distro.name))
+    {
+        return Ok(distro.name.clone());
+    }
+    host::wsl_command(
+        &["--terminate".into(), distro.name.clone()],
+        None,
+        TERMINATE_DEADLINE,
+    )
+    .map(|_| distro.name.clone())
+    .map_err(|error| host::failure_tail(&error).to_owned())
+}
+
+/// The runtime log line for a stop's environment shutdown. A failure cannot
+/// say whether the environment is still running, so it does not claim it is.
+fn shutdown_log(outcome: &Result<String, String>) -> (&'static str, String) {
+    match outcome {
+        Ok(name) => ("info", format!("已关闭环境 {name}")),
+        Err(error) => (
+            "warning",
+            format!(
+                "已停止接管，但没能确认这个环境已关闭（{error}）：它如果还在运行，里面的程序现在直连上网"
+            ),
+        ),
+    }
+}
+
 /// Parses a desktop request's fields. Any malformed request reports only
 /// `code`: requests can carry passwords, so serde's text must not travel back.
 fn fields<T: DeserializeOwned>(
@@ -1152,6 +1240,23 @@ mod tests {
         );
         let (level, _, message) = command_log("stop", &json!({"phase":"idle"}));
         assert_eq!((level, message.as_str()), ("info", "已停止接管并恢复直连"));
+    }
+
+    #[test]
+    fn a_stop_logs_whether_the_environment_was_shut_down() {
+        assert_eq!(
+            super::shutdown_log(&Ok("Dev".into())),
+            ("info", "已关闭环境 Dev".into())
+        );
+        let (level, message) = super::shutdown_log(&Err("wsl_deadline_exceeded".into()));
+        assert_eq!(level, "warning");
+        assert!(
+            message.starts_with("已停止接管，但没能确认这个环境已关闭（wsl_deadline_exceeded）"),
+            "{message}"
+        );
+        // A failure says what is unknown; it does not claim programs are running.
+        assert!(!message.contains("里面的程序还在运行"), "{message}");
+        assert!(message.contains("它如果还在运行"), "{message}");
     }
 
     #[test]

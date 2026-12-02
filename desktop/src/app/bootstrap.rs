@@ -1585,7 +1585,22 @@ impl Desktop {
                         self.notice =
                             format!("目标时区已改为 {timezone} 并已重启目标。{}", self.notice);
                     }
-                    if udp_blocked {
+                    // 停止成功后后台会关闭这个环境（本来没在运行也算关闭）；没能确认关闭时，
+                    // 它如果还在运行，里面的程序已经直连。
+                    let terminate_failed = kind == Kind::Stop
+                        && value["terminated"] == false
+                        && value["terminate_error"].is_string();
+                    if kind == Kind::Stop && value["terminated"] == true {
+                        self.notice.push_str("已关闭这个环境。");
+                    } else if terminate_failed {
+                        self.notice.push_str(&format!(
+                            "但没能确认这个环境已关闭（{}）：它如果还在运行，里面的程序现在直连上网。",
+                            super::backend::humanize_error(
+                                value["terminate_error"].as_str().unwrap_or_default()
+                            )
+                        ));
+                    }
+                    if udp_blocked || terminate_failed {
                         self.reminder = Some(Reminder {
                             message: self.notice.clone(),
                             warning: true,
