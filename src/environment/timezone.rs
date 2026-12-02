@@ -5,9 +5,8 @@
 
 use crate::host::{self, Distro};
 use crate::managed::Runtime;
-use serde::Deserialize;
 use std::io::{Read, Write};
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 /// Answers with the caller's public IP facts, including an IANA timezone.
@@ -21,13 +20,25 @@ const TERMINATE_DEADLINE: Duration = Duration::from_secs(30);
 /// The whole wait for the restarted target, including systemd's own limit.
 const BOOT_DEADLINE: Duration = Duration::from_secs(75);
 
+/// What the lookup through the two hops found: the timezone the takeover
+/// needs, and the residential exit the service saw.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ExitInfo {
+    pub(crate) timezone: String,
+    /// The exit's IPv4 address, when the answer carried one.
+    pub(crate) ip: Option<Ipv4Addr>,
+    /// Two ASCII letters, or empty, as the guest exit probe reports it.
+    pub(crate) country: String,
+}
+
 /// Looks the residential exit's timezone up through the two hops, writes it
 /// into the target together with `[time] useWindowsTimezone=false` (otherwise
 /// WSL puts the Windows timezone back at the next start), then restarts only
-/// the target and waits for its boot to settle. Returns the timezone set.
-pub(crate) fn sync_and_restart(runtime: &Runtime, target: &Distro) -> Result<String, String> {
-    let timezone = exit_timezone(runtime)?;
-    host::guest_script_with_timeout(target, &apply_script(&timezone)?, APPLY_DEADLINE)
+/// the target and waits for its boot to settle. Returns what the lookup found.
+pub(crate) fn sync_and_restart(runtime: &Runtime, target: &Distro) -> Result<ExitInfo, String> {
+    let exit = exit_info(runtime)?;
+    let timezone = &exit.timezone;
+    host::guest_script_with_timeout(target, &apply_script(timezone)?, APPLY_DEADLINE)
         .map_err(|error| format!("timezone_apply_failed: {}", host::failure_tail(&error)))
         .and_then(|output| match output.trim() {
             "ok" => Ok(()),
@@ -43,7 +54,7 @@ pub(crate) fn sync_and_restart(runtime: &Runtime, target: &Distro) -> Result<Str
     // the takeover's own short guest deadlines.
     host::guest_script_with_timeout(target, BOOT_WAIT, BOOT_DEADLINE)
         .map_err(|error| format!("target_restart_failed: {}", host::failure_tail(&error)))?;
-    Ok(timezone)
+    Ok(exit)
 }
 
 /// Waits for systemd to finish booting, if the target runs it. A degraded or
@@ -54,7 +65,7 @@ fi
 echo ok
 ";
 
-fn exit_timezone(runtime: &Runtime) -> Result<String, String> {
+fn exit_info(runtime: &Runtime) -> Result<ExitInfo, String> {
     // Asked directly, the service would report the Windows address instead.
     if runtime.policy.allows_domain(LOOKUP_HOST) {
         return Err("timezone_lookup_domain_is_direct".into());
@@ -148,8 +159,10 @@ fn content_length(headers: &str) -> Option<usize> {
 }
 
 /// The timezone in a complete `/v1/info` response, validated as a zoneinfo
-/// name before it is allowed anywhere near a guest script.
-fn parse_info(response: &[u8]) -> Result<String, String> {
+/// name before it is allowed anywhere near a guest script, and the exit the
+/// service saw. The exit is only shown to the user, so a missing or odd one
+/// is left out rather than refusing the takeover.
+fn parse_info(response: &[u8]) -> Result<ExitInfo, String> {
     let (headers, body) = split_response(response)?;
     let status = headers.lines().next().unwrap_or_default();
     if !status.starts_with("http/1.1 200 ") && !status.starts_with("http/1.0 200 ") {
@@ -170,16 +183,23 @@ fn parse_info(response: &[u8]) -> Result<String, String> {
             None => body.to_vec(),
         }
     };
-    #[derive(Deserialize)]
-    struct Info {
-        timezone: String,
-    }
-    let info: Info = serde_json::from_slice(&body)
+    let info: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| "timezone_lookup_failed: no timezone in response")?;
-    if !super::valid_timezone(&info.timezone) {
+    let timezone = info["timezone"]
+        .as_str()
+        .ok_or("timezone_lookup_failed: no timezone in response")?;
+    if !super::valid_timezone(timezone) {
         return Err("timezone_lookup_failed: invalid timezone name".into());
     }
-    Ok(info.timezone)
+    let country = info["countryCode"]
+        .as_str()
+        .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
+        .unwrap_or_default();
+    Ok(ExitInfo {
+        timezone: timezone.to_owned(),
+        ip: info["ip"].as_str().and_then(|ip| ip.parse().ok()),
+        country: country.to_owned(),
+    })
 }
 
 fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
@@ -249,7 +269,10 @@ mod tests {
             ),
             body,
         );
-        assert_eq!(parse_info(&plain), Ok("America/Chicago".into()));
+        assert_eq!(
+            parse_info(&plain).map(|exit| exit.timezone),
+            Ok("America/Chicago".into())
+        );
         assert!(complete(&plain));
         let chunked = response(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked",
@@ -260,10 +283,40 @@ mod tests {
                 &body[16..]
             ),
         );
-        assert_eq!(parse_info(&chunked), Ok("America/Chicago".into()));
+        assert_eq!(
+            parse_info(&chunked).map(|exit| exit.timezone),
+            Ok("America/Chicago".into())
+        );
         let unframed = response("HTTP/1.0 200 OK", body);
-        assert_eq!(parse_info(&unframed), Ok("America/Chicago".into()));
+        assert_eq!(
+            parse_info(&unframed).map(|exit| exit.timezone),
+            Ok("America/Chicago".into())
+        );
         assert!(!complete(&unframed));
+    }
+
+    #[test]
+    fn keeps_the_exit_it_saw_and_drops_an_odd_one_without_refusing() {
+        let ok = |body: &str| parse_info(&response("HTTP/1.1 200 OK", body)).unwrap();
+        assert_eq!(
+            ok(r#"{"ip":"192.0.2.8","countryCode":"US","timezone":"America/Chicago"}"#),
+            ExitInfo {
+                timezone: "America/Chicago".into(),
+                ip: Some(Ipv4Addr::new(192, 0, 2, 8)),
+                country: "US".into(),
+            }
+        );
+        // Only shown to the user: an exit it cannot read is left out, and the
+        // timezone still counts.
+        for body in [
+            r#"{"ip":"2001:db8::8","countryCode":"USA","timezone":"America/Chicago"}"#,
+            r#"{"ip":8,"countryCode":"U1","timezone":"America/Chicago"}"#,
+            r#"{"timezone":"America/Chicago"}"#,
+        ] {
+            let exit = ok(body);
+            assert_eq!(exit.timezone, "America/Chicago", "{body}");
+            assert_eq!((exit.ip, exit.country.as_str()), (None, ""), "{body}");
+        }
     }
 
     #[test]

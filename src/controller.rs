@@ -262,6 +262,25 @@ fn classify(result: Result<(kernel::Ownership, Option<String>), String>) -> Obse
     }
 }
 
+/// A session's last seen public exit, as status reports it: from the
+/// target's own check (`target`) or from the start's timezone lookup
+/// (`takeover_start`).
+fn exit_view(
+    ip: Ipv4Addr,
+    country: &str,
+    checked: u64,
+    matches_residential: bool,
+    source: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ip": ip,
+        "country": country,
+        "checked_unix_seconds": checked,
+        "matches_residential": matches_residential,
+        "source": source,
+    })
+}
+
 fn unix_seconds() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -711,10 +730,29 @@ impl Session {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "invalid_clock")?
             .as_secs();
-        self.recent_exit = Some(
-            serde_json::json!({"ip":observed.ip,"country":observed.country,"checked_unix_seconds":t,"matches_residential":runtime.policy.matches_residence(observed.ip)}),
-        );
+        let matches = runtime.policy.matches_residence(observed.ip);
+        self.recent_exit = Some(exit_view(
+            observed.ip,
+            &observed.country,
+            t,
+            matches,
+            "target",
+        ));
         Ok(())
+    }
+
+    /// The residential exit this takeover's start saw when it looked up the
+    /// timezone through the two hops, shown until an explicit check replaces
+    /// it. It is only shown: nothing is decided by it.
+    pub(crate) fn note_start_exit(&mut self, ip: Ipv4Addr, country: &str) {
+        let Some(runtime) = self.runtime.as_deref() else {
+            return;
+        };
+        let Some(now) = unix_seconds() else {
+            return;
+        };
+        let matches = runtime.policy.matches_residence(ip);
+        self.recent_exit = Some(exit_view(ip, country, now, matches, "takeover_start"));
     }
 
     pub(crate) fn settled_status(&self) -> Result<serde_json::Value, String> {
@@ -1120,5 +1158,22 @@ mod tests {
         let mut controller = Session::new("01234567-89ab-cdef-0123-456789abcdef");
         assert!(controller.watch_round().is_none());
         assert_eq!(controller.watch.checked_unix_seconds, None);
+    }
+
+    #[test]
+    fn a_started_takeover_shows_the_exit_its_timezone_lookup_saw() {
+        let mut session = Session::new("01234567-89ab-cdef-0123-456789abcdef");
+        let exit = Ipv4Addr::new(192, 0, 2, 8);
+        // A scoped takeover has no timezone lookup and nothing to show.
+        session.note_start_exit(exit, "US");
+        assert!(session.recent_exit.is_none());
+        session.runtime = Some(crate::managed::Runtime::for_test(false));
+        session.note_start_exit(exit, "US");
+        let shown = session.recent_exit.as_ref().unwrap();
+        assert_eq!(shown["ip"], "192.0.2.8");
+        assert_eq!(shown["country"], "US");
+        assert_eq!(shown["source"], "takeover_start");
+        assert!(shown["matches_residential"].is_boolean());
+        assert!(shown["checked_unix_seconds"].is_u64());
     }
 }

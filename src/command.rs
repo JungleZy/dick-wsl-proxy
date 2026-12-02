@@ -598,11 +598,11 @@ fn start(
         .map_err(error)?;
     let restarted;
     let mut synced_timezone = None;
+    let mut start_exit = None;
     let result = match &runtime {
         Some(runtime) => {
-            let timezone =
-                environment::timezone::sync_and_restart(runtime, first.target.distribution)
-                    .map_err(|e| Failure::new("timezone_sync_failed", e))?;
+            let exit = environment::timezone::sync_and_restart(runtime, first.target.distribution)
+                .map_err(|e| Failure::new("timezone_sync_failed", e))?;
             // The restart made the snapshot stale: everything below uses a fresh one.
             restarted = host::distributions().map_err(|e| Failure::new("enumeration_failed", e))?;
             let result = preflight(
@@ -614,10 +614,11 @@ fn start(
             )?;
             if !result.passed {
                 let mut refused = serde_json::json!(result);
-                refused["timezone_synced"] = serde_json::json!(timezone);
+                refused["timezone_synced"] = serde_json::json!(exit.timezone);
                 return Ok((2, refused));
             }
-            synced_timezone = Some(timezone);
+            synced_timezone = Some(exit.timezone);
+            start_exit = exit.ip.map(|ip| (ip, exit.country));
             result
         }
         None => first,
@@ -642,6 +643,11 @@ fn start(
     controller
         .start(plan, runtime, expected_generation)
         .map_err(error)?;
+    // The exit the timezone lookup saw is shown until an explicit check
+    // replaces it, so the takeover does not start with an empty exit.
+    if let Some((ip, country)) = start_exit {
+        controller.session(&scope).note_start_exit(ip, &country);
+    }
     Ok((
         0,
         with_timezone(
