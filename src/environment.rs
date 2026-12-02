@@ -348,8 +348,10 @@ if [ "$run_apt" = 1 ]; then
         # The GTK frontends are recommends of fcitx5, so --no-install-recommends
         # drops them; without im-fcitx5.so, GTK apps such as Chrome ignore
         # GTK_IM_MODULE=fcitx.
+        # dbus-user-session gives the systemd user instance, and with it the
+        # fcitx5 service below, a session bus.
         for package in locales language-pack-zh-hans fcitx5 fcitx5-chinese-addons \
-            fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 im-config; do
+            fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 im-config dbus-user-session; do
             if apt-cache show "$package" >/dev/null 2>&1; then
                 packages="$packages $package"
             fi
@@ -396,11 +398,14 @@ if command -v fcitx5 >/dev/null 2>&1 && [ -n "${{DISPLAY:-}}${{WAYLAND_DISPLAY:-
     export GTK_IM_MODULE=fcitx
     export QT_IM_MODULE=fcitx
     export XMODIFIERS=@im=fcitx
-    # WSLg refuses the Wayland input-method protocol, and fcitx5 exits right
-    # away unless its Wayland frontend is disabled.  The GTK module keeps
-    # working through X11 (XWayland) and the session bus.
-    if ! command -v pgrep >/dev/null 2>&1 || ! pgrep -x fcitx5 >/dev/null 2>&1; then
-        fcitx5 -d --disable=wayland >/dev/null 2>&1 || true
+    # The systemd user service keeps fcitx5 running; start it now if it is
+    # not up yet. Without systemd, start fcitx5 directly. WSLg refuses the
+    # Wayland input-method protocol, and fcitx5 exits right away unless its
+    # Wayland frontend is disabled. The GTK module keeps working through X11
+    # (XWayland) and the session bus.
+    if ! command -v pgrep >/dev/null 2>&1 || ! pgrep -u "$(id -u)" -x fcitx5 >/dev/null 2>&1; then
+        systemctl --user --no-block start wsl-proxy-fcitx5.service >/dev/null 2>&1 \
+            || fcitx5 -d --disable=wayland >/dev/null 2>&1 || true
         sleep 1
     fi
 fi
@@ -461,32 +466,59 @@ PROFILE
         if command -v im-config >/dev/null 2>&1; then
             im-config -n fcitx5 || true
         fi
-        install -d -m 0755 /etc/profile.d /etc/skel/.config/autostart
+        # fcitx5 runs as a systemd user service, enabled for every user: the
+        # user's systemd instance starts it with the WSL session and restarts
+        # it if it dies, instead of it belonging to whichever shell or
+        # wsl.exe call happened to start it first. WSLg has no desktop
+        # session, so it waits for the X11 socket, and it runs with the
+        # Wayland frontend disabled because WSLg refuses the input-method
+        # protocol.
+        install -d -m 0755 /etc/systemd/user
+        cat > /etc/systemd/user/wsl-proxy-fcitx5.service <<'UNIT'
+# Written by wsl-proxy.
+[Unit]
+Description=Fcitx 5 input method for WSLg
+ConditionPathExists=/mnt/wslg
+ConditionFileIsExecutable=/usr/bin/fcitx5
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+ExecStartPre=/bin/sh -c 'i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ "$$i" -lt 30 ]; do sleep 1; i=$$((i + 1)); done'
+ExecStart=/usr/bin/fcitx5 --disable=wayland
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+UNIT
+        if ! systemctl --global enable wsl-proxy-fcitx5.service >/dev/null 2>&1; then
+            install -d -m 0755 /etc/systemd/user/default.target.wants
+            ln -sf ../wsl-proxy-fcitx5.service /etc/systemd/user/default.target.wants/wsl-proxy-fcitx5.service
+        fi
+        # Older versions wrote XDG autostart entries, which nothing runs under WSLg.
+        for autostart in /etc/skel/.config/autostart/fcitx5.desktop /root/.config/autostart/fcitx5.desktop; do
+            if [ -f "$autostart" ] && grep -qx 'Exec=fcitx5 -d --disable=wayland' "$autostart"; then
+                rm -f "$autostart"
+            fi
+        done
+        install -d -m 0755 /etc/profile.d
         # The language stays the system default (en_US); only the input method
-        # variables are set here.
+        # variables are set here. A login shell also starts the service when
+        # fcitx5 is not up yet, or fcitx5 itself where systemd does not run.
         cat > /etc/profile.d/wsl-proxy-chinese-input.sh <<'PROFILE'
 export GTK_IM_MODULE=fcitx
 export QT_IM_MODULE=fcitx
 export XMODIFIERS=@im=fcitx
 if command -v fcitx5 >/dev/null 2>&1 && [ -n "${{DISPLAY:-}}${{WAYLAND_DISPLAY:-}}" ]; then
-    if ! command -v pgrep >/dev/null 2>&1 || ! pgrep -x fcitx5 >/dev/null 2>&1; then
-        # WSLg refuses the Wayland input-method protocol, and fcitx5 exits
-        # right away unless that frontend is disabled.
-        fcitx5 -d --disable=wayland >/dev/null 2>&1 || true
+    if ! command -v pgrep >/dev/null 2>&1 || ! pgrep -u "$(id -u)" -x fcitx5 >/dev/null 2>&1; then
+        systemctl --user --no-block start wsl-proxy-fcitx5.service >/dev/null 2>&1 \
+            || fcitx5 -d --disable=wayland >/dev/null 2>&1 || true
     fi
 fi
 PROFILE
-        cat > /etc/skel/.config/autostart/fcitx5.desktop <<'DESKTOP'
-[Desktop Entry]
-Type=Application
-Name=Fcitx 5
-Exec=fcitx5 -d --disable=wayland
-X-GNOME-Autostart-enabled=true
-DESKTOP
-        if [ -d /root ]; then
-            install -d -m 0755 /root/.config/autostart
-            cp /etc/skel/.config/autostart/fcitx5.desktop /root/.config/autostart/fcitx5.desktop
-        fi
         # fcitx5 builds a missing profile from the system language, and under
         # en_US that holds the keyboard alone. A user without a profile of
         # their own starts from this one, so Pinyin is there from the start.
@@ -528,6 +560,40 @@ if [ -n "$environment_user" ]; then
         usermod --append --groups sudo "$environment_user" || true
     fi
 fi
+
+# GUI programs (Chrome, VS Code and others) keep secrets in the login keyring
+# through libsecret. WSLg has no password login to unlock it, so gnome-keyring
+# asks for its password, or for a new keyring's password, whenever a program
+# starts. Every user gets a login keyring without a password instead: gnome-
+# keyring keeps it as a plain-text file and opens it without asking. Secrets
+# stored there are only as safe as the user's home directory. An existing
+# keyring is left alone; rewriting it would lose what it holds.
+keyring_seed() {{
+    keyring_home=$1
+    keyring_owner=$2
+    keyring_dir=$keyring_home/.local/share/keyrings
+    if [ -e "$keyring_dir/login.keyring" ]; then
+        return 0
+    fi
+    install -d -m 0700 "$keyring_dir"
+    printf '%s\n' '[keyring]' 'display-name=login' 'ctime=0' 'mtime=0' \
+        'lock-on-idle=false' 'lock-after=false' > "$keyring_dir/login.keyring"
+    chmod 0600 "$keyring_dir/login.keyring"
+    if [ ! -e "$keyring_dir/default" ]; then
+        printf '%s\n' login > "$keyring_dir/default"
+        chmod 0600 "$keyring_dir/default"
+    fi
+    if [ -n "$keyring_owner" ]; then
+        chown "$keyring_owner" "$keyring_home/.local" "$keyring_home/.local/share" \
+            "$keyring_dir" "$keyring_dir/login.keyring" "$keyring_dir/default" || true
+    fi
+}}
+keyring_seed /etc/skel ""
+for keyring_user_home in /root /home/*; do
+    if [ -d "$keyring_user_home" ]; then
+        keyring_seed "$keyring_user_home" "$(stat -c '%u:%g' "$keyring_user_home" 2>/dev/null)"
+    fi
+done
 
 # Only the keys this tool owns are written; every other wsl.conf setting stays.
 # The takeover needs systemd, so it is enabled on create and on every edit.
@@ -626,8 +692,13 @@ done
 input_profile=missing
 if [ -f /etc/profile.d/wsl-proxy-chinese-input.sh ]; then
     input_profile=outdated
+    # Current: the profile starts the systemd user service, which is installed
+    # and enabled for every user.
     if grep -q -e '--disable=wayland' /etc/profile.d/wsl-proxy-chinese-input.sh 2>/dev/null \
-        && ! grep -q 'zh_CN' /etc/profile.d/wsl-proxy-chinese-input.sh 2>/dev/null; then
+        && grep -q 'wsl-proxy-fcitx5.service' /etc/profile.d/wsl-proxy-chinese-input.sh 2>/dev/null \
+        && ! grep -q 'zh_CN' /etc/profile.d/wsl-proxy-chinese-input.sh 2>/dev/null \
+        && [ -f /etc/systemd/user/wsl-proxy-fcitx5.service ] \
+        && [ -e /etc/systemd/user/default.target.wants/wsl-proxy-fcitx5.service ]; then
         input_profile=current
     fi
 fi
@@ -1261,6 +1332,17 @@ mod tests {
                 "grep -q -e '--disable=wayland' /etc/profile.d/wsl-proxy-chinese-input.sh"
             )
         );
+        assert!(profile.contains("wsl-proxy-fcitx5.service"));
+        assert!(inspect.contains(
+            "grep -q 'wsl-proxy-fcitx5.service' /etc/profile.d/wsl-proxy-chinese-input.sh"
+        ));
+        assert!(setup.contains("cat > /etc/systemd/user/wsl-proxy-fcitx5.service <<'UNIT'"));
+        assert!(inspect.contains("[ -f /etc/systemd/user/wsl-proxy-fcitx5.service ]"));
+        assert!(setup.contains("/etc/systemd/user/default.target.wants/wsl-proxy-fcitx5.service"));
+        assert!(
+            inspect
+                .contains("[ -e /etc/systemd/user/default.target.wants/wsl-proxy-fcitx5.service ]")
+        );
         // An older profile exported zh_CN; the current one must not match that.
         assert!(!profile.contains("zh_CN"));
         assert!(inspect.contains("! grep -q 'zh_CN' /etc/profile.d/wsl-proxy-chinese-input.sh"));
@@ -1275,6 +1357,100 @@ mod tests {
         assert!(inspect.contains(r"'^zh_CN\.utf-?8$'"));
         assert!(setup.contains("wsl_conf_set boot systemd true"));
         assert!(inspect.contains("wsl_conf_get boot systemd"));
+    }
+
+    /// fcitx5 runs as a systemd user service enabled for every user, not from
+    /// XDG autostart, which nothing runs under WSLg.
+    #[test]
+    fn input_method_runs_as_a_systemd_user_service() {
+        let script = setup_script(
+            InstallOptions {
+                chinese: true,
+                ..InstallOptions::default()
+            },
+            None,
+        );
+        let unit = script
+            .split("cat > /etc/systemd/user/wsl-proxy-fcitx5.service <<'UNIT'\n")
+            .nth(1)
+            .expect("fcitx5 unit")
+            .split("\nUNIT\n")
+            .next()
+            .expect("unit end");
+        assert!(unit.contains("ExecStart=/usr/bin/fcitx5 --disable=wayland\n"));
+        assert!(unit.contains("Environment=DISPLAY=:0\n"));
+        assert!(unit.contains("ConditionPathExists=/mnt/wslg\n"));
+        assert!(unit.contains("Restart=on-failure\n"));
+        assert!(unit.contains("/tmp/.X11-unix/X0"));
+        assert!(unit.ends_with("[Install]\nWantedBy=default.target"));
+        // systemd turns `$$` into `$`; a single `$` would be expanded by systemd.
+        assert!(!unit.replace("$$", "").contains('$'));
+        assert!(script.contains("systemctl --global enable wsl-proxy-fcitx5.service"));
+        assert!(script.contains("dbus-user-session"));
+        assert!(!script.contains("cat > /etc/skel/.config/autostart"));
+        assert!(script.contains("grep -qx 'Exec=fcitx5 -d --disable=wayland' \"$autostart\""));
+    }
+
+    /// WSLg has no password login to unlock a keyring, so every user starts
+    /// with a login keyring that has no password; an existing one is kept.
+    #[test]
+    fn users_get_a_login_keyring_without_a_password() {
+        let script = setup_script(InstallOptions::default(), None);
+        assert!(script.contains("keyring_seed /etc/skel \"\""));
+        assert!(script.contains("for keyring_user_home in /root /home/*; do"));
+        assert!(script.contains("'[keyring]' 'display-name=login'"));
+        assert!(script.contains("'lock-on-idle=false' 'lock-after=false'"));
+        assert!(script.contains(r#"if [ -e "$keyring_dir/login.keyring" ]; then"#));
+        // The users are created first, so a new user's home is seeded too.
+        let created = script.find("useradd --create-home").expect("useradd");
+        let seeded = script.find("for keyring_user_home in").expect("seed loop");
+        assert!(created < seeded);
+    }
+
+    /// Runs the keyring step against a fake home with the local `/bin/sh`.
+    #[cfg(unix)]
+    #[test]
+    fn keyring_seed_writes_a_plain_login_keyring_once() {
+        use std::fs;
+        use std::process::Command;
+        let script = setup_script(InstallOptions::default(), None);
+        let function = script
+            .split("keyring_seed() {")
+            .nth(1)
+            .expect("keyring_seed")
+            .split("\n}\n")
+            .next()
+            .expect("function end");
+        let root = std::env::temp_dir().join(format!("wsl-proxy-keyring-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fresh = root.join("fresh");
+        let kept = root.join("kept/.local/share/keyrings");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("login.keyring"), b"GnomeKeyring\n\r\0\n").unwrap();
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "set -eu\nkeyring_seed() {{{function}\n}}\nkeyring_seed \"$1\" \"\"\nkeyring_seed \"$1\" \"\"\nkeyring_seed \"$2\" \"\""
+            ))
+            .arg("sh")
+            .arg(&fresh)
+            .arg(root.join("kept"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let dir = fresh.join(".local/share/keyrings");
+        assert_eq!(
+            fs::read_to_string(dir.join("login.keyring")).unwrap(),
+            "[keyring]\ndisplay-name=login\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n"
+        );
+        assert_eq!(fs::read_to_string(dir.join("default")).unwrap(), "login\n");
+        assert_eq!(
+            fs::read(kept.join("login.keyring")).unwrap(),
+            b"GnomeKeyring\n\r\0\n"
+        );
+        assert!(!kept.join("default").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1296,7 +1472,8 @@ mod tests {
             .expect("launcher body");
         assert!(launcher.contains("export GTK_IM_MODULE=fcitx"));
         assert!(launcher.contains("export XMODIFIERS=@im=fcitx"));
-        assert!(launcher.contains("pgrep -x fcitx5"));
+        assert!(launcher.contains(r#"pgrep -u "$(id -u)" -x fcitx5"#));
+        assert!(launcher.contains("systemctl --user --no-block start wsl-proxy-fcitx5.service"));
         assert!(launcher.contains("fcitx5 -d --disable=wayland"));
     }
 

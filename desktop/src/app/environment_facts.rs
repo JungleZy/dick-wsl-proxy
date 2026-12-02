@@ -87,7 +87,8 @@ pub(crate) fn chrome(features: &Value) -> Component {
 }
 
 /// 中文输入法：zh_CN.UTF-8（不是默认语言）、fcitx5、GTK 输入法模块（Chrome 靠它接输入法）
-/// 和带 `--disable=wayland`、不再导出 zh_CN 的启动脚本。只生成了中文 locale 不算装过：
+/// 和新版启动脚本（带 `--disable=wayland`、不再导出 zh_CN、由 systemd 用户服务
+/// `wsl-proxy-fcitx5.service` 常驻 fcitx5，服务已全局启用）。只生成了中文 locale 不算装过：
 /// 旧版本装 Chrome 也会生成它。
 pub(crate) fn chinese(features: &Value) -> Component {
     let (Some(fcitx5), Some(locale), Some(gtk), Some(profile)) = (
