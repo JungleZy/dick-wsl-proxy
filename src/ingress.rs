@@ -66,6 +66,9 @@ const DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Pause after the system ran out of sockets or buffers, so a still-readable
 /// listener does not turn the loop into a busy retry.
 const RESOURCE_BACKOFF: Duration = Duration::from_millis(50);
+/// How long the accept loop waits for a connection when it holds none back.
+/// It bounds how soon that loop notices a stop.
+const ACCEPT_IDLE_WAIT: Duration = Duration::from_millis(50);
 const MAX_ERROR_BYTES: usize = 512;
 
 /// Owns both exclusive ingress binds and every forwarding worker.
@@ -1012,6 +1015,20 @@ fn admit_tcp(
     }
 }
 
+/// Ends the whole ingress worker when one half of it leaves, whichever way:
+/// a return, `?` or a panic. The other half then sees the stop and returns.
+struct StopOnExit<'a>(&'a Shared);
+
+impl Drop for StopOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.request_stop();
+    }
+}
+
+/// The IPv4 ingress worker: TCP accepting on a thread of its own, the UDP
+/// relay on this one. The UDP relay waits for its metadata lookups, up to
+/// `METADATA_WAIT_TIMEOUT` a batch; new TCP connections no longer wait
+/// behind them.
 fn run(
     plan: Arc<Plan>,
     listener: TcpListener,
@@ -1019,26 +1036,57 @@ fn run(
     shared: Arc<Shared>,
     runtime: Option<Arc<crate::managed::Runtime>>,
 ) -> Result<(), String> {
+    let relay = (Arc::clone(&plan), Arc::clone(&shared), runtime.clone());
+    run_halves(
+        &shared,
+        || accept_tcp(&plan, &listener, &shared, runtime.as_ref()),
+        move || relay_udp(relay.0, udp, relay.1, relay.2),
+    )
+}
+
+/// Runs `accept` on a thread of its own beside `relay` on this one, and
+/// returns the first failure: either half leaving stops the other, which
+/// then returns without one.
+fn run_halves(
+    shared: &Shared,
+    accept: impl FnOnce() -> Result<(), String> + Send,
+    relay: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    thread::scope(|scope| {
+        let accepting = thread::Builder::new()
+            .name("m1-accept".into())
+            .spawn_scoped(scope, || {
+                let _stop = StopOnExit(shared);
+                accept()
+            })
+            .map_err(|error| format!("start TCP accept worker: {error}"))?;
+        let relayed = {
+            let _stop = StopOnExit(shared);
+            relay()
+        };
+        let accepted = accepting
+            .join()
+            .unwrap_or_else(|_| Err("TCP accept worker panicked".into()));
+        relayed.and(accepted)
+    })
+}
+
+/// Accepts guest TCP connections and starts a forwarding worker for each.
+fn accept_tcp(
+    plan: &Arc<Plan>,
+    listener: &TcpListener,
+    shared: &Arc<Shared>,
+    runtime: Option<&Arc<crate::managed::Runtime>>,
+) -> Result<(), String> {
     let mut workers = TcpWorkers {
-        shared: Arc::clone(&shared),
+        shared: Arc::clone(shared),
         handles: Vec::with_capacity(shared.limits.max_tcp),
     };
-    let mut dns_workers = TcpWorkers {
-        shared: Arc::clone(&shared),
-        handles: Vec::with_capacity(MAX_DNS_UDP),
-    };
-    let mut flows: BTreeMap<SocketAddrV4, UdpFlow> = BTreeMap::new();
-    let mut pump = UdpPump::new();
-    let mut pending = Vec::with_capacity(UDP_BATCH);
-    let mut keys = Vec::with_capacity(UDP_BATCH);
-    // Dropped on every exit, including `?`: joins running setups.
-    let mut chain_setups: ChainSetups<SocketAddrV4, UdpChain> = ChainSetups::new();
     // Dropped on exit: the held guest connections close.
     let mut waiting: Vec<WaitingTcp> = Vec::with_capacity(MAX_WAITING_TCP);
     while !shared.is_stopping() {
         let mut made_progress = false;
         workers.reap()?;
-        dns_workers.reap()?;
         let now = Instant::now();
         let mut index = 0;
         while index < waiting.len() {
@@ -1046,14 +1094,7 @@ fn run(
             if !shared.peer_registered(peer) {
                 let entry = waiting.swap_remove(index);
                 made_progress = true;
-                admit_tcp(
-                    entry.client,
-                    peer,
-                    &plan,
-                    &shared,
-                    runtime.as_ref(),
-                    &mut workers,
-                );
+                admit_tcp(entry.client, peer, plan, shared, runtime, &mut workers);
             } else if now.duration_since(waiting[index].since) >= PEER_REUSE_WAIT {
                 waiting.swap_remove(index);
                 made_progress = true;
@@ -1100,8 +1141,77 @@ fn run(
                 }
                 continue;
             }
-            admit_tcp(client, peer, &plan, &shared, runtime.as_ref(), &mut workers);
+            admit_tcp(client, peer, plan, shared, runtime, &mut workers);
         }
+        if !made_progress && !shared.is_stopping() {
+            // A connection held back is looked at again soon; otherwise only
+            // a new connection, or the stop, needs this loop.
+            let wait = if waiting.is_empty() {
+                ACCEPT_IDLE_WAIT
+            } else {
+                POLL_INTERVAL
+            };
+            wait_acceptable(listener, wait)?;
+        }
+    }
+    Ok(())
+}
+
+/// Waits at most `timeout` for a connection to accept. A failed listener is
+/// an error for the whole worker.
+#[cfg(windows)]
+fn wait_acceptable(listener: &TcpListener, timeout: Duration) -> Result<(), String> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    };
+
+    let mut descriptor = WSAPOLLFD {
+        fd: listener.as_raw_socket() as _,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // The listener is owned by this thread's caller throughout the call.
+    let result = unsafe { WSAPoll(&mut descriptor, 1, timeout.as_millis() as i32) };
+    if result == SOCKET_ERROR {
+        let error = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(());
+        }
+        return Err(format!("ingress accept wait failed: {error}"));
+    }
+    if descriptor.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+        return Err("ingress readiness wait found a failed listener".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn wait_acceptable(_listener: &TcpListener, timeout: Duration) -> Result<(), String> {
+    thread::sleep(timeout);
+    Ok(())
+}
+
+/// Relays guest UDP: datagrams in, replies back, and system DNS queries.
+fn relay_udp(
+    plan: Arc<Plan>,
+    udp: UdpSocket,
+    shared: Arc<Shared>,
+    runtime: Option<Arc<crate::managed::Runtime>>,
+) -> Result<(), String> {
+    let mut dns_workers = TcpWorkers {
+        shared: Arc::clone(&shared),
+        handles: Vec::with_capacity(MAX_DNS_UDP),
+    };
+    let mut flows: BTreeMap<SocketAddrV4, UdpFlow> = BTreeMap::new();
+    let mut pump = UdpPump::new();
+    let mut pending = Vec::with_capacity(UDP_BATCH);
+    let mut keys = Vec::with_capacity(UDP_BATCH);
+    // Dropped on every exit, including `?`: joins running setups.
+    let mut chain_setups: ChainSetups<SocketAddrV4, UdpChain> = ChainSetups::new();
+    while !shared.is_stopping() {
+        let mut made_progress = false;
+        dns_workers.reap()?;
         keys.clear();
         // A finished setup installs its flow; its held datagram joins this batch
         // so it gets a fresh kernel authorization before anything is sent.
@@ -1350,7 +1460,7 @@ fn run(
             );
         }
         if !made_progress && !shared.is_stopping() {
-            udp_pump::wait(&listener, &udp, &mut flows, &shared)?;
+            udp_pump::wait(&udp, &mut flows, &shared)?;
         }
     }
     for flow in flows.values() {

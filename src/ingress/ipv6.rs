@@ -639,7 +639,7 @@ fn wait(
 ) -> Result<(), String> {
     let mut failed = [false; super::MAX_UDP];
     super::udp_pump::wait_ready(
-        listener,
+        Some(listener),
         ingress,
         flows.values().map(|flow| flow.socket.as_raw_socket()),
         |index| failed[index] = true,

@@ -1029,3 +1029,98 @@ fn allowlisted_destinations_are_direct_for_tcp_only() {
         Ok((Route::Chain(actual), "allowlist_udp"))
     );
 }
+
+/// Until `shared` is stopped, as an ingress half with nothing to do.
+fn idle_until_stopped(shared: &Shared) -> Result<(), String> {
+    while !shared.is_stopping() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+#[test]
+fn either_ingress_half_failing_stops_the_other_and_its_error_is_returned() {
+    let shared = Shared::new();
+    let result = run_halves(
+        &shared,
+        || idle_until_stopped(&shared),
+        || Err("udp half failed".into()),
+    );
+    assert_eq!(result.unwrap_err(), "udp half failed");
+    assert!(shared.is_stopping());
+
+    let shared = Shared::new();
+    let result = run_halves(
+        &shared,
+        || Err("accept half failed".into()),
+        || idle_until_stopped(&shared),
+    );
+    assert_eq!(result.unwrap_err(), "accept half failed");
+
+    // A panicking accept half is an error for the worker, not a hang.
+    let shared = Shared::new();
+    let result = run_halves(
+        &shared,
+        || -> Result<(), String> { panic!("test accept half panic") },
+        || idle_until_stopped(&shared),
+    );
+    assert_eq!(result.unwrap_err(), "TCP accept worker panicked");
+}
+
+#[test]
+fn a_connection_is_accepted_while_the_udp_half_is_stuck() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let plan = Arc::new(Plan {
+        target: crate::host::Distro {
+            id: "test-id".into(),
+            name: "test-distro".into(),
+            base_path: "test-path".into(),
+            version: 2,
+        },
+        cgroup_ns: "test-cgroup-ns".into(),
+        cgroup_root: "/test-cgroup".into(),
+        boot_id: "test-boot".into(),
+        guest: Ipv4Addr::LOCALHOST,
+        ingress: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18080),
+        origins: Vec::new(),
+        system_dns: None,
+        cookie: 1,
+        ipv6: None,
+    });
+    let shared = Arc::new(Shared::new());
+    let (unstick, stuck) = std::sync::mpsc::channel::<()>();
+    let (shared_ref, plan_ref, listener_ref) = (&shared, &plan, &listener);
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            run_halves(
+                shared_ref,
+                || accept_tcp(plan_ref, listener_ref, shared_ref, None),
+                // Stuck, as on a metadata lookup that does not come back.
+                move || {
+                    let _ = stuck.recv();
+                    Ok(())
+                },
+            )
+        });
+        let _client = TcpStream::connect(address).unwrap();
+        // Admitted: its forwarding worker ran and, with no metadata bridge
+        // in this test, failed its lookup.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&shared.counters)
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("query_transport_closed"))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the connection waited behind the stuck UDP half"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(unstick);
+        assert_eq!(worker.join().unwrap(), Ok(()));
+    });
+    assert!(shared.is_stopping());
+}
