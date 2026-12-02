@@ -174,8 +174,15 @@ done
 
 /// Runs in a login shell, so `/etc/profile.d` (the input method variables)
 /// applies as in a terminal. Exit codes: 66 entry not found, 65 entry without
-/// a usable `Exec`, 127 program not installed. The body is a function so the
-/// shell has read the whole script from standard input before `exec`.
+/// a usable `Exec`, 127 program not installed, otherwise the program's own
+/// code when it fails. The body is a function so the shell has read the whole
+/// script from standard input before it runs anything.
+///
+/// The program runs in a session of its own and the script stays until no
+/// process is left in that session. Many programs hand off to a background
+/// process and exit at once (the tool's Chrome launcher runs the browser with
+/// `nohup … &`). Ending the script there would end `wsl.exe`, and WSL then
+/// reclaims what the program left running, before its window ever shows.
 fn launch_script() -> String {
     format!(
         r#"set -u
@@ -218,7 +225,33 @@ main() {{
             ;;
     esac
     command -v "$1" >/dev/null 2>&1 || exit 127
-    exec "$@" </dev/null >/dev/null 2>&1
+    if ! command -v setsid >/dev/null 2>&1; then
+        exec "$@" </dev/null >/dev/null 2>&1
+    fi
+    # A background job of a non-interactive shell leads no process group, so
+    # setsid starts the new session in place: its ID is the job's PID.
+    setsid "$@" </dev/null >/dev/null 2>&1 &
+    leader=$!
+    wait "$leader"
+    status=$?
+    [ "$status" -eq 0 ] || exit "$status"
+    while session_alive "$leader"; do
+        sleep 2
+    done
+    exit 0
+}}
+# Whether any live process still belongs to session $1. Fields after the
+# command name in /proc/PID/stat: state, parent, group, session.
+session_alive() {{
+    session=$1
+    for stat in /proc/[0-9]*/stat; do
+        line=""
+        read -r line 2>/dev/null < "$stat" || continue
+        set -- ${{line##*) }}
+        [ "$#" -ge 4 ] || continue
+        [ "$1" != Z ] && [ "$4" = "$session" ] && return 0
+    done
+    return 1
 }}
 main "$@"
 "#
@@ -501,6 +534,20 @@ mod tests {
         };
         assert_eq!(launch("editor.desktop"), Some(0));
         assert_eq!(launch("actions.desktop"), Some(0));
+        // A program that leaves a background process and exits: the script
+        // stays until that process is gone too.
+        entry(
+            "background.desktop",
+            "Type=Application\nName=Background\nExec=sh -c 'sleep 2 &'",
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(launch("background.desktop"), Some(0));
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+        entry(
+            "failing.desktop",
+            "Type=Application\nName=Failing\nExec=sh -c 'exit 3'",
+        );
+        assert_eq!(launch("failing.desktop"), Some(3));
         assert_eq!(launch("missing.desktop"), Some(127));
         assert_eq!(launch("nowhere-to-be-found.desktop"), Some(66));
         entry("empty.desktop", "Type=Application\nName=Empty");
