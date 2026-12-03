@@ -1,0 +1,5 @@
+# 送进 WSL 执行的脚本必须是 LF：它们由 include_str! 原样编进程序，CRLF 会让
+# /bin/sh 把 `export LC_ALL\r` 当成变量名报错（预检失败 probe_failed）。
+# 这里不管本机 git 的 core.autocrlf 怎么设，都按 LF 检出。
+src/guest/** text eol=lf
+*.sh text eol=lf

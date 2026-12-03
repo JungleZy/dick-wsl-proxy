@@ -414,6 +414,26 @@ fn snapshot(
 mod tests {
     use super::*;
 
+    /// 编进程序、送进 WSL 执行的脚本里不能有 CR：Windows 上 git 的 core.autocrlf
+    /// 把它们检出成 CRLF 时，/bin/sh 会把 `export LC_ALL\r` 当成变量名报错，
+    /// 每次预检都失败（probe_failed）。仓库的 .gitattributes 规定它们按 LF 检出。
+    #[test]
+    fn embedded_guest_scripts_use_unix_line_endings() {
+        for (name, script) in [
+            ("probe.sh", SCRIPT),
+            ("kernel.py", include_str!("guest/kernel.py")),
+            ("kernel_env.py", include_str!("guest/kernel_env.py")),
+            ("exit_probe.py", include_str!("guest/exit_probe.py")),
+            ("dns_probe.py", include_str!("guest/dns_probe.py")),
+            ("https_probe.py", include_str!("guest/https_probe.py")),
+        ] {
+            assert!(
+                !script.contains('\r'),
+                "src/guest/{name} 含有 CR：请按 .gitattributes 用 LF 重新检出"
+            );
+        }
+    }
+
     #[test]
     fn records_preserve_empty_success_and_failure() {
         let records = parse("protocol\tok\t77736c2d70726f78792d6d302d7631\nbaseline.empty\tok\t\nbaseline.failed\tfailed\t\n").unwrap();
