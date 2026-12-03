@@ -8,7 +8,7 @@ Windows desktop app `wsl-proxy-desktop` · controller and CLI `wsl-proxyctl`
 
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)
 ![WSL](https://img.shields.io/badge/WSL2-NAT%20mode-4E9A06)
-![Source version](https://img.shields.io/badge/source%20version-0.2.0-informational)
+![Source version](https://img.shields.io/badge/source%20version-0.7.0-informational)
 [![Latest release](https://img.shields.io/github/v/release/JungleZy/dick-wsl-proxy?include_prereleases&label=latest%20release)](https://github.com/JungleZy/dick-wsl-proxy/releases)
 ![Rust](https://img.shields.io/badge/Rust-2024%20edition-B7410E)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -52,7 +52,7 @@ It is not a general-purpose VPN: it handles the WSL2 distributions you choose, a
 - **IPv6**: taken over when the target has global IPv6; otherwise the target's external IPv6 is blocked.
 - **Docker containers**: traffic from Docker bridge networks in the target is proxied too.
 - **Timezone follows the exit**: the target's timezone is set to the residential exit's timezone so that the timezone and IP agree.
-- **Desktop app**: the home page lists every environment as a card that starts, stops and restores its takeover directly, above the traffic chart and event timeline; the Environments page manages distributions (the create form has a hostname field, plus components, timezone, backup and delete) and their residential proxies, with a read-only detail that can test the proxy; rules, connection records, run log and settings; a tray icon.
+- **Desktop app**: the home page lists every environment as a card that starts, stops and restores its takeover directly, above the traffic chart and event timeline; the title bar says how many environments are taken over and how many need recovery. The Environments page manages distributions (the create form has a hostname field, plus components, timezone, backup and delete) and their residential proxies, with a read-only detail that can test the proxy; an "Installed apps" window launches the environment's graphical apps, can put an app on the Windows desktop and upgrades packages in one click. Also rules, connection records, run log and settings; a tray icon that starts and stops each environment; a status island at the top of the screen. Why an action failed pops up as a notification at the top right of the window.
 - **Crash recovery**: takeover state is written to recovery records. If the controller crashes, a separate holder process keeps the port and the rules keep blocking; `status` and `stop` restore explicitly.
 
 ## How it works
@@ -85,6 +85,7 @@ UDP never goes direct on purpose: a web page could use an allowlisted STUN serve
 - **With fake-ip off**, those queries go through both hops to the policy's DoH upstream `dns_upstream`. A new configuration store is pre-filled with Google DoH (`8.8.8.8:443`, `dns.google`).
 - **Allowlisted names** are sent by Windows straight to a domestic DoH upstream, AliDNS by default (`223.5.5.5:443`, `dns.alidns.com`), so directly connected sites get nearby addresses. If that upstream is unreachable or answers unusably, the query goes through both hops instead. The target receives a `198.18.x.x` alias address, and only TCP to that alias goes direct.
 - **Caching**: an answer that expired less than an hour ago is returned first (with a 30-second TTL) while it is refreshed in the background. Stale answers also come from the configured upstream; they are not local resolution.
+- **Errors are answered, not left to time out**: a failed upstream query gets SERVFAIL, a query refused locally gets REFUSED, and a malformed message gets FORMERR. Error answers are not cached.
 
 ## Read this first
 
@@ -98,30 +99,33 @@ On every start of a takeover, after the preflight passes and you confirm, and be
 
 If the timezone cannot be looked up, or the target lacks its data under `/usr/share/zoneinfo`, the takeover does not start. Stopping does not restore the old timezone.
 
-**2. Connections opened before the rules are in place stop working during the takeover.**
+**2. Stopping a takeover from the desktop app shuts the distribution down.**
+Once the stop succeeds and the environment is idle, the backend runs `wsl --terminate` on it, so programs started during the takeover exit instead of carrying on with a direct connection. This applies to a single stop, **Restore** when recovery is needed, **Stop all takeovers** and the stops before quitting the app; a distribution that was not running counts as shut down. If shutting it down fails, the stop still stands, and the UI and run log say it could not be confirmed. The CLI `stop` does not shut the distribution down.
+
+**3. Connections opened before the rules are in place stop working during the takeover.**
 A program that connects after the restart but before the rules are installed (a VPN or Tailscale started at boot, for example) is neither proxied nor left direct:
 
 - its TCP connections are reset on their next packet, and the program reconnects through the proxy;
 - its UDP packets are dropped. A fixed-port UDP program such as WireGuard stays down for the whole takeover, and restarting it does not help (same port, same old connection-tracking entry). Turn off its start at boot and start it once the takeover is running, so its traffic goes through the residential proxy like other UDP (not tested).
 
-**3. A target with global IPv6 cannot use domain allowlists.**
+**4. A target with global IPv6 cannot use domain allowlists.**
 In that case any domain or domain-suffix entry in the policy makes the start fail (`ipv6_domain_allowlist_unsupported`). A new configuration store already contains suffixes, so clear both domain columns on the Rules page first. The refusal happens after the timezone change and restart.
 
-**4. Two side effects of fake-ip.**
+**5. Two side effects of fake-ip.**
 `198.19.x.x` addresses inside the target are expected. A name that does not exist shows up as a failed connection rather than NXDOMAIN.
 
-**5. The residential password is stored in plain text.**
+**6. The residential password is stored in plain text.**
 The residential server, username and password are kept in `desktop.sqlite` next to the EXE, with no extra encryption beyond the Windows account's file permissions. Uninstalling does not delete it. Never commit an `.env` file or a password.
 
-**6. Process exit does not mean the network is restored.**
+**7. Process exit does not mean the network is restored.**
 Closing the window, killing a process or a controller crash does not restore direct routing; the rules keep blocking. You must stop explicitly; see [Stopping and recovery](#stopping-and-recovery).
 
 The exception is a restart of the target or of WSL: after the target restarts on its own, shuts down when idle, or after `wsl --shutdown`, this takeover's rules no longer apply and the target's new connections go direct. The check that runs about every 30 seconds then puts drop-only rules in the target (every new connection its own processes start, except to loopback, is dropped), and the environment is marked as needing recovery; click **Restore** to go direct. The block also drops what the target's Docker networks seen during the takeover forward; a network never seen during the takeover is not covered. Until that check, up to about 30 seconds, connections go direct. Without a running backend, the process holding the ingress ports does the same; once you reconnect, the backend does it.
 
-**7. Isolation has been measured on one kernel only.**
+**8. Isolation has been measured on one kernel only.**
 "Other distributions are unaffected" was measured only on WSL kernel 6.18.58.1. A target whose kernel is older or cannot be read is refused by the preflight until WSL is updated. Whether an update gets past this floor has not been tested.
 
-**8. Release packages are unsigned.**
+**9. Release packages are unsigned.**
 The SHA-256 checksum shows the file is intact; it does not identify the publisher. Packages released after v0.1.11 also carry a GitHub build provenance attestation, which shows the release pipeline of this repository built them; that is not a code signature either, and Windows still warns about an unknown publisher.
 
 ## Requirements
@@ -204,15 +208,17 @@ The first time the main window opens, a guided tour starts and walks through the
 2. **Rules**: fill the direct rules one per line in three columns (IP / CIDR, exact domain, domain suffix), then click **Save rules**. A new configuration store comes pre-filled with suffixes of common services in mainland China.
 3. **Environments**: click the distribution to take over. The **Residential proxy** section of its details is read-only (protocol, server, username, password and ingress port; the app assigns the port). To change it, click **Edit** at the top right:
    - in the **Residential proxy** section, pick the protocol (SOCKS5 or HTTP, whichever the provider gives for the address), then enter its server IPv4, port, username and password (the password is shown in plain text);
-   - click **Save residential proxy**. Each environment is saved separately.
+   - click **Save** at the bottom of the form. When only the residential proxy changed, only it is saved, with no component reinstall and no restart; each environment is saved separately.
    - To check the residential proxy first, click **Test** at the bottom right of the **Residential proxy** section. It asks for confirmation, because the direct path sends the username and password in plain text without the first hop; the result opens in a dialog.
-4. Click **Start takeover**: every row of the environment list has it on the right, and so do the environment cards on the home page and **Takeover** at the top right of the details. Without a saved residential proxy, or with unsaved changes on a page, it says why instead of starting.
+4. Click **Start**: every row of the environment list has it on the right, and so do the environment cards on the home page; at the top right of the details it is **Takeover**, and the tray menu's **Start or stop takeover** can start each environment too. Without a saved residential proxy, or with unsaved changes on a page, a notification at the top right of the window says why instead of starting.
    - The preflight runs automatically.
    - If the distribution has no `nftables`, the app asks whether to install it with apt; once installed it runs the preflight again.
    - If kernel modules are missing, the app asks whether to load the ones already in the distribution.
    - A confirmation dialog then states that the timezone will change and the target will restart. The takeover starts once you confirm.
    - Several environments can be taken over at once, each started and stopped on its own. At most one of them may run Docker: starting an environment whose Docker is running is refused while another takeover already covers container networks.
-5. **Stop**: click **Stop takeover** on the environment list or a home card, or **Stop** at the top right of the details, or **Stop all takeovers** in the tray menu.
+5. **Stop**: click **Stop** on the environment list, a home card or the top right of the details, or use that environment's **Stop takeover** under **Start or stop takeover** in the tray menu, or **Stop all takeovers**. Once the stop succeeds, the distribution is shut down (see item 2 of [Read this first](#read-this-first)).
+
+When an action fails (a takeover that does not start, a preflight that does not pass), the reason pops up as a notification at the top right of the window. It stays until you close it with × or start the next action.
 
 When **creating an environment**, the default user name and password and the environment's residential proxy (protocol, server, port, username, password) are all required before **Create and set up** can be clicked; an optional hostname can be entered (empty means the environment name); the proxy is saved to the new environment once it exists, and the app assigns its ingress port.
 
@@ -225,17 +231,21 @@ The desktop UI is in Chinese; the labels above are translations.
 | Page | Purpose |
 | --- | --- |
 | Home | One fixed-size card per environment, laid out horizontally and scrolled sideways when they overflow; each card starts, stops or restores its takeover, and clicking it opens the environment. Below is the traffic chart summed over all environments (a zero baseline and time axis while idle) and the event timeline |
-| Environments | Distribution list on the left (each row shows proxy/takeover state, with its start/stop button) and a read-only detail on the right: system information, residential proxy (test result in a dialog), capabilities and takeover basics. Changes go through **Edit WSL environment**. Create, edit components, change timezone, back up and delete require no takeover in progress |
+| Environments | Distribution list on the left (each row shows proxy/takeover state, with its start/stop button) and a read-only detail on the right: system information, residential proxy and ingress port (test result in a dialog), capabilities and takeover basics. Changes go through **Edit WSL environment**. Create, edit components, change timezone, back up and delete (the last four require that this environment is not taken over); **Apps** opens the installed apps window |
 | Rules | Direct rules in three columns: IP / CIDR, exact domain, domain suffix |
 | Connections | Connection records (the newest 50,000 finished connections are kept), check public exit, export redacted diagnostics, reset DNS aliases |
 | Logs | Run log with search and All / Errors / Warnings filters |
-| Settings | Network and DNS, forwarding limits, desktop (start at login), WSL platform, about (update check and upgrade, rerun the guided tour) |
+| Settings | Network and DNS, forwarding limits, desktop (start at login, status island, system notifications, opacity of the island and the apps window), WSL platform, about (update check and upgrade, rerun the guided tour) |
 
 ### Tray and closing the window
 
 - **Closing the window only hides it to the tray; the proxy keeps running.** If the tray icon could not be shown (for example, Explorer was not ready at login), closing quits the window and leaves the backend running.
 - **The tray icon shows whether a takeover is running.** A green shield with a light sweeping along its pulse line means a takeover is running; a still grey shield means idle; red means recovery is needed; amber with a flat line means the backend state is unconfirmed (a takeover may still be in effect). Hover to see the state and the target distribution, or "N environments" when several are taken over; the icon is red as soon as any environment needs recovery.
-- Click the tray icon to open the main window. The right-click menu shows the current state at the top, and its main action follows the state: **Open Environments** when idle, **Stop all takeovers** during a takeover (one confirmation, then each environment is stopped in turn), **Go to recovery** (opens that environment's page) when recovery is needed, **Reconnect backend** when the backend is not reachable. It also offers **Check public exit**, **View connection records**, **View run log** and **Start at login**.
+- Click the tray icon to open the main window. The right-click menu shows the current state at the top, and its main action follows the state: **Open Environments** when idle, **Stop all takeovers** during a takeover (one confirmation, then each environment is stopped in turn), **Go to recovery** (opens that environment's page) when recovery is needed, **Reconnect backend** when the backend is not reachable. It also offers **Check public exit**, **View connection records**, **View run log**, **Start at login** and **Show status island**.
+- **Start or stop takeover** in the tray menu lists what each environment can do (start takeover, stop takeover, restore direct). Starting needs the preflight and confirmation in the main window, so it brings the window up; stopping and restoring are confirmed right there in a system message box (the default button is **No**) and then run without opening the main window. **Stop all takeovers** is confirmed the same way.
+- When an environment needs recovery, when the backend is lost for more than 30 seconds after it had been confirmed, or when a one-click upgrade fails, the tray shows a Windows notification; turn it off under **Settings › Desktop**.
+- The status island at the top of the screen shows the takeover state, exit and speeds; it expands when the pointer rests on it and can check the exit or stop the takeover. Turn it off in Settings or the tray menu.
+- When started at login, only the tray icon and the status island appear, not the main window.
 - **Exit** in the tray menu: when idle, it shuts the backend down and quits; during a takeover it asks first, then stops the takeover, restores direct routing, shuts the backend down and quits. It does not quit if any step fails.
 - If the desktop process is killed or crashes, the backend keeps running; reopen the app to reconnect.
 - Only one desktop window runs at a time. Opening it again brings the existing window to the front.
@@ -267,7 +277,7 @@ The "Updates" group under Settings › About:
 
 - **Check**: 15 seconds after the app opens it asks GitHub for a newer release, then once a day; "Check for updates" asks right away. It goes through the host SOCKS5 when one is saved, direct if that fails, never through the residential proxy. Every check shows GitHub your exit IP; turn off "Check for updates automatically" if the app should not go online by itself.
 - **Notice**: a newer release is announced once, and the status bar shows it next to the version.
-- **Upgrade**: after you click "Upgrade to vX" and confirm, the app downloads the package (about 41 MB), checks it against the SHA-256 published with the release, closes its window, runs the new package's `install.ps1`, reopens itself and shows the result. The window usually takes a minute or two to come back, with no progress shown meanwhile; do not open the app yourself, or the installer refuses the upgrade (the open window then shows why).
+- **Upgrade**: after you click "Upgrade to vX" and confirm, the app downloads the package (about 11 MB), checks it against the SHA-256 published with the release, closes its window, runs the new package's `install.ps1`, reopens itself and shows the result. The window usually takes a minute or two to come back, with no progress shown meanwhile; do not open the app yourself, or the installer refuses the upgrade (the open window then shows why).
 
 One-click upgrade needs all of these. When either of the first two is missing, the Upgrade button is greyed out with the reason beside it; the execution policy is checked only after you click Upgrade, and if it does not allow scripts the app says so and downloads nothing:
 
@@ -284,9 +294,18 @@ The Environments page can create a distribution (Ubuntu-24.04 by default, option
 - The create form has a **hostname** field; it is written to `[network] hostname` in `/etc/wsl.conf`, and that is the device name desktop apps such as Claude show. Left empty, the environment name is used (an underscore in it becomes a hyphen and the name is capped at 63 bytes). Only letters, digits, dots and hyphens are allowed, and case is kept as typed. Only new environments get it, and editing never renames an existing distribution;
 - A new distribution with `apt-get` (such as Ubuntu or Debian) gets the system language `LANG=en_US.UTF-8` and `LANGUAGE=en_US:en` with no `LC_ALL`; Chrome in it reports en-US for both its language (`navigator.language`) and the Intl locale (not yet tested by creating a distribution from the desktop app). The Chinese input method only adds fcitx5 Pinyin and the zh_CN locale without making it the default language, and Pinyin stays the default input method;
 - saving an edit with Chrome or the Chinese input method selected switches the system language to that en_US setting;
+- creating or editing an environment gives every user in the distribution (including users added later) a default login keyring with no password, so programs that store passwords through libsecret, such as Chrome and VS Code, no longer ask for a password at every start; the cost is that the passwords they store are kept in plain text in the user's home directory. Users who already have a `login.keyring` are left alone;
+- the edit form has a single **Save**: when only the residential proxy changed, nothing is reinstalled and nothing restarts; when components change and the distribution must restart, it asks first;
 - editing components or changing the timezone restarts the distribution;
 - deleting unregisters the distribution and removes all its files;
 - reading a distribution's details starts it if it is not running.
+
+### Installed apps window
+
+**Apps** at the top right of the environment details opens the "Installed apps" window, which lists the environment's graphical apps; click one to launch it as the default user. While the environment is not taken over, the top of the window warns that apps will connect directly.
+
+- Right-click an app: **Hide** stops listing it; **Put on desktop** creates a Windows desktop shortcut that launches it through WSL's own `wslg.exe`, with no console window.
+- The upgrade icon in its title bar runs `apt-get update` and `apt-get -y upgrade` as root in the environment right away, shows the stage and progress, and writes the result at the top of the window. It also works during a takeover, downloading through that environment's takeover.
 
 ## Command line
 
@@ -412,7 +431,7 @@ The policy is a JSON file of at most 1 MiB; unknown fields are rejected. Minimal
 
 **Normal stop**
 
-- Desktop: **Stop** at the top right of the details, **Stop takeover** on the environment list or a home card, or **Stop all takeovers** in the tray.
+- Desktop: **Stop** at the top right of the details or on the environment list or a home card, or stop it under **Start or stop takeover** in the tray menu, or **Stop all takeovers**. Once the stop succeeds, the distribution is shut down.
 - CLI: send `{"command":"stop"}` in the original session.
 
 **Window closed, backend still running**
@@ -476,7 +495,7 @@ Yes. Only queries to the system resolver are taken over; queries sent straight t
 Update WSL first: **Settings › WSL platform** in the desktop app, or `wsl --update` in PowerShell.
 
 **Is the proxy still running after I close the window?**
-Yes. Closing only hides the window to the tray, and the backend keeps the takeover. To stop, use **Stop takeover** on Home or the tray menu.
+Yes. Closing only hides the window to the tray, and the backend keeps the takeover. To stop, use **Stop** on a home card or the tray menu.
 
 **How do I remove everything after uninstalling?**
 Turn off start at login in Settings before uninstalling, then delete the install directory (with `desktop.sqlite`) and `%LOCALAPPDATA%\WSLProxyLab` by hand. Inside the distribution, remove the timezone setting in `/etc/wsl.conf`, `/etc/modules-load.d/wsl-proxy.conf` and `wsl-proxy-tables.service` yourself.
@@ -583,6 +602,7 @@ Issues and pull requests are welcome. Contributions of code and documentation ar
 ## Security notes
 
 - Residential proxy credentials are stored in plain text in `desktop.sqlite` next to the EXE, protected only by the Windows account's file permissions.
+- The keyring the app gives the distribution's users has no password, so passwords that Chrome and similar programs store in it are kept in plain text in that user's home directory, readable by anyone who can read the directory.
 - The named pipe between the desktop app and the backend accepts only processes of the same Windows account whose integrity level is not lower than the backend's ([decision 21](docs/decisions.md)). When the backend runs as administrator, normal-privilege processes cannot reach it.
 - The direct path of the residential proxy test sends the residential username and password in plain text without the first hop, and the residential provider sees your real IP. The app therefore asks for confirmation before testing.
 - "Export redacted diagnostics" keeps only states and numeric counters, with no destination addresses, domains or credentials; still treat the file as internal.
