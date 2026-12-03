@@ -391,6 +391,8 @@ impl Desktop {
             alerts: super::alerts::Alerts::default(),
             opacity,
             updater: super::update::Updater::new(),
+            // 第一次打开时从第一步开始引导；首页正好是第一步的页面。
+            onboarding: (!super::onboarding::done_preference()).then_some(0),
         };
         this.send(Kind::Bootstrap, Value::Null, cx);
         cx.spawn_in(window, async move |view, cx| {

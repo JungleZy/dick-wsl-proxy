@@ -18,6 +18,7 @@ mod integrity;
 mod island;
 mod launcher;
 mod model;
+mod onboarding;
 mod opacity;
 mod overview;
 mod policy;

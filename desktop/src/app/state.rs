@@ -221,6 +221,8 @@ pub(crate) struct Desktop {
     pub(crate) opacity: gpui_kit::Entity<gpui_kit::component::slider::SliderState>,
     /// 检查更新与一键升级，见 [`super::update`]。
     pub(crate) updater: super::update::Updater,
+    /// 使用引导进行到第几步（[`super::onboarding::STEPS`] 的下标）；没在引导时为 `None`。
+    pub(crate) onboarding: Option<usize>,
 }
 
 /// 一条待弹出的提醒。`warning` 的要用户自己关掉；其余几秒后自动消失。

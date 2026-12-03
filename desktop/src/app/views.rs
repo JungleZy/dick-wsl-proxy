@@ -3455,6 +3455,21 @@ impl Desktop {
                     |this, cx| this.update_panel(cx),
                 )),
         );
+        let onboarding_view = view.clone();
+        let about = about.group(
+            SettingGroup::new()
+                .title("使用引导")
+                .description("第一次打开时自动显示，带你认识各个页面；随时可以再看一遍。")
+                .item(setting_row("重新运行引导", move |_| {
+                    let view = onboarding_view.clone();
+                    Button::new("settings-onboarding")
+                        .icon(design_icon("refresh", 15., MUTED))
+                        .label("开始")
+                        .on_click(move |_, _, cx: &mut App| {
+                            view.update(cx, |this, cx| this.start_onboarding(cx));
+                        })
+                })),
+        );
         let settings = Settings::new("settings")
             .sidebar_width(px(180.))
             .sidebar_size_range(px(160.)..px(240.))
@@ -3617,6 +3632,7 @@ impl Render for Desktop {
                     .child(self.sidebar(cx))
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_col()
                             .flex_1()
@@ -3633,7 +3649,9 @@ impl Render for Desktop {
                             )
                             .when_some(self.page_save_scope(), |column, scope| {
                                 column.child(self.save_footer(scope, cx))
-                            }),
+                            })
+                            // 使用引导盖在内容区上，侧栏不盖，见 [`super::onboarding`]。
+                            .children(self.onboarding_overlay(cx)),
                     ),
             )
             .child(self.status_bar(cx))

@@ -198,6 +198,8 @@ See [Building from source](#building-from-source).
 
 Keep `wsl-proxy-desktop.exe` and the matching version of `wsl-proxyctl.exe` in the same directory (the installer already does), and open the former. On first launch it starts `wsl-proxyctl.exe` in the background as the current user, as a resident backend.
 
+The first time the main window opens, a guided tour starts and walks through the steps below page by page. You can skip it at any time and run it again from "Onboarding" under Settings › About.
+
 1. **Settings**: under **Network and DNS**, check the host SOCKS5 address, adjust DNS if needed, and click **Save settings**. A fresh install must save once before any takeover can start.
 2. **Rules**: fill the direct rules one per line in three columns (IP / CIDR, exact domain, domain suffix), then click **Save rules**. A new configuration store comes pre-filled with suffixes of common services in mainland China.
 3. **Environments**: click the distribution to take over. The **Residential proxy** section of its details is read-only (protocol, server, username, password and ingress port; the app assigns the port). To change it, click **Edit** at the top right:
@@ -227,7 +229,7 @@ The desktop UI is in Chinese; the labels above are translations.
 | Rules | Direct rules in three columns: IP / CIDR, exact domain, domain suffix |
 | Connections | Connection records (the newest 50,000 finished connections are kept), check public exit, export redacted diagnostics, reset DNS aliases |
 | Logs | Run log with search and All / Errors / Warnings filters |
-| Settings | Network and DNS, forwarding limits, desktop (start at login), WSL platform, about (update check and upgrade) |
+| Settings | Network and DNS, forwarding limits, desktop (start at login), WSL platform, about (update check and upgrade, rerun the guided tour) |
 
 ### Tray and closing the window
 
