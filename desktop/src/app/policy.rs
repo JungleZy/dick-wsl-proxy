@@ -3,7 +3,7 @@
 use gpui_kit::{prelude::*, *};
 
 use super::state::Desktop;
-use super::theme::{RULE, SURFACE, SURFACE_SOFT, app_rgb as rgb};
+use super::theme::{RADIUS_CARD, RADIUS_CONTROL, RULE, SURFACE, SURFACE_SOFT, app_rgb as rgb};
 use super::views::card_header;
 
 impl Desktop {
@@ -16,7 +16,7 @@ impl Desktop {
                 self.field(label, hint, state, true)
                     .p_3()
                     .bg(rgb(SURFACE_SOFT))
-                    .rounded_md()
+                    .rounded(px(RADIUS_CONTROL))
             };
         div()
             .flex()
@@ -28,7 +28,7 @@ impl Desktop {
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(RULE))
-            .rounded_md()
+            .rounded(px(RADIUS_CARD))
             .child(card_header(
                 "直连规则",
                 "每行一个；命中任一条的 TCP 连接直连，不走代理链；UDP（含 QUIC）一律走代理链。",

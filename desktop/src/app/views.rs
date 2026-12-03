@@ -29,6 +29,7 @@ use super::environment_facts::{self, Component, ComponentState, Systemd};
 use super::model::{EnvironmentEditor, Field, LogFilter, Page, RuntimeLog, UiAction};
 use super::state::Desktop;
 use super::theme::{
+    RADIUS_CARD, RADIUS_CONTROL,
     ACCENT, ACCENT_SOFT, AMBER, HOVER, INK, MONO_FONT, MUTED, PAPER, PRIMARY, RULE, RUST,
     SELECTED_BG, SIDEBAR_BG, SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL, WARNING_BG, app_rgb as rgb,
 };
@@ -266,7 +267,7 @@ pub(crate) fn card(title: &'static str, caption: &'static str, body: impl IntoEl
         .bg(rgb(SURFACE))
         .border_1()
         .border_color(rgb(RULE))
-        .rounded_md()
+        .rounded(px(RADIUS_CARD))
         .child(card_header(title, caption))
         .child(body)
 }
@@ -503,7 +504,7 @@ impl Desktop {
             .w_full()
             .h(px(40.))
             .px(px(6.))
-            .rounded_md()
+            .rounded(px(RADIUS_CONTROL))
             .text_sm()
             .on_click(cx.listener(move |this, _, _, cx| this.open_page(page, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -658,7 +659,7 @@ impl Desktop {
                 .pr_1()
                 .py_1()
                 .bg(rgb(super::theme::DANGER_BG))
-                .rounded_md()
+                .rounded(px(RADIUS_CONTROL))
                 .text_color(rgb(RUST))
                 .child(design_icon("info", 16., RUST))
                 .child(
@@ -1048,7 +1049,7 @@ impl Desktop {
                             div()
                                 .p_2()
                                 .bg(rgb(SURFACE_SOFT))
-                                .rounded_md()
+                                .rounded(px(RADIUS_CONTROL))
                                 .font_family(MONO_FONT)
                                 .text_sm()
                                 .truncate()
@@ -1215,7 +1216,7 @@ impl Desktop {
                     .gap_1()
                     .p_2()
                     .bg(rgb(SURFACE_SOFT))
-                    .rounded_md()
+                    .rounded(px(RADIUS_CONTROL))
                     .child(div().text_sm().text_color(rgb(MUTED)).child("环境名称"))
                     .child(
                         div().text_sm().font_family(MONO_FONT).child(
@@ -1341,7 +1342,7 @@ impl Desktop {
                                 .min_w(px(150.))
                                 .p_2()
                                 .bg(rgb(SURFACE_SOFT))
-                                .rounded_md()
+                                .rounded(px(RADIUS_CONTROL))
                                 .child(
                                     Checkbox::new("env-install-zsh")
                                         .label("安装 zsh")
@@ -1359,7 +1360,7 @@ impl Desktop {
                                 .min_w(px(150.))
                                 .p_2()
                                 .bg(rgb(SURFACE_SOFT))
-                                .rounded_md()
+                                .rounded(px(RADIUS_CONTROL))
                                 .child(
                                     Checkbox::new("env-install-chrome")
                                         .label("安装 Chrome")
@@ -1377,7 +1378,7 @@ impl Desktop {
                                 .min_w(px(150.))
                                 .p_2()
                                 .bg(rgb(SURFACE_SOFT))
-                                .rounded_md()
+                                .rounded(px(RADIUS_CONTROL))
                                 .child(
                                     Checkbox::new("env-install-chinese")
                                         .label("中文输入法")
@@ -1491,7 +1492,7 @@ impl Desktop {
             // 卡片少时右边也是这条底色，不露出页面底色。
             .px_2()
             .bg(rgb(SURFACE))
-            .rounded_md()
+            .rounded(px(RADIUS_CONTROL))
             .overflow_x_scroll();
         for (index, distro) in self.distributions.iter().enumerate() {
             row = row.child(self.home_environment_tile(index, distro, locked, cx));
@@ -1605,7 +1606,7 @@ impl Desktop {
             .bg(rgb(SURFACE_SOFT))
             .border_1()
             .border_color(rgb(RULE))
-            .rounded_md()
+            .rounded(px(RADIUS_CONTROL))
             .hover(|style| style.bg(rgb(HOVER)))
             .child(
                 div()
@@ -1800,7 +1801,7 @@ impl Desktop {
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(RULE))
-            .rounded_md()
+            .rounded(px(RADIUS_CARD))
             .h_full()
             .min_h_0()
             .child(
@@ -1827,7 +1828,7 @@ impl Desktop {
                             .items_center()
                             .border_1()
                             .border_color(rgb(RULE))
-                            .rounded_md()
+                            .rounded(px(RADIUS_CONTROL))
                             .overflow_hidden()
                             .child(
                                 Button::new("environment-detail-refresh")
@@ -1903,7 +1904,7 @@ impl Desktop {
                             .gap_2()
                             .px_3()
                             .py_2()
-                            .rounded_md()
+                            .rounded(px(RADIUS_CONTROL))
                             .bg(rgb(super::theme::DANGER_BG))
                             .text_sm()
                             .text_color(rgb(RUST))
@@ -2329,7 +2330,7 @@ impl Desktop {
                 .gap_2()
                 .p_2()
                 .bg(rgb(WARNING_BG))
-                .rounded_md()
+                .rounded(px(RADIUS_CONTROL))
                 .child(div().text_sm().text_color(rgb(INK)).child(format!(
                     "有一份旧版本保存的住宅代理（服务器 {server}{target}）还没分给任何环境。分给这个环境后它就是这个环境的住宅代理；丢弃后无法找回。"
                 )))
@@ -2421,7 +2422,7 @@ impl Desktop {
                     .bg(rgb(row_background))
                     .border_1()
                     .border_color(rgb(row_border))
-                    .rounded_md()
+                    .rounded(px(RADIUS_CARD))
                     // 普通行悬停用中性灰；蓝底只留给当前目标和正在查看的行，免得悬停像被设成目标。
                     .when(!active && !target, |row| {
                         row.hover(|style| style.bg(rgb(HOVER)))
@@ -2465,7 +2466,7 @@ impl Desktop {
                     .gap_2()
                     .p_4()
                     .bg(rgb(SURFACE_SOFT))
-                    .rounded_md()
+                    .rounded(px(RADIUS_CONTROL))
                     .child(design_icon("environment", 24., MUTED))
                     .child(div().text_sm().child("没有发现 WSL2 发行版"))
                     .child(
@@ -2541,7 +2542,7 @@ impl Desktop {
                     .gap_2()
                     .p_4()
                     .bg(rgb(SURFACE_SOFT))
-                    .rounded_md()
+                    .rounded(px(RADIUS_CONTROL))
                     .text_sm()
                     .text_color(rgb(MUTED))
                     .child(design_icon("environment", 24., MUTED))

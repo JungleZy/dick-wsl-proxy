@@ -18,6 +18,7 @@ use super::components::{
 use super::model::{ConnectionFilter, ConnectionRow, UiAction};
 use super::state::Desktop;
 use super::theme::{
+    RADIUS_CARD, RADIUS_CONTROL,
     ACCENT, AMBER, DANGER_BG, INK, MONO_FONT, MUTED, ROUTE_DIRECT, ROUTE_DIRECT_BG, RULE, RUST,
     SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL, WARNING_BG, app_rgb as rgb,
 };
@@ -523,7 +524,7 @@ impl Desktop {
             .min_w_0()
             .p_3()
             .bg(rgb(SURFACE_SOFT))
-            .rounded_md()
+            .rounded(px(RADIUS_CONTROL))
             .child(div().text_color(rgb(MUTED)).truncate().child(label))
             .child(
                 div()
@@ -865,7 +866,7 @@ impl Desktop {
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(RULE))
-            .rounded_md()
+            .rounded(px(RADIUS_CARD))
             .child(
                 div()
                     .flex()
@@ -1009,7 +1010,7 @@ fn banner(id: impl Into<ElementId>, text: String, color: u32, background: u32) -
         .gap_2()
         .p_3()
         .bg(rgb(background))
-        .rounded_md()
+        .rounded(px(RADIUS_CONTROL))
         .text_color(rgb(color))
         .child(design_icon("info", 16., color))
         .child(div().flex_1().min_w_0().truncate().child(text))

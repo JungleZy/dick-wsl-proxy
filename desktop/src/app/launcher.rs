@@ -28,6 +28,7 @@ use gpui_kit::{prelude::*, *};
 use super::components::{app_icon, design_icon, text_tip};
 use super::state::Desktop;
 use super::theme::{
+    RADIUS_CONTROL, RADIUS_SMALL,
     AMBER, HOVER, INK, MUTED, PAPER, RULE, RUST, SURFACE, SURFACE_SOFT, TEAL, UI_FONT,
     app_rgb as rgb,
 };
@@ -303,7 +304,7 @@ fn placeholder(name: &str) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .rounded_lg()
+        .rounded(px(RADIUS_CONTROL))
         .bg(rgb(SURFACE_SOFT))
         .border_1()
         .border_color(rgb(RULE))
@@ -330,14 +331,14 @@ fn skeleton_grid() -> Div {
                 .px_1()
                 .pt_3()
                 .pb_2()
-                .child(Skeleton::new().size(px(ICON)).rounded_lg())
+                .child(Skeleton::new().size(px(ICON)).rounded(px(RADIUS_CONTROL)))
                 .child(
                     div()
                         .h(px(32.))
                         .w_full()
                         .flex()
                         .justify_center()
-                        .child(Skeleton::new().w(px(56.)).h(px(10.)).rounded_sm()),
+                        .child(Skeleton::new().w(px(56.)).h(px(10.)).rounded(px(RADIUS_SMALL))),
                 ),
         );
     }
@@ -380,7 +381,7 @@ fn app_tile(
         .px_1()
         .pt_3()
         .pb_2()
-        .rounded_lg()
+        .rounded(px(RADIUS_CONTROL))
         .when(disabled && !starting, |tile| tile.opacity(0.5))
         .child(icon)
         .child(

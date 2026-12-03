@@ -55,6 +55,16 @@ pub(crate) const TITLE: &str = "WSL Proxy";
 /// 界面统一字号（px）。
 const TEXT_SIZE: f32 = 12.;
 
+// 圆角只有四档，用整数像素，不跟 rem 走（rem 为了字号设成了 12/0.875）。
+// 嵌套时里面的圆角不大于外面的；子元素贴着父元素的圆角、间距在 8px 以内时，
+// 按「内 = 外 − 间距」取同心圆角。第四档是全圆（`rounded_full`）：圆点、徽标、胶囊。
+/// 小件：标签、状态图标底块、骨架里的细条。
+pub(crate) const RADIUS_SMALL: f32 = 4.;
+/// 控件和次级块：按钮、输入框、下拉框、导航项，卡片里的浅底块、提示条。
+pub(crate) const RADIUS_CONTROL: f32 = 6.;
+/// 卡片和浮层：页面上带边框的卡片、对话框、标签页。
+pub(crate) const RADIUS_CARD: f32 = 12.;
+
 const PRIMARY_PRESSED: u32 = 0x12301f;
 const SECONDARY: u32 = 0x234a34;
 const SECONDARY_HOVER: u32 = 0x2c5a40;
@@ -218,8 +228,9 @@ pub(crate) fn apply(mode: ThemeMode, cx: &mut App) {
         theme.warning = app_rgb(WARNING_BG).into();
         theme.warning_foreground = app_rgb(AMBER).into();
         theme.danger_active = app_rgb(RUST).into();
-        theme.radius = px(10.);
-        theme.radius_lg = px(10.);
+        // 组件库的按钮、输入框、菜单、弹出层和设置页分组框读 `radius`，对话框、标签页读 `radius_lg`。
+        theme.radius = px(RADIUS_CONTROL);
+        theme.radius_lg = px(RADIUS_CARD);
         theme.shadow = !mode.is_dark();
     });
 }

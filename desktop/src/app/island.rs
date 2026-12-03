@@ -61,6 +61,9 @@ const ENABLED_VALUE: &str = "DesktopIsland";
 const POSITION_VALUE: &str = "DesktopIslandPosition";
 /// 离屏幕顶边的距离：0，岛吸在顶边上。
 const TOP_GAP: f32 = 0.;
+/// 卡片里的浅底块（出口行、信息格、环境行）的圆角。卡片底角是 30，按钮是胶囊；
+/// 这些块不贴着卡片的圆角，只要比卡片小，统一一个值。
+const BLOCK_RADIUS: f32 = 10.;
 const TITLE: &str = "WSL Proxy 状态岛";
 /// 岛自己看光标的间隔，也是流动光重画的节拍；全屏检测每隔几次才做一次（约 200ms）。
 const POLL: Duration = Duration::from_millis(33);
@@ -795,7 +798,7 @@ impl Island {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .rounded(px(10.))
+                            .rounded(px(BLOCK_RADIUS))
                             .bg(rgba(palette.fill))
                             .child(
                                 div()
@@ -867,7 +870,7 @@ fn environment_list(details: &Details, palette: Palette) -> Div {
             .flex()
             .items_center()
             .gap(px(8.))
-            .rounded(px(8.))
+            .rounded(px(BLOCK_RADIUS))
             .bg(rgba(palette.fill))
             .text_size(px(12.))
     };
@@ -918,7 +921,7 @@ fn cell(fact: Fact, palette: Palette) -> Div {
         .flex()
         .flex_col()
         .justify_center()
-        .rounded(px(10.))
+        .rounded(px(BLOCK_RADIUS))
         .bg(rgba(palette.fill))
         .child(
             div()
@@ -1235,7 +1238,8 @@ fn app_face(app: &AppTile, palette: Palette) -> Div {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            // 和格子同心：格子是正圆，边距 5，占位也是正圆。
+            .rounded_full()
             .bg(rgba(palette.fill_hover))
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
@@ -1272,7 +1276,9 @@ fn slot(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(12.))
+        // 和胶囊同心：胶囊半径 = 宽的一半，格子离胶囊边 (宽 − 格子) / 2，
+        // 减下来正好是格子边长的一半，格子是正圆。
+        .rounded_full()
         .child(face)
         .on_hover(cx.listener(move |island, hovered: &bool, _, cx| {
             if *hovered {

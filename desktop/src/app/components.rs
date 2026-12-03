@@ -5,6 +5,7 @@ use gpui_kit::{prelude::*, *};
 use serde_json::Value;
 
 use super::theme::{
+    RADIUS_CONTROL, RADIUS_SMALL,
     ACCENT, DANGER_BG, MONO_FONT, MUTED, STATUS_ERROR, STATUS_OFF, STATUS_OK, STATUS_WARN,
     SUCCESS_BG, SURFACE_SOFT, WARNING_BG, app_rgb as rgb,
 };
@@ -59,7 +60,7 @@ pub(crate) fn fact(label: &'static str, value: impl Into<SharedString>, color: u
         .min_w_0()
         .p_3()
         .bg(rgb(SURFACE_SOFT))
-        .rounded_md()
+        .rounded(px(RADIUS_CONTROL))
         .child(
             div()
                 .text_sm()
@@ -267,7 +268,7 @@ pub(crate) fn status_chip(icon: &'static str, tone: StatusTone) -> Div {
         .items_center()
         .justify_center()
         .size(px(24.))
-        .rounded_md()
+        .rounded(px(RADIUS_SMALL))
         .when_some(background, |chip, background| chip.bg(rgb(background)))
         .child(design_icon(icon, 16., color))
 }

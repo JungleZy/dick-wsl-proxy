@@ -9,6 +9,7 @@ use super::components::{Tip, bytes, status_dot};
 use super::model::TrafficSample;
 use super::state::Desktop;
 use super::theme::{
+    RADIUS_CONTROL,
     AMBER, CHART_UP, INK, MONO_FONT, MUTED, ROUTE_DIRECT, RULE, RUST, SURFACE_SOFT, TEAL,
     app_rgb as rgb,
 };
@@ -526,7 +527,7 @@ fn empty_note(message: impl Into<SharedString>) -> Div {
     div()
         .p_4()
         .bg(rgb(SURFACE_SOFT))
-        .rounded_md()
+        .rounded(px(RADIUS_CONTROL))
         .text_sm()
         .text_color(rgb(MUTED))
         .child(message.into())
