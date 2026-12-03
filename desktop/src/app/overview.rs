@@ -22,7 +22,6 @@ impl Desktop {
             .gap_3()
             .h_full()
             .min_h_0()
-            .child(self.home_summary())
             .child(self.home_environment_cards(cx))
             .child(
                 div()
@@ -41,8 +40,9 @@ impl Desktop {
             )
     }
 
-    /// 环境卡片上方的一行汇总：各状态的环境个数（决策 49）。需要恢复的部分用红色。
-    fn home_summary(&self) -> Div {
+    /// 标题栏应用名后面的一句汇总：各状态的环境个数（决策 49）。需要恢复的部分用红色。
+    /// 放在标题栏，每一页都看得到。
+    pub(crate) fn takeover_summary(&self) -> Div {
         let row = div()
             .flex()
             .items_center()
@@ -50,9 +50,7 @@ impl Desktop {
             .flex_shrink_0()
             .text_sm();
         if !self.status_valid {
-            return row
-                .text_color(rgb(AMBER))
-                .child("后台状态未确认，各环境的接管状态未知。");
+            return row.text_color(rgb(AMBER)).child("后台状态未确认");
         }
         let owned = self.owned_sessions();
         let count = |wanted: &dyn Fn(&str) -> bool| {
@@ -64,9 +62,7 @@ impl Desktop {
         let forwarding = count(&|phase| phase.starts_with("forwarding"));
         let recovering = count(&|phase| phase == "recovery_required");
         if forwarding == 0 && recovering == 0 {
-            return row
-                .text_color(rgb(MUTED))
-                .child("没有环境在接管，流量照常直连。");
+            return row.text_color(rgb(MUTED)).child("没有环境在接管");
         }
         let mut row = row.text_color(rgb(INK));
         if forwarding > 0 {
@@ -82,7 +78,7 @@ impl Desktop {
                     .child(format!("{recovering} 个需要恢复")),
             );
         }
-        row.child("。")
+        row
     }
 
     /// An environment that needs recovery and is no longer registered:

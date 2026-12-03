@@ -437,6 +437,8 @@ impl Desktop {
                             .font_weight(FontWeight::BOLD)
                             .child("WSL Proxy"),
                     )
+                    // 应用名后面空一格写有几个环境在接管、几个需要恢复（决策 49）。
+                    .child(self.takeover_summary().min_w_0())
                     .child(div().flex_1()),
             )
             .child(
