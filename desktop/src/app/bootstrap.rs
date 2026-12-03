@@ -380,6 +380,8 @@ impl Desktop {
             reminder: None,
             status_notice: None,
             island_enabled: super::island::enabled_preference(),
+            system_notifications: super::alerts::enabled_preference(),
+            alerts: super::alerts::Alerts::default(),
             opacity,
             updater: super::update::Updater::new(),
         };
@@ -851,6 +853,16 @@ impl Desktop {
         // 托盘动作放在关加载框之后：`close_dialog` 关的是最上层的对话框，
         // 托盘「停止」在同一帧打开的确认框会被当成加载框关掉，留下关不掉的加载框。
         self.handle_tray_action(window, cx);
+        // 窗口藏着时也要让用户知道出事了：进入需要恢复、后台失联发系统通知（决策 45）。
+        let alerts = self.alerts.observe(
+            self.status_valid,
+            &self.sessions,
+            Self::session_name,
+            std::time::Instant::now(),
+        );
+        for alert in alerts {
+            self.system_alert(&alert);
+        }
         // 每次都发布：窗口藏在托盘里时不重绘，托盘图标和状态岛只能靠这里跟上状态。
         let snapshot = self.tray_snapshot();
         let rates = self

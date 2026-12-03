@@ -3,6 +3,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::{prelude::*, *};
 
 mod actions;
+mod alerts;
 mod autostart;
 mod backend;
 mod bootstrap;

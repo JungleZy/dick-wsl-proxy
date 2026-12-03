@@ -1357,7 +1357,10 @@ fn paint_outline(
     let f = model::FILLET;
     let width = model::OUTLINE;
     let at = |x: f32, y: f32, w: f32, h: f32| {
-        Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)))
+        Bounds::new(
+            point(origin.x + px(x), origin.y + px(y)),
+            size(px(w), px(h)),
+        )
     };
     let body = at(left, f, shape.width, (shape.height - f).max(0.));
     if body.intersects(&mask) {
@@ -1398,7 +1401,12 @@ fn paint_outline(
         }
         window.with_content_mask(Some(ContentMask { bounds: square }), |window| {
             window.paint_quad(quad(
-                at(square_left + center - outer, f - outer, outer * 2., outer * 2.),
+                at(
+                    square_left + center - outer,
+                    f - outer,
+                    outer * 2.,
+                    outer * 2.,
+                ),
                 px(outer),
                 transparent_black(),
                 px(width),

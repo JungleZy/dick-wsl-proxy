@@ -308,7 +308,9 @@ impl Desktop {
                     (Err(error), _) => {
                         let message = describe(&error);
                         self.updater.error = Some(message.clone());
-                        self.fail(format!("下载安装包失败，没有安装：{message}"), cx);
+                        let reason = format!("下载安装包失败，没有安装：{message}");
+                        self.system_alert(&super::alerts::upgrade_failed(&reason));
+                        self.fail(reason, cx);
                     }
                 }
             }
@@ -473,6 +475,10 @@ impl Desktop {
             return;
         }
         let (title, description) = outcome_text(&outcome, &current);
+        // 升级没成功：窗口可能还藏着，另发一条系统通知（决策 45）。
+        self.system_alert(&super::alerts::upgrade_failed(&format!(
+            "{title}。打开 WSL Proxy 查看原因和处理办法。"
+        )));
         let spec = MessageDialog::notice("upgrade-outcome", title, "知道了", |_, _| {});
         window.open_dialog(cx, move |dialog, _, _| {
             spec.render(

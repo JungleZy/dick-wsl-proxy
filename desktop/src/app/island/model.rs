@@ -1386,7 +1386,11 @@ mod tests {
         }
         // 每道光从尾到头逐渐变亮。
         let bands = flow_bands(&points, 0.3, 1.);
-        assert!(bands.windows(2).any(|pair| pair[1].brightness > pair[0].brightness));
+        assert!(
+            bands
+                .windows(2)
+                .any(|pair| pair[1].brightness > pair[0].brightness)
+        );
         // 一圈首尾相接：phase 0 和 1 画的一样。
         assert_eq!(flow_bands(&points, 0., 1.), flow_bands(&points, 1., 1.));
         assert!(flow_bands(&points[..1], 0.5, 1.).is_empty());

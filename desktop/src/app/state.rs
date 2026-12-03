@@ -196,6 +196,10 @@ pub(crate) struct Desktop {
     pub(crate) status_notice: Option<String>,
     /// 屏幕顶部状态岛是否打开，见 [`super::island`]。
     pub(crate) island_enabled: bool,
+    /// 是否发 Windows 系统通知（决策 45），见 [`super::alerts`]。
+    pub(crate) system_notifications: bool,
+    /// 已经发过哪些系统通知，免得同一原因反复弹。
+    pub(crate) alerts: super::alerts::Alerts,
     /// 设置页的全局不透明度滑块（状态岛和应用窗口共用），见 [`super::opacity`]。
     pub(crate) opacity: gpui_kit::Entity<gpui_kit::component::slider::SliderState>,
     /// 检查更新与一键升级，见 [`super::update`]。

@@ -116,6 +116,36 @@ impl Desktop {
         }
     }
 
+    /// 弹一条 Windows 系统通知；设置里关掉了就不弹（决策 45）。
+    pub(crate) fn system_alert(&self, alert: &super::alerts::Alert) {
+        if self.system_notifications {
+            super::tray::notify_system(&alert.title, &alert.text);
+        }
+    }
+
+    /// 打开或关掉 Windows 系统通知，立即生效、记进偏好。
+    pub(crate) fn set_system_notifications(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.system_notifications = enabled;
+        match super::alerts::persist_enabled(enabled) {
+            Ok(()) => {
+                self.notice = if enabled {
+                    "已打开系统通知。".into()
+                } else {
+                    "已关闭系统通知。".into()
+                };
+                self.error = false;
+                cx.notify();
+            }
+            Err(error) => self.fail(
+                format!(
+                    "系统通知的设置没能保存，下次启动会恢复原样：{}",
+                    super::backend::humanize_error(&error)
+                ),
+                cx,
+            ),
+        }
+    }
+
     /// 设置页的全局不透明度滑块：拖动中立即重画状态岛和应用窗口；松手（`save`）时
     /// 再写注册表，拖动过程中不反复写。
     pub(crate) fn set_opacity(&mut self, percent: u32, save: bool, cx: &mut Context<Self>) {

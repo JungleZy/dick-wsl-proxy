@@ -3283,6 +3283,8 @@ impl Desktop {
         let autostart_view = view.clone();
         let island = self.island_enabled;
         let island_view = view.clone();
+        let notifications = self.system_notifications;
+        let notifications_view = view.clone();
         let opacity = self.opacity.clone();
         let runtime = SettingPage::new("桌面运行").resettable(false).group(
             SettingGroup::new()
@@ -3302,6 +3304,15 @@ impl Desktop {
                             view.update(cx, |this, cx| this.set_island(*checked, cx));
                         },
                     )
+                }))
+                // 进入需要恢复、后台失联、升级失败时弹 Windows 通知（决策 45）。
+                .item(setting_row("系统通知", move |_| {
+                    let view = notifications_view.clone();
+                    Checkbox::new("settings-notifications")
+                        .checked(notifications)
+                        .on_click(move |checked: &bool, _, cx: &mut App| {
+                            view.update(cx, |this, cx| this.set_system_notifications(*checked, cx));
+                        })
                 }))
                 .item(setting_row("不透明度", move |_| {
                     opacity_control(&opacity)

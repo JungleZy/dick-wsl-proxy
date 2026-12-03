@@ -29,8 +29,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
@@ -57,6 +57,11 @@ const TRAY_MESSAGE: u32 = WM_APP + 1;
 const SHOW_MESSAGE: u32 = WM_APP + 2;
 /// Sent by [`publish`]: the snapshot changed, redraw the icon and tip.
 const SNAPSHOT_MESSAGE: u32 = WM_APP + 3;
+/// Sent by [`notify_system`]: show the queued system notification.
+const NOTIFY_MESSAGE: u32 = WM_APP + 4;
+
+/// System notifications waiting for the tray thread: (title, text).
+static NOTIFICATIONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 const TRAY_CLASS: &str = "WSLProxyLabTrayWindow";
 const TRAY_TIMER: usize = 1;
 /// Runs only while the icon animates.
@@ -159,6 +164,21 @@ pub(crate) fn quit_application() -> bool {
     unsafe { PostMessageW(main, WM_CLOSE, 0, 0) != 0 }
 }
 
+/// 从托盘图标弹一条 Windows 系统通知（决策 45）。托盘图标没出来时丢弃：
+/// 主窗口这时照常显示，用不着它。
+pub(crate) fn notify_system(title: &str, text: &str) {
+    let hwnd = TRAY_WINDOW.load(Ordering::Acquire);
+    if hwnd.is_null() || !ready() {
+        return;
+    }
+    NOTIFICATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((title.to_owned(), text.to_owned()));
+    // SAFETY: PostMessageW only queues the message; a stale handle makes it fail.
+    unsafe { PostMessageW(hwnd, NOTIFY_MESSAGE, 0, 0) };
+}
+
 /// 「去恢复接管」二级菜单里第 `index` 项是哪个环境：按画菜单时的那份快照算。
 pub(crate) fn recovering_target(index: usize) -> Option<String> {
     snapshot().recovering.get(index).cloned()
@@ -213,6 +233,14 @@ unsafe extern "system" fn window_proc(
         SNAPSHOT_MESSAGE => {
             sync_animation(hwnd);
             update_icon(hwnd, true);
+            0
+        }
+        NOTIFY_MESSAGE => {
+            let queued =
+                std::mem::take(&mut *NOTIFICATIONS.lock().unwrap_or_else(PoisonError::into_inner));
+            for (title, text) in queued {
+                show_notification(hwnd, &title, &text);
+            }
             0
         }
         WM_TIMER if wparam == ANIMATION_TIMER => {
@@ -597,6 +625,25 @@ fn find_main_window(excluded: HWND) -> HWND {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
+}
+
+/// 用托盘图标弹出系统通知：Windows 10/11 显示成通知中心里的一条，带警告图标。
+fn show_notification(hwnd: HWND, title: &str, text: &str) {
+    if !ready() {
+        return;
+    }
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_WARNING,
+        ..Default::default()
+    };
+    model::fill_wide(&mut data.szInfoTitle, title);
+    model::fill_wide(&mut data.szInfo, text);
+    // SAFETY: `data` is a fully initialised NOTIFYICONDATAW that outlives the call.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
 fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
