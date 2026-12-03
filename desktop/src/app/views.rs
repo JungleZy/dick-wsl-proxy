@@ -5,7 +5,7 @@ use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     checkbox::Checkbox,
-    dialog::{DialogEntrance, DialogFooter},
+    dialog::{Dialog, DialogEntrance, DialogFooter},
     group_box::GroupBoxVariant,
     input::{Input, Textarea},
     progress::Progress,
@@ -70,8 +70,152 @@ pub(crate) fn card_header(title: &'static str, caption: &'static str) -> Div {
 }
 
 /// 对话框标题：12px、常规字重。直接传字符串时组件库会用 1rem 半粗体，和正文不一致。
-pub(crate) fn dialog_title(title: &'static str) -> Div {
-    div().text_sm().font_weight(FontWeight::NORMAL).child(title)
+pub(crate) fn dialog_title(title: impl Into<SharedString>) -> Div {
+    div().text_sm().font_weight(FontWeight::NORMAL).child(title.into())
+}
+
+type DialogCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 确认框和结果框：普通 Dialog，标题 12px 常规字重，按钮靠右、带图标，和备份、
+/// 设置时区的对话框同一种样式。不用组件库的 AlertDialog（按钮居中、不带图标）。
+///
+/// 点遮罩不关闭，也没有右上角的 ×。Esc 和点「取消」一样走 `on_cancel` 做清理；
+/// 结果框没有「取消」，Esc 和点它唯一的按钮一样。Enter 等于点确认按钮。
+/// 点按钮时先关掉这个框再执行动作：动作可能接着弹出下一个框，先执行的话
+/// 关掉的就是新弹出的那个。
+#[derive(Clone)]
+pub(crate) struct MessageDialog {
+    id: &'static str,
+    title: SharedString,
+    icon: Option<(&'static str, u32)>,
+    width: f32,
+    ok_text: SharedString,
+    ok_icon: &'static str,
+    danger: bool,
+    cancel: bool,
+    on_ok: DialogCallback,
+    on_cancel: DialogCallback,
+}
+
+impl MessageDialog {
+    /// 确认框：一段说明，「取消」和写明具体动作的确认按钮（主按钮样式）。
+    pub(crate) fn confirm(
+        id: &'static str,
+        title: impl Into<SharedString>,
+        ok_text: impl Into<SharedString>,
+        on_ok: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            icon: None,
+            width: 448.,
+            ok_text: ok_text.into(),
+            ok_icon: "check",
+            danger: false,
+            cancel: true,
+            on_ok: Rc::new(on_ok),
+            on_cancel: Rc::new(|_, _| {}),
+        }
+    }
+
+    /// 结果框：宽 520px，只有一个默认样式的按钮，关掉框的方式都执行 `on_close`。
+    pub(crate) fn notice(
+        id: &'static str,
+        title: impl Into<SharedString>,
+        ok_text: impl Into<SharedString>,
+        on_close: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            width: 520.,
+            ok_icon: "close",
+            cancel: false,
+            ..Self::confirm(id, title, ok_text, on_close)
+        }
+    }
+
+    /// 取消、按 Esc 时执行。
+    pub(crate) fn on_cancel(mut self, on_cancel: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_cancel = Rc::new(on_cancel);
+        self
+    }
+
+    /// 不可恢复的操作：确认按钮用危险样式。
+    pub(crate) fn danger(mut self) -> Self {
+        self.danger = true;
+        self.ok_icon = "trash";
+        self
+    }
+
+    /// 标题左边的 22px 图标。
+    pub(crate) fn icon(mut self, name: &'static str, color: u32) -> Self {
+        self.icon = Some((name, color));
+        self
+    }
+
+    pub(crate) fn render(&self, dialog: Dialog, body: impl IntoElement) -> Dialog {
+        let ok = self.on_ok.clone();
+        let dismiss = if self.cancel {
+            self.on_cancel.clone()
+        } else {
+            self.on_ok.clone()
+        };
+        let title = match self.icon {
+            Some((name, color)) => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(design_icon(name, 22., color))
+                .child(dialog_title(self.title.clone())),
+            None => dialog_title(self.title.clone()),
+        };
+        let mut footer = DialogFooter::new();
+        if self.cancel {
+            let cancel = self.on_cancel.clone();
+            footer = footer.child(
+                Button::new(SharedString::from(format!("{}-cancel", self.id)))
+                    .icon(design_icon("close", 15., MUTED))
+                    .label("取消")
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        cancel(window, cx);
+                    }),
+            );
+        }
+        let ok_button = Button::new(SharedString::from(format!("{}-ok", self.id)))
+            .label(self.ok_text.clone())
+            .on_click({
+                let ok = ok.clone();
+                move |_, window, cx| {
+                    window.close_dialog(cx);
+                    ok(window, cx);
+                }
+            });
+        let ok_button = if self.danger {
+            ok_button.icon(design_icon(self.ok_icon, 15., SURFACE)).danger()
+        } else if self.cancel {
+            ok_button.icon(design_icon(self.ok_icon, 15., SURFACE)).primary()
+        } else {
+            ok_button.icon(design_icon(self.ok_icon, 15., MUTED))
+        };
+        dialog
+            .w(px(self.width))
+            .title(title)
+            .overlay(true)
+            .overlay_closable(false)
+            .keyboard(true)
+            .close_button(false)
+            .on_ok(move |_, window, cx| {
+                ok(window, cx);
+                true
+            })
+            .on_cancel(move |_, window, cx| {
+                dismiss(window, cx);
+                true
+            })
+            .child(body)
+            .footer(footer.child(ok_button))
+    }
 }
 
 pub(crate) fn card(title: &'static str, caption: &'static str, body: impl IntoElement) -> Div {
@@ -711,36 +855,15 @@ impl Desktop {
         let icon_name = if result.success { "check" } else { "info" };
         let message = result.message;
         let view = cx.entity().clone();
-        let close_view = view.clone();
-        let finish_view = view.clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            dialog
-                .w(px(520.))
-                .title(dialog_title(title))
-                .icon(design_icon(icon_name, 22., icon_color))
-                .description(div().text_sm().child(message.clone()))
-                .confirm()
-                .ok_text("知道了")
-                .show_cancel(false)
-                .on_ok({
-                    let finish_view = finish_view.clone();
-                    move |_, _, cx| {
-                        finish_view.update(cx, |this, cx| {
-                            this.environment_result_dialog_open = false;
-                            cx.notify();
-                        });
-                        true
-                    }
-                })
-                .on_close({
-                    let close_view = close_view.clone();
-                    move |_, _, cx| {
-                        close_view.update(cx, |this, cx| {
-                            this.environment_result_dialog_open = false;
-                            cx.notify();
-                        });
-                    }
-                })
+        let spec = MessageDialog::notice("environment-result", title, "知道了", move |_, cx| {
+            view.update(cx, |this, cx| {
+                this.environment_result_dialog_open = false;
+                cx.notify();
+            });
+        })
+        .icon(icon_name, icon_color);
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(dialog, div().text_sm().child(message.clone()))
         });
     }
 
@@ -2830,7 +2953,8 @@ impl Desktop {
         if error.is_none() && report.is_none() {
             return;
         }
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        let spec = MessageDialog::notice("residential-probe-result", "检测结果", "关闭", |_, _| {});
+        window.open_dialog(cx, move |dialog, _, _| {
             let body = if let Some(error) = &error {
                 div().text_sm().text_color(rgb(RUST)).child(error.clone())
             } else if let Some((summary, direct, chained)) = &report {
@@ -2844,19 +2968,7 @@ impl Desktop {
             } else {
                 div()
             };
-            dialog
-                .w(px(520.))
-                .title(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::NORMAL)
-                        .child("检测结果"),
-                )
-                .description(body)
-                .confirm()
-                .ok_text("关闭")
-                .show_cancel(false)
-                .on_ok(|_, _, _| true)
+            spec.render(dialog, body)
         });
     }
 

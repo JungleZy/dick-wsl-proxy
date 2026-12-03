@@ -1,6 +1,6 @@
 //! 处理用户发起的校验、策略保存、接管、停止和凭据操作。
 
-use gpui_kit::component::{WindowExt, button::ButtonVariant, dialog::DialogButtonProps};
+use gpui_kit::component::WindowExt;
 use gpui_kit::{prelude::*, *};
 use serde_json::{Value, json};
 
@@ -12,6 +12,7 @@ use super::drafts::{
 };
 use super::model::{Confirmation, EnvironmentEditor, Field, PendingPrepare};
 use super::state::Desktop;
+use super::views::MessageDialog;
 use std::path::Path;
 
 /// 转发限制输入框、策略字段名、允许范围、出错提示。
@@ -447,41 +448,29 @@ impl Desktop {
         } else {
             ("确认保护操作", "确认并执行")
         };
-        let view = cx.entity().clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let ok_view = view.clone();
-            let cancel_view = view.clone();
-            dialog
-                .confirm()
-                .title(div().text_sm().font_weight(FontWeight::NORMAL).child(title))
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text(ok_text)
-                        .cancel_text("取消"),
-                )
-                .description(div().text_sm().child(message.clone()))
-                .on_ok(move |_, _, cx| {
-                    ok_view.update(cx, |this, cx| this.confirm(cx));
-                    true
-                })
-                .on_cancel(move |_, _, cx| {
-                    cancel_view.update(cx, |this, cx| {
-                        this.confirmation = None;
-                        if kernel_prompt {
-                            this.pending_prepare = None;
-                            this.notice = "已取消加载内核能力；缺少这些能力时无法启动接管。".into();
-                            this.error = true;
-                        }
-                        if nft_prompt {
-                            this.pending_prepare = None;
-                            this.notice =
-                                "已取消安装 nftables；目标没有 nft 命令时无法启动接管。".into();
-                            this.error = true;
-                        }
-                        cx.notify();
-                    });
-                    true
-                })
+        let ok_view = cx.entity().clone();
+        let cancel_view = ok_view.clone();
+        let spec = MessageDialog::confirm("confirmation", title, ok_text, move |_, cx| {
+            ok_view.update(cx, |this, cx| this.confirm(cx));
+        })
+        .on_cancel(move |_, cx| {
+            cancel_view.update(cx, |this, cx| {
+                this.confirmation = None;
+                if kernel_prompt {
+                    this.pending_prepare = None;
+                    this.notice = "已取消加载内核能力；缺少这些能力时无法启动接管。".into();
+                    this.error = true;
+                }
+                if nft_prompt {
+                    this.pending_prepare = None;
+                    this.notice = "已取消安装 nftables；目标没有 nft 命令时无法启动接管。".into();
+                    this.error = true;
+                }
+                cx.notify();
+            });
+        });
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(dialog, div().text_sm().child(message.clone()))
         });
     }
 
@@ -897,38 +886,20 @@ impl Desktop {
             None => message.push_str("还没有读到当前权限，Windows 可能弹出管理员权限提示。"),
             Some(true) => {}
         }
-        let view = cx.entity().clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let ok_view = view.clone();
-            let cancel_view = view.clone();
-            dialog
-                .confirm()
-                .title(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::NORMAL)
-                        .child("升级 WSL 平台"),
-                )
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text("升级")
-                        .cancel_text("取消"),
-                )
-                .description(div().text_sm().child(message.clone()))
-                .on_ok(move |_, _, cx| {
-                    ok_view.update(cx, |this, cx| {
-                        this.send(
-                            Kind::WslUpdate,
-                            json!({"command":"wsl_platform_update","confirm":true}),
-                            cx,
-                        );
-                    });
-                    true
-                })
-                .on_cancel(move |_, _, cx| {
-                    cancel_view.update(cx, |_this, cx| cx.notify());
-                    true
-                })
+        let ok_view = cx.entity().clone();
+        let cancel_view = ok_view.clone();
+        let spec = MessageDialog::confirm("wsl-update", "升级 WSL 平台", "升级", move |_, cx| {
+            ok_view.update(cx, |this, cx| {
+                this.send(
+                    Kind::WslUpdate,
+                    json!({"command":"wsl_platform_update","confirm":true}),
+                    cx,
+                );
+            });
+        })
+        .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(dialog, div().text_sm().child(message.clone()))
         });
     }
 
@@ -974,40 +945,21 @@ impl Desktop {
         let message = format!(
             "将用这个环境已保存的住宅代理检测两条路：一条从 Windows 直接连住宅服务器，一条经宿主 SOCKS5 连过去。两条都会登录，并让住宅代理连一次 DNS 上游，各自最多 8 秒。直连那一条不经前置代理：{credentials}，会经本地网络直接发出，住宅服务商也会看到你的真实 IP。检测不改变接管状态和规则。"
         );
-        let view = cx.entity().clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let ok_view = view.clone();
+        let ok_view = cx.entity().clone();
+        let cancel_view = ok_view.clone();
+        let spec = MessageDialog::confirm("residential-probe", "检测住宅代理", "检测", move |_, cx| {
             let distro_id = distro_id.clone();
-            let cancel_view = view.clone();
-            dialog
-                .confirm()
-                .title(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::NORMAL)
-                        .child("检测住宅代理"),
-                )
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text("检测")
-                        .cancel_text("取消"),
-                )
-                .description(div().text_sm().child(message.clone()))
-                .on_ok(move |_, _, cx| {
-                    let distro_id = distro_id.clone();
-                    ok_view.update(cx, move |this, cx| {
-                        this.send(
-                            Kind::ResidentialProbe,
-                            json!({"command":"residential_probe","confirm":true,"distro_id":distro_id}),
-                            cx,
-                        );
-                    });
-                    true
-                })
-                .on_cancel(move |_, _, cx| {
-                    cancel_view.update(cx, |_this, cx| cx.notify());
-                    true
-                })
+            ok_view.update(cx, move |this, cx| {
+                this.send(
+                    Kind::ResidentialProbe,
+                    json!({"command":"residential_probe","confirm":true,"distro_id":distro_id}),
+                    cx,
+                );
+            });
+        })
+        .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(dialog, div().text_sm().child(message.clone()))
         });
     }
 
@@ -1031,31 +983,16 @@ impl Desktop {
     /// 空闲时的退出确认框。
     pub(crate) fn open_exit_confirm_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let ok_view = view.clone();
-            dialog
-                .confirm()
-                .title(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::NORMAL)
-                        .child("退出 WSL Proxy"),
-                )
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text("退出")
-                        .cancel_text("取消"),
-                )
-                .description(
-                    div()
-                        .text_sm()
-                        .child("会关闭后台、状态岛和应用窗口，程序完全退出。"),
-                )
-                .on_ok(move |_, _, cx| {
-                    ok_view.update(cx, |this, cx| this.exit_confirmed(cx));
-                    true
-                })
-                .on_cancel(|_, _, _| true)
+        let spec = MessageDialog::confirm("exit", "退出 WSL Proxy", "退出", move |_, cx| {
+            view.update(cx, |this, cx| this.exit_confirmed(cx));
+        });
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(
+                dialog,
+                div()
+                    .text_sm()
+                    .child("会关闭后台、状态岛和应用窗口，程序完全退出。"),
+            )
         });
     }
 
@@ -1164,23 +1101,13 @@ impl Desktop {
             "联系不上后台",
             "无法确认后台是否还在运行。仍然退出的话，只关闭界面：后台如果还在运行会保留，接管不会停止。之后可以重新打开程序再从托盘退出。",
         ));
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            dialog
-                .confirm()
-                .title(div().text_sm().font_weight(FontWeight::NORMAL).child(title))
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text("仍然退出界面")
-                        .cancel_text("取消"),
-                )
-                .description(div().text_sm().child(description))
-                .on_ok(move |_, _, cx| {
-                    if !super::tray::quit_application() {
-                        cx.quit();
-                    }
-                    true
-                })
-                .on_cancel(|_, _, _| true)
+        let spec = MessageDialog::confirm("exit-anyway", title, "仍然退出界面", |_, cx| {
+            if !super::tray::quit_application() {
+                cx.quit();
+            }
+        });
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(dialog, div().text_sm().child(description))
         });
     }
 
@@ -1813,49 +1740,27 @@ impl Desktop {
         if self.locked() {
             return;
         }
-        let view = cx.entity().clone();
+        let ok_view = cx.entity().clone();
+        let cancel_view = ok_view.clone();
         let confirm_name = name.clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let ok_view = view.clone();
-            let cancel_view = view.clone();
-            dialog
-                .confirm()
-                .title(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::NORMAL)
-                        .child("删除环境"),
-                )
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text("删除")
-                        // 注销发行版并删除其中全部文件，不可恢复：用危险样式。
-                        .ok_variant(ButtonVariant::Danger)
-                        .cancel_text("取消"),
-                )
-                .description(div().text_sm().child(format!(
-                    "将注销 WSL 环境 {name}，环境内的文件和配置都会被删除。"
-                )))
-                .on_ok({
-                    let confirm_name = confirm_name.clone();
-                    move |_, _, cx| {
-                        ok_view.update(cx, |this, cx| {
-                            this.send(
-                                Kind::EnvironmentDelete,
-                                json!({
-                                    "command":"environment_delete",
-                                    "name":confirm_name.clone()
-                                }),
-                                cx,
-                            );
-                        });
-                        true
-                    }
-                })
-                .on_cancel(move |_, _, cx| {
-                    cancel_view.update(cx, |_this, cx| cx.notify());
-                    true
-                })
+        let spec = MessageDialog::confirm("environment-delete", "删除环境", "删除", move |_, cx| {
+            ok_view.update(cx, |this, cx| {
+                this.send(
+                    Kind::EnvironmentDelete,
+                    json!({
+                        "command":"environment_delete",
+                        "name":confirm_name.clone()
+                    }),
+                    cx,
+                );
+            });
+        })
+        // 注销发行版并删除其中全部文件，不可恢复：用危险样式。
+        .danger()
+        .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
+        let message = format!("将注销 WSL 环境 {name}，环境内的文件和配置都会被删除。");
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(dialog, div().text_sm().child(message.clone()))
         });
     }
 

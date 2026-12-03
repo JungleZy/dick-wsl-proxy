@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{
     Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    dialog::DialogButtonProps,
 };
 use gpui_kit::{prelude::*, *};
 use serde_json::Value;
@@ -29,6 +28,7 @@ use wsl_proxyctl::update::{self, Downloaded, RELEASES_PAGE, Release, UpdateError
 
 use super::components::{badge, design_icon};
 use super::state::{Desktop, Reminder};
+use super::views::MessageDialog;
 use super::theme::{
     ACCENT, AMBER, INK, MONO_FONT, MUTED, RUST, SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL,
     WARNING_BG, app_rgb as rgb,
@@ -366,29 +366,12 @@ impl Desktop {
         );
         let title = format!("升级到 v{}", release.version);
         let view = cx.entity().clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let ok_view = view.clone();
+        let spec = MessageDialog::confirm("upgrade", title, "下载并升级", move |_, cx| {
             let install_dir = install_dir.clone();
-            dialog
-                .confirm()
-                .title(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::NORMAL)
-                        .child(title.clone()),
-                )
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text("下载并升级")
-                        .cancel_text("取消"),
-                )
-                .description(div().text_sm().child(message.clone()))
-                .on_ok(move |_, _, cx| {
-                    let install_dir = install_dir.clone();
-                    ok_view.update(cx, |this, cx| this.start_download(install_dir, cx));
-                    true
-                })
-                .on_cancel(|_, _, _| true)
+            view.update(cx, |this, cx| this.start_download(install_dir, cx));
+        });
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(dialog, div().text_sm().child(message.clone()))
         });
     }
 
@@ -490,16 +473,11 @@ impl Desktop {
             return;
         }
         let (title, description) = outcome_text(&outcome, &current);
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            dialog
-                .title(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::NORMAL)
-                        .child(title.clone()),
-                )
-                .button_props(DialogButtonProps::default().ok_text("知道了"))
-                .description(div().flex().flex_col().gap_2().text_sm().children(
+        let spec = MessageDialog::notice("upgrade-outcome", title, "知道了", |_, _| {});
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(
+                dialog,
+                div().flex().flex_col().gap_2().text_sm().children(
                     description.iter().map(|(text, mono)| {
                         let line = div().child(text.clone());
                         if *mono {
@@ -508,8 +486,8 @@ impl Desktop {
                             line
                         }
                     }),
-                ))
-                .on_ok(|_, _, _| true)
+                ),
+            )
         });
     }
 
