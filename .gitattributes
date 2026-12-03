@@ -1,5 +1,14 @@
+# 仓库里的文本文件一律存 LF，也一律按 LF 检出，不管本机 git 的 core.autocrlf
+# 怎么设。Git for Windows 默认 core.autocrlf=true，会把工作区写成 CRLF，WSL 里的
+# git 不做转换，就把这些文件全看成已修改，从 WSL 提交还会把 CRLF 写进仓库。
+# 发布流水线也是按 LF 检出（core.autocrlf false）后构建和测试的。
+* text=auto eol=lf
+
 # 送进 WSL 执行的脚本必须是 LF：它们由 include_str! 原样编进程序，CRLF 会让
 # /bin/sh 把 `export LC_ALL\r` 当成变量名报错（预检失败 probe_failed）。
-# 这里不管本机 git 的 core.autocrlf 怎么设，都按 LF 检出。
 src/guest/** text eol=lf
 *.sh text eol=lf
+
+*.png binary
+*.ico binary
+*.docx binary
