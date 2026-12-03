@@ -36,20 +36,6 @@ impl Look {
         }
     }
 
-    /// 后台能同时接管多个环境（决策 40）：`phase` 是挑出来的那一个会话的阶段，
-    /// `owned` 是所有接管中或需要恢复的会话的阶段。任一环境需要恢复就显示需要恢复，
-    /// 免得它藏在另一个正常接管的环境后面。
-    pub(crate) fn of_sessions<'a>(
-        status_valid: bool,
-        phase: &str,
-        owned: impl IntoIterator<Item = &'a str>,
-    ) -> Self {
-        if status_valid && owned.into_iter().any(|phase| phase == "recovery_required") {
-            return Self::Recovery;
-        }
-        Self::from_status(status_valid, phase)
-    }
-
     /// 状态后面跟着的目标：和状态说的是同一批环境。需要恢复时只数需要恢复的，其余只数
     /// 在转发的；一个就写名字，多个写「N 个环境」。`owned` 是接管中或需要恢复的会话的
     /// （阶段，名字）；空闲和状态未确认时没有目标。
@@ -87,8 +73,8 @@ impl Look {
     }
 }
 
-/// 菜单里的主操作，和首页的主按钮跟着同一套状态走。启动接管在各环境的页面上
-/// （决策 40），托盘只负责停止全部接管和带用户去对应的页面。
+/// 菜单里的主操作。启动接管在各环境的页面上（决策 40），托盘只负责停止全部接管和
+/// 带用户去对应的页面；有环境需要恢复时先带用户去恢复（决策 44）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Primary {
     #[default]
@@ -134,6 +120,11 @@ pub(crate) struct Snapshot {
     pub(crate) island: bool,
     /// 在接管或需要恢复的环境有几个（决策 40）；主操作「停止」多于一个时是停止全部。
     pub(crate) owned: usize,
+    /// 需要恢复、页面还能打开的环境名（决策 44）。多于一个时托盘的「去恢复接管」是
+    /// 二级菜单，每个环境一项。
+    pub(crate) recovering: Vec<String>,
+    /// 需要恢复的原因，每个环境「名字：结论」，多个用「；」连起来；没有时为空。
+    pub(crate) reason: Option<String>,
 }
 
 impl Snapshot {
@@ -146,6 +137,8 @@ impl Snapshot {
         autostart: false,
         island: true,
         owned: 0,
+        recovering: Vec::new(),
+        reason: None,
     };
 
     /// 一行状态，例如「接管中 · Ubuntu-24.04」。
@@ -156,9 +149,14 @@ impl Snapshot {
         }
     }
 
-    /// 悬停提示：第一行是程序名，下面是状态和正在进行的操作。
+    /// 悬停提示：第一行是程序名，下面是状态、需要恢复的原因和正在进行的操作。
+    /// Windows 只显示前 127 个字符，原因放在操作前面也只会截掉末尾。
     pub(crate) fn tooltip(&self) -> String {
         let mut tip = format!("WSL Proxy\n{}", self.status_line());
+        if let Some(reason) = self.reason.as_ref().filter(|_| self.look == Look::Recovery) {
+            tip.push('\n');
+            tip.push_str(reason);
+        }
         if let Some(busy) = &self.busy {
             tip.push('\n');
             tip.push_str(busy);
@@ -170,6 +168,8 @@ impl Snapshot {
 /// 菜单命令。编号从 1 开始，`TrackPopupMenu` 用 0 表示没有选任何一项。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    /// 「去恢复接管」二级菜单里的一项：[`Snapshot::recovering`] 里第几个环境。
+    RecoverOne(usize),
     Open,
     Reconnect,
     Environments,
@@ -201,6 +201,9 @@ impl Command {
     ];
 
     pub(crate) fn id(self) -> usize {
+        if let Self::RecoverOne(index) = self {
+            return RECOVER_ONE_BASE + index;
+        }
         Self::ALL
             .iter()
             .position(|command| *command == self)
@@ -208,6 +211,9 @@ impl Command {
     }
 
     pub(crate) fn from_id(id: usize) -> Option<Self> {
+        if let Some(index) = id.checked_sub(RECOVER_ONE_BASE) {
+            return Some(Self::RecoverOne(index));
+        }
         id.checked_sub(1)
             .and_then(|index| Self::ALL.get(index))
             .copied()
@@ -218,7 +224,7 @@ impl Command {
             Self::Open => "打开 WSL Proxy",
             Self::Reconnect => "重新连接后台",
             Self::Environments => "打开环境页",
-            Self::Recover => "去恢复接管",
+            Self::Recover | Self::RecoverOne(_) => "去恢复接管",
             Self::Stop => "停止全部接管",
             Self::Abandon => "放弃本次记录",
             Self::Probe => "检测公网出口",
@@ -231,9 +237,17 @@ impl Command {
     }
 }
 
+/// 二级菜单里各环境那几项的编号从这里开始，和固定命令的编号分开。
+const RECOVER_ONE_BASE: usize = 100;
+
 /// 菜单的一行。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
+    /// 二级菜单：标题和里面的各项（命令，文字）。
+    Submenu {
+        label: String,
+        items: Vec<(Command, String)>,
+    },
     /// 只显示、不能点的说明文字。
     Text(String),
     Separator,
@@ -272,10 +286,30 @@ pub(crate) fn menu(snapshot: &Snapshot) -> Vec<Entry> {
             default: true,
         },
         Entry::Separator,
-        item(
+    ]);
+    // 多个环境需要恢复时，「去恢复接管」展开成每个环境一项（决策 44）。去恢复只是
+    // 打开页面，界面忙时也能点。
+    if snapshot.primary == Primary::Recover && snapshot.recovering.len() > 1 {
+        entries.push(Entry::Submenu {
+            label: format!("去恢复接管（{} 个）", snapshot.recovering.len()),
+            items: snapshot
+                .recovering
+                .iter()
+                .enumerate()
+                .map(|(index, name)| (Command::RecoverOne(index), name.clone()))
+                .collect(),
+        });
+    } else {
+        entries.push(item(
             snapshot.primary.command(),
             idle_ui || snapshot.primary.navigates(),
-        ),
+        ));
+    }
+    // 去恢复或放弃排在前面时，还有别的环境在接管：「停止全部接管」降为下一项。
+    if matches!(snapshot.primary, Primary::Recover | Primary::Abandon) && snapshot.owned > 1 {
+        entries.push(item(Command::Stop, idle_ui));
+    }
+    entries.extend([
         item(Command::Probe, idle_ui && snapshot.look == Look::Managed),
         Entry::Separator,
         item(Command::Connections, true),
@@ -467,21 +501,61 @@ mod tests {
     }
 
     #[test]
-    fn any_environment_needing_recovery_shows_recovery() {
-        let owned = ["forwarding_managed", "recovery_required"];
+    fn several_environments_to_recover_get_a_submenu_and_stop_all_comes_next() {
+        let several = Snapshot {
+            recovering: vec!["Test-Alpha".into(), "Test-Beta".into()],
+            owned: 3,
+            ..snapshot(Look::Recovery, Primary::Recover)
+        };
+        let entries = menu(&several);
+        let submenu = entries.iter().find_map(|entry| match entry {
+            Entry::Submenu { label, items } => Some((label.clone(), items.clone())),
+            _ => None,
+        });
         assert_eq!(
-            Look::of_sessions(true, "forwarding_managed", owned),
-            Look::Recovery
+            submenu,
+            Some((
+                "去恢复接管（2 个）".to_owned(),
+                vec![
+                    (Command::RecoverOne(0), "Test-Alpha".to_owned()),
+                    (Command::RecoverOne(1), "Test-Beta".to_owned()),
+                ]
+            ))
         );
+        assert_eq!(enabled(&entries, Command::Recover), None);
+        assert_eq!(enabled(&entries, Command::Stop), Some(true));
+
+        let one = Snapshot {
+            recovering: vec!["Test-Alpha".into()],
+            owned: 2,
+            ..snapshot(Look::Recovery, Primary::Recover)
+        };
+        let entries = menu(&one);
+        assert_eq!(enabled(&entries, Command::Recover), Some(true));
+        assert_eq!(enabled(&entries, Command::Stop), Some(true));
+        let alone = Snapshot { owned: 1, ..one };
+        assert_eq!(enabled(&menu(&alone), Command::Stop), None);
+    }
+
+    #[test]
+    fn recover_one_ids_stay_apart_from_the_fixed_commands() {
+        for index in [0, 1, 7] {
+            let command = Command::RecoverOne(index);
+            assert!(command.id() > Command::ALL.len());
+            assert_eq!(Command::from_id(command.id()), Some(command));
+        }
+    }
+
+    #[test]
+    fn the_tooltip_says_why_recovery_is_needed() {
+        let snapshot = Snapshot {
+            target: Some("Test-Alpha".into()),
+            reason: Some("Test-Alpha：断网失败，可能直连".into()),
+            ..snapshot(Look::Recovery, Primary::Recover)
+        };
         assert_eq!(
-            Look::of_sessions(true, "forwarding_managed", ["forwarding_managed"; 2]),
-            Look::Managed
-        );
-        assert_eq!(Look::of_sessions(true, "idle", []), Look::Idle);
-        assert_eq!(
-            Look::of_sessions(false, "forwarding_managed", owned),
-            Look::Unknown,
-            "状态没确认时那份会话列表已经过时"
+            snapshot.tooltip(),
+            "WSL Proxy\n需要恢复 · Test-Alpha\nTest-Alpha：断网失败，可能直连"
         );
     }
 

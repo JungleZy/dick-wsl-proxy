@@ -51,13 +51,12 @@ impl Desktop {
             .and_then(|session| session["scope"].as_str().map(str::to_owned))
     }
 
-    /// 托盘要显示的状态和菜单里的主操作。
+    /// 托盘要显示的状态和菜单里的主操作。状态取全部环境里最坏的一个（决策 44）。
     pub(crate) fn tray_snapshot(&self) -> super::tray::Snapshot {
         use super::tray::{Look, Primary, Snapshot};
-        // 多个环境同时接管时（决策 40），任一环境需要恢复就显示需要恢复。
-        let owned: Vec<(&str, String)> = self
-            .owned_sessions()
-            .into_iter()
+        let sessions = self.owned_sessions();
+        let owned: Vec<(&str, String)> = sessions
+            .iter()
             .map(|session| {
                 (
                     session["phase"].as_str().unwrap_or(""),
@@ -65,21 +64,26 @@ impl Desktop {
                 )
             })
             .collect();
-        let look = Look::of_sessions(
-            self.status_valid,
-            self.phase(),
-            owned.iter().map(|(phase, _)| *phase),
-        );
-        // 和首页主按钮（`primary_action`）同一套选法：一个环境时按它的状态，
-        // 多个时「停止全部接管」。
-        let sessions = self.owned_sessions();
-        let primary = match sessions.as_slice() {
-            _ if !self.status_valid => Primary::Reconnect,
-            [] => Primary::Environments,
-            [session] if session["target_registered"] == false => Primary::Abandon,
-            [session] if session["phase"] == "recovery_required" => Primary::Recover,
-            _ => Primary::Stop,
+        let look = Look::from_status(self.status_valid, self.overall_phase());
+        // 有环境需要恢复时先带用户去恢复；只剩已注销的要恢复时放弃它的记录。
+        // 其余情况在接管的就「停止全部接管」（决策 44）。
+        let recovering: Vec<String> = self
+            .recovering_sessions()
+            .into_iter()
+            .map(Self::session_name)
+            .collect();
+        let primary = if !self.status_valid {
+            Primary::Reconnect
+        } else if sessions.is_empty() {
+            Primary::Environments
+        } else if !recovering.is_empty() {
+            Primary::Recover
+        } else if self.gone_scope().is_some() {
+            Primary::Abandon
+        } else {
+            Primary::Stop
         };
+        let reason = super::recovery::summary(&sessions, Self::session_name);
         // 只在后台确认有接管记录时写目标名（状态没确认时会话列表为空）；
         // 和状态说的是同一批环境，多个时写「N 个环境」。
         let target = look.target_label(&owned);
@@ -96,7 +100,9 @@ impl Desktop {
             busy,
             autostart: self.autostart_enabled,
             island: self.island_enabled,
-            owned: self.owned_sessions().len(),
+            owned: sessions.len(),
+            recovering,
+            reason,
         }
     }
 
@@ -344,23 +350,39 @@ impl Desktop {
 
     /// Non-whitelisted application UDP. Managed takeover starts even when the
     /// startup UDP probe fails; such UDP is then refused (never sent direct) for
-    /// the session. System DNS on port 53 is managed separately.
+    /// the session. System DNS on port 53 is managed separately. With several
+    /// environments the worst one is shown (decision 44).
     pub(crate) fn udp_state_label(&self) -> &'static str {
         if !self.status_valid {
-            "未知"
-        } else if self.phase() == "forwarding_managed" {
-            match self.status["startup_verified"]["udp_supported"].as_bool() {
+            return "未知";
+        }
+        let rank = |label: &str| match label {
+            "需要恢复" => 4,
+            "已阻断" => 3,
+            "未确认" => 2,
+            "经代理链" => 1,
+            _ => 0,
+        };
+        self.owned_sessions()
+            .into_iter()
+            .map(udp_state)
+            .max_by_key(|label| rank(label))
+            .unwrap_or("未接管")
+    }
+}
+
+/// 一个在接管或需要恢复的环境的应用 UDP 走向。
+fn udp_state(session: &Value) -> &'static str {
+    match session["phase"].as_str() {
+        Some("recovery_required") => "需要恢复",
+        Some("forwarding_managed") => {
+            match session["startup_verified"]["udp_supported"].as_bool() {
                 Some(true) => "经代理链",
                 Some(false) => "已阻断",
                 None => "未确认",
             }
-        } else if self.idle() {
-            "未接管"
-        } else if self.phase() == "recovery_required" {
-            "需要恢复"
-        } else {
-            "未确认"
         }
+        _ => "未确认",
     }
 }
 

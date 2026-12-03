@@ -37,8 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
     FindWindowW, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON, IsWindow, KillTimer,
-    LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_RESTORE, SetForegroundWindow,
     SetMenuDefaultItem, SetTimer, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
@@ -156,6 +156,11 @@ pub(crate) fn quit_application() -> bool {
     EXIT_REQUESTED.store(true, Ordering::Release);
     // SAFETY: PostMessageW only queues the message; a stale handle makes it fail.
     unsafe { PostMessageW(main, WM_CLOSE, 0, 0) != 0 }
+}
+
+/// 「去恢复接管」二级菜单里第 `index` 项是哪个环境：按画菜单时的那份快照算。
+pub(crate) fn recovering_target(index: usize) -> Option<String> {
+    snapshot().recovering.get(index).cloned()
 }
 
 pub(crate) fn request_action(command: Command) {
@@ -407,7 +412,28 @@ fn show_menu(hwnd: HWND) {
     // Every label lives until DestroyMenu below.
     let mut labels = Vec::with_capacity(entries.len());
     for entry in &entries {
+        if let Entry::Submenu { label, items } = entry {
+            // SAFETY: takes no arguments; a null submenu is skipped.
+            let submenu = unsafe { CreatePopupMenu() };
+            if submenu.is_null() {
+                continue;
+            }
+            for (command, text) in items {
+                let text = wide(&text.replace('&', "&&"));
+                // SAFETY: `submenu` is live; the label is NUL-terminated and kept
+                // in `labels` until the menu is destroyed.
+                unsafe { AppendMenuW(submenu, MF_STRING, command.id(), text.as_ptr()) };
+                labels.push(text);
+            }
+            let text = wide(label);
+            // SAFETY: `menu` owns `submenu` from here on and destroys it with
+            // itself; the label is kept in `labels` like the others.
+            unsafe { AppendMenuW(menu, MF_STRING | MF_POPUP, submenu as usize, text.as_ptr()) };
+            labels.push(text);
+            continue;
+        }
         let (flags, id, label) = match entry {
+            Entry::Submenu { .. } => unreachable!("handled above"),
             // `&` would underline the next character instead of showing itself.
             Entry::Text(text) => (MF_STRING | MF_GRAYED, 0, Some(text.replace('&', "&&"))),
             Entry::Separator => (MF_SEPARATOR, 0, None),

@@ -922,22 +922,17 @@ fn cell(fact: Fact, palette: Palette) -> Div {
 /// 画法是一个粗边框的正圆环，被方框裁出四分之一：圆环内圈就是这段凹弧。
 /// 用圆角和边框画，边缘和主体一样是逐像素抗锯齿；方框向主体多伸 1px，接缝处不漏光。
 /// 岛身和两肩的底色，按设置里的不透明度透出后面的内容；文字和图标仍是实色。
-fn translucent(color: u32) -> Rgba {
+/// 有环境需要恢复时（`opaque`）底色不透明，红色的状态压在任何背景上都看得清（决策 44）。
+fn translucent(color: u32, opaque: bool) -> Rgba {
     Rgba {
-        a: super::opacity::alpha(),
+        a: if opaque { 1. } else { super::opacity::alpha() },
         ..rgb(color)
     }
 }
 
-fn shoulder(edge: f32, right: bool, color: u32) -> Div {
+fn shoulder(edge: f32, right: bool, color: Rgba) -> Div {
     // 圆环要盖住方框里离圆心最远的角（约 1.45 倍半径处）。
-    quarter_ring(
-        edge,
-        right,
-        model::FILLET * 0.5 + 2.,
-        1.,
-        translucent(color),
-    )
+    quarter_ring(edge, right, model::FILLET * 0.5 + 2., 1., color)
 }
 
 /// 肩的描边：贴着肩的凹弧内侧的一条细圆环，和主体两侧的竖直描边接上。
@@ -1022,8 +1017,12 @@ impl Render for Island {
         let left = self.left();
         div()
             .size_full()
-            .child(shoulder(left, false, palette.bg))
-            .child(shoulder(left + self.shape.width, true, palette.bg))
+            .child(shoulder(left, false, self.body(palette.bg)))
+            .child(shoulder(
+                left + self.shape.width,
+                true,
+                self.body(palette.bg),
+            ))
             .child(
                 div()
                     .id("island")
@@ -1036,7 +1035,7 @@ impl Render for Island {
                     .flex()
                     .justify_center()
                     .rounded_b(px(self.shape.radius))
-                    .bg(translucent(palette.bg))
+                    .bg(self.body(palette.bg))
                     .text_color(rgb(palette.ink))
                     .font_family(UI_FONT)
                     .text_size(px(13.))
@@ -1097,6 +1096,11 @@ impl Render for Island {
 }
 
 impl Island {
+    /// 岛身、两肩和应用胶囊的底色：需要恢复时不透明，其余按设置里的不透明度。
+    fn body(&self, color: u32) -> Rgba {
+        translucent(color, self.snapshot.look == Look::Recovery)
+    }
+
     /// 卡片右边的应用胶囊：竖着一列图标，放不下时滚轮滚动。读取中转圈，读失败放一颗重试。
     fn apps_capsule(&self, details: &Details, cx: &mut Context<Self>) -> Stateful<Div> {
         let palette = self.palette();
@@ -1110,7 +1114,7 @@ impl Island {
             .h(px(height))
             .rounded(px(width / 2.))
             .overflow_hidden()
-            .bg(translucent(palette.bg))
+            .bg(self.body(palette.bg))
             .text_color(rgb(palette.ink))
             .font_family(UI_FONT);
         match &details.apps {

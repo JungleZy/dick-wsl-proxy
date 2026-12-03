@@ -1626,6 +1626,14 @@ impl Desktop {
             Command::Reconnect => self.refresh_or_reconnect(cx),
             Command::Environments => self.open_page(Page::Environment, cx),
             Command::Recover => self.open_recovery_environment(window, cx),
+            // 二级菜单里点的那个环境；菜单画好后它已经恢复或不见了，就打开环境页。
+            Command::RecoverOne(index) => match super::tray::recovering_target(index) {
+                Some(name) => {
+                    self.open_page(Page::Environment, cx);
+                    self.environment_view(name, window, cx);
+                }
+                None => self.open_page(Page::Environment, cx),
+            },
             Command::Connections => self.open_page(Page::Connection, cx),
             Command::Logs => self.open_page(Page::Logs, cx),
             // 「停止全部接管」：每个在接管或需要恢复的环境都停（decision 40）。

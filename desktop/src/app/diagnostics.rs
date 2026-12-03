@@ -320,6 +320,7 @@ impl Desktop {
     pub(crate) fn health_icons(&self) -> [Stateful<Div>; 2] {
         const SNAPSHOT: &str = "来自后台最近一次状态快照";
         // 只有需要恢复才用故障色；诊断转发等合法状态下 DNS 未接管用待处理色提示。
+        // 多个环境时按最坏的一个显示，悬停逐个列出（决策 44）。
         let (dns_tone, dns_tip) = if !self.status_valid {
             (
                 StatusTone::Warn,
@@ -327,29 +328,39 @@ impl Desktop {
                     .row("状态", "未知")
                     .note("后台状态未确认，无法确认 DNS 保护"),
             )
-        } else if self.status["dns_managed"] == true {
-            (
-                StatusTone::Ok,
-                Tip::new("系统 DNS").row("状态", "已接管").note(SNAPSHOT),
-            )
-        } else if self.idle() {
-            (
-                StatusTone::Off,
-                Tip::new("系统 DNS").row("状态", "未接管").note(SNAPSHOT),
-            )
-        } else if self.phase() == "recovery_required" {
-            (
-                StatusTone::Error,
-                Tip::new("系统 DNS")
-                    .row("状态", "需要恢复")
-                    .note("请先停止接管并恢复直连")
-                    .note(SNAPSHOT),
-            )
         } else {
-            (
-                StatusTone::Warn,
-                Tip::new("系统 DNS").row("状态", "未确认").note(SNAPSHOT),
-            )
+            let owned = self.owned_sessions();
+            let each: Vec<(String, StatusTone, &str)> = owned
+                .iter()
+                .map(|session| {
+                    let (tone, label) = dns_state(session);
+                    (Self::session_name(session), tone, label)
+                })
+                .collect();
+            let rank = |tone: StatusTone| match tone {
+                StatusTone::Error => 3,
+                StatusTone::Warn => 2,
+                StatusTone::Ok => 1,
+                StatusTone::Off => 0,
+            };
+            match each.iter().max_by_key(|(_, tone, _)| rank(*tone)) {
+                None => (
+                    StatusTone::Off,
+                    Tip::new("系统 DNS").row("状态", "未接管").note(SNAPSHOT),
+                ),
+                Some((_, tone, label)) => {
+                    let mut tip = Tip::new("系统 DNS").row("状态", *label);
+                    if each.len() > 1 {
+                        for (name, _, label) in &each {
+                            tip = tip.row(name.clone(), *label);
+                        }
+                    }
+                    let tip = tip
+                        .note_if(*tone == StatusTone::Error, "请先停止接管并恢复直连")
+                        .note(SNAPSHOT);
+                    (*tone, tip)
+                }
+            }
         };
         // 多个环境同时接管时，任何一个故障就显示故障，并写出是哪几个环境。
         let observed: Vec<&Value> = if self.status_valid {
@@ -598,14 +609,10 @@ impl Desktop {
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "—".into())
         };
-        let udp_color = if self.status["startup_verified"]["udp_supported"] == true
-            && self.phase() == "forwarding_managed"
-        {
-            TEAL
-        } else if self.idle() {
-            MUTED
-        } else {
-            RUST
+        let udp_color = match self.udp_state_label() {
+            "经代理链" => TEAL,
+            "未接管" => MUTED,
+            _ => RUST,
         };
 
         // 每个完整接管中的环境一个检测按钮；只有一个或没有时还是一个「复核公网出口」。
@@ -1007,6 +1014,16 @@ fn banner(id: impl Into<ElementId>, text: String, color: u32, background: u32) -
         .child(design_icon("info", 16., color))
         .child(div().flex_1().min_w_0().truncate().child(text))
         .tooltip(move |window, cx| text_tip(tooltip.clone(), window, cx))
+}
+
+/// 一个在接管或需要恢复的环境的系统 DNS：颜色档和说法。
+fn dns_state(session: &Value) -> (StatusTone, &'static str) {
+    match session["phase"].as_str() {
+        Some("recovery_required") => (StatusTone::Error, "需要恢复"),
+        _ if session["dns_managed"] == true => (StatusTone::Ok, "已接管"),
+        Some("forwarding_scoped") => (StatusTone::Warn, "未接管（诊断转发）"),
+        _ => (StatusTone::Warn, "未确认"),
+    }
 }
 
 #[cfg(test)]

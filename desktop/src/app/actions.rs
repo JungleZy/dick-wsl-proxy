@@ -257,8 +257,9 @@ impl Desktop {
             .unwrap_or("idle")
     }
 
-    /// Every environment that is taken over or needs recovery, forwarding
-    /// ones first.
+    /// Every environment that is taken over or needs recovery, the ones that
+    /// need recovery first (decision 44): lists that run out of room, and
+    /// 「停止全部接管」, reach them before the ones that work.
     pub(crate) fn owned_sessions(&self) -> Vec<&Value> {
         if !self.status_valid {
             return Vec::new();
@@ -268,12 +269,25 @@ impl Desktop {
             .iter()
             .filter(|session| session["phase"].as_str() != Some("idle"))
             .collect();
-        owned.sort_by_key(|session| {
-            !session["phase"]
-                .as_str()
-                .is_some_and(|phase| phase.starts_with("forwarding"))
-        });
+        owned.sort_by_key(|session| session["phase"] != "recovery_required");
         owned
+    }
+
+    /// The worst phase over every environment (decision 44): what the status
+    /// bar, the DNS icon, the UDP cell, the tray and the island show.
+    pub(crate) fn overall_phase(&self) -> &'static str {
+        super::recovery::worst_phase(self.status_valid, &self.sessions)
+    }
+
+    /// Environments that need recovery and are still registered in WSL, so
+    /// their page can be opened.
+    pub(crate) fn recovering_sessions(&self) -> Vec<&Value> {
+        self.owned_sessions()
+            .into_iter()
+            .filter(|session| {
+                session["phase"] == "recovery_required" && session["target_registered"] != false
+            })
+            .collect()
     }
 
     /// The name a session goes by: its live, recorded or last target.
@@ -354,23 +368,22 @@ impl Desktop {
         Ok((distro_id.to_owned(), port))
     }
 
-    /// 托盘「去恢复接管」：打开（第一个）需要恢复的那个环境的页面。
+    /// 托盘和状态岛的「去恢复」：只有一个需要恢复的环境时打开它的页面，多个时打开环境页。
     pub(crate) fn open_recovery_environment(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = self
-            .owned_sessions()
-            .into_iter()
-            .find(|session| session["phase"] == "recovery_required")
-            .map(Self::session_name);
-        match name {
-            Some(name) => {
+        // 只有一个需要恢复时直接打开它；多个时打开环境页，由用户自己选（决策 44）。
+        let recovering = self.recovering_sessions();
+        match recovering.as_slice() {
+            [session] => {
+                let name = Self::session_name(session);
                 self.open_page(super::model::Page::Environment, cx);
                 self.environment_view(name, window, cx);
             }
-            None => self.open_page(super::model::Page::Overview, cx),
+            [] => self.open_page(super::model::Page::Overview, cx),
+            _ => self.open_page(super::model::Page::Environment, cx),
         }
     }
 

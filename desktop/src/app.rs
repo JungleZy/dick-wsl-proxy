@@ -20,6 +20,7 @@ mod model;
 mod opacity;
 mod overview;
 mod policy;
+mod recovery;
 mod state;
 mod theme;
 mod timezones;

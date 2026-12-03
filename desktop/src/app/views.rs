@@ -519,10 +519,11 @@ impl Desktop {
     }
 
     fn status_bar(&self, cx: &Context<Self>) -> Div {
+        // 后台没连上时接管可能仍在生效，和别处一样用待处理色（决策 44）。
         let online_tone = if self.status_valid {
             StatusTone::Ok
         } else {
-            StatusTone::Error
+            StatusTone::Warn
         };
         let online_label = if self.status_valid {
             "后台在线"
@@ -530,13 +531,38 @@ impl Desktop {
             "后台未连接，点击重新连接"
         };
         // 未接管是常态，用未启用的浅灰；接管中才用绿色，两者不能长得一样。
-        let (idle_label, idle_tone) = match self.phase() {
-            "idle" => ("未接管", StatusTone::Off),
-            "forwarding_managed" => ("接管中", StatusTone::Ok),
-            "forwarding_scoped" => ("诊断转发中", StatusTone::Warn),
-            "recovery_required" => ("需要恢复", StatusTone::Error),
-            _ => ("状态未知", StatusTone::Off),
+        // 多个环境时按最坏的一个显示，悬停逐个列出（决策 44）；状态未知时接管
+        // 可能仍在生效，用待处理色，不画成未接管。
+        let phase_label = |phase: &str| match phase {
+            "idle" => "未接管",
+            "forwarding_managed" => "接管中",
+            "forwarding_scoped" => "诊断转发中",
+            "recovery_required" => "需要恢复",
+            _ => "状态未知",
         };
+        let overall = self.overall_phase();
+        let idle_tone = match overall {
+            "idle" => StatusTone::Off,
+            "forwarding_managed" => StatusTone::Ok,
+            "recovery_required" => StatusTone::Error,
+            _ => StatusTone::Warn,
+        };
+        let owned = self.owned_sessions();
+        let mut idle_tip = Tip::new("接管状态").row("状态", phase_label(overall));
+        if owned.len() > 1 {
+            for session in &owned {
+                idle_tip = idle_tip.row(
+                    Self::session_name(session),
+                    phase_label(session["phase"].as_str().unwrap_or("")),
+                );
+            }
+        }
+        for session in &owned {
+            if let Some(reason) = super::recovery::reason(session) {
+                idle_tip =
+                    idle_tip.note(format!("{}：{}", Self::session_name(session), reason.short));
+            }
+        }
         let (storage_label, storage_tone) = if self.profile_exists {
             ("已加载", StatusTone::Ok)
         } else {
@@ -561,12 +587,7 @@ impl Desktop {
                     .compact()
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_or_reconnect(cx))),
             )
-            .child(status_icon(
-                "status-idle",
-                "idle",
-                Tip::new("接管状态").row("状态", idle_label),
-                idle_tone,
-            ))
+            .child(status_icon("status-idle", "idle", idle_tip, idle_tone))
             .child(status_icon(
                 "status-storage",
                 "storage",
@@ -1487,6 +1508,36 @@ impl Desktop {
         let action = (version == 2)
             .then(|| self.environment_row_action(index, &id, locked, cx))
             .map(|button| div().flex_shrink_0().child(button));
+        // 需要恢复时，住宅地址那一行换成红色的短原因，悬停看全文（决策 44）。
+        let second_line = match self.session_for(&id).and_then(super::recovery::reason) {
+            Some(reason) => {
+                let full: SharedString = reason.full.into();
+                div()
+                    .id(("home-environment-reason", index))
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(RUST))
+                    .child(reason.short)
+                    .tooltip(move |window, cx| text_tip(full.clone(), window, cx))
+                    .into_any_element()
+            }
+            None => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(div().flex_shrink_0().text_color(rgb(MUTED)).child("住宅"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_color(rgb(MUTED))
+                        .child(server),
+                )
+                .into_any_element(),
+        };
         div()
             .id(("home-environment", index))
             .role(Role::Button)
@@ -1531,24 +1582,7 @@ impl Desktop {
                     .child(div().flex_1().min_w_0().truncate().child(name)),
             )
             .when(version == 2, |card| {
-                card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(div().flex_shrink_0().text_color(rgb(MUTED)).child("住宅"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(MONO_FONT)
-                                .text_color(rgb(MUTED))
-                                .child(server),
-                        ),
-                )
-                .child(
+                card.child(second_line).child(
                     div()
                         .flex()
                         .items_center()
@@ -1814,6 +1848,24 @@ impl Desktop {
                             )
                             .child(self.environment_takeover_button(&id, cx).small()),
                     ),
+            )
+            // 需要恢复时，标题行下面写原因，结论在句首（决策 44）。
+            .children(
+                self.session_for(&id)
+                    .and_then(super::recovery::reason)
+                    .map(|reason| {
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(super::theme::DANGER_BG))
+                            .text_sm()
+                            .text_color(rgb(RUST))
+                            .child(reason.full)
+                    }),
             )
             .child(
                 div()

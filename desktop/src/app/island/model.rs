@@ -346,7 +346,7 @@ impl Tone {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Action {
     pub(crate) command: Command,
-    pub(crate) label: &'static str,
+    pub(crate) label: String,
     pub(crate) enabled: bool,
     /// 主操作：用强调色画，其余是灰色胶囊。
     pub(crate) primary: bool,
@@ -370,28 +370,40 @@ fn short_label(command: Command) -> &'static str {
 pub(crate) fn actions(snapshot: &Snapshot) -> Vec<Action> {
     let idle_ui = snapshot.busy.is_none();
     let primary = snapshot.primary.command();
+    let label = match primary {
+        // 多个环境时「停止」会停掉全部，按钮上要这么写。
+        Command::Stop if snapshot.owned > 1 => "全部停止".to_owned(),
+        // 多个环境需要恢复时打开环境页，由用户自己选（决策 44）。
+        Command::Recover if snapshot.recovering.len() > 1 => {
+            format!("去恢复（{} 个）", snapshot.recovering.len())
+        }
+        _ => short_label(primary).to_owned(),
+    };
     let mut actions = vec![Action {
         command: primary,
-        // 多个环境时「停止」会停掉全部，按钮上要这么写。
-        label: if primary == Command::Stop && snapshot.owned > 1 {
-            "全部停止"
-        } else {
-            short_label(primary)
-        },
+        label,
         enabled: idle_ui || snapshot.primary.navigates(),
         primary: true,
     }];
-    if snapshot.look == Look::Managed {
+    // 去恢复或放弃排在前面时，还有别的环境在接管：「全部停止」排第二（决策 44）。
+    if matches!(primary, Command::Recover | Command::Abandon) && snapshot.owned > 1 {
+        actions.push(Action {
+            command: Command::Stop,
+            label: "全部停止".to_owned(),
+            enabled: idle_ui,
+            primary: false,
+        });
+    } else if snapshot.look == Look::Managed {
         actions.push(Action {
             command: Command::Probe,
-            label: short_label(Command::Probe),
+            label: short_label(Command::Probe).to_owned(),
             enabled: idle_ui,
             primary: false,
         });
     }
     actions.push(Action {
         command: Command::Open,
-        label: short_label(Command::Open),
+        label: short_label(Command::Open).to_owned(),
         enabled: true,
         primary: false,
     });
@@ -696,13 +708,21 @@ impl Morph {
     }
 }
 
-/// 卡片主体下面的灰字：提醒优先，其次是进行中的操作，最后是目标发行版。
+/// 卡片主体下面的灰字：提醒优先，其次是进行中的操作，再次是需要恢复的原因
+/// （决策 44），最后是目标发行版。
 pub(crate) fn caption(snapshot: &Snapshot, notice: Option<&str>) -> String {
     if let Some(notice) = notice {
         return notice.to_owned();
     }
     if let Some(busy) = &snapshot.busy {
         return busy.clone();
+    }
+    if let Some(reason) = snapshot
+        .reason
+        .as_ref()
+        .filter(|_| snapshot.look == Look::Recovery)
+    {
+        return reason.clone();
     }
     match (&snapshot.target, snapshot.look) {
         (Some(target), _) => target.clone(),
@@ -922,7 +942,7 @@ mod tests {
             primary: Primary::Stop,
             ..Snapshot::INITIAL
         };
-        let labels: Vec<_> = actions(&managed).iter().map(|a| a.label).collect();
+        let labels: Vec<_> = actions(&managed).into_iter().map(|a| a.label).collect();
         assert_eq!(labels, ["停止接管", "检测出口", "打开主窗口"]);
         // Several environments: the stop stops them all, and says so.
         let several = Snapshot {
@@ -945,6 +965,35 @@ mod tests {
                 assert!(action.label.chars().count() <= 5, "{}", action.label);
             }
         }
+    }
+
+    #[test]
+    fn recovery_comes_first_and_stop_all_second() {
+        let recovering = Snapshot {
+            look: Look::Recovery,
+            primary: Primary::Recover,
+            owned: 3,
+            recovering: vec!["Test-Alpha".into(), "Test-Beta".into()],
+            reason: Some("Test-Alpha：断网失败，可能直连；Test-Beta：规则失效，已断网".into()),
+            ..Snapshot::INITIAL
+        };
+        let found = actions(&recovering);
+        let labels: Vec<_> = found.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["去恢复（2 个）", "全部停止", "打开主窗口"]);
+        assert_eq!(found[1].command, Command::Stop);
+        assert!(!found[1].primary);
+        assert_eq!(
+            caption(&recovering, None),
+            "Test-Alpha：断网失败，可能直连；Test-Beta：规则失效，已断网"
+        );
+        assert_eq!(caption(&recovering, Some("提醒")), "提醒");
+        let alone = Snapshot {
+            owned: 1,
+            recovering: vec!["Test-Alpha".into()],
+            ..recovering
+        };
+        let labels: Vec<_> = actions(&alone).into_iter().map(|a| a.label).collect();
+        assert_eq!(labels, ["去恢复", "打开主窗口"]);
     }
 
     #[test]
