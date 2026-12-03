@@ -13,14 +13,14 @@ use serde_json::{Value, json};
 
 use super::backend::{self, Kind};
 use super::components::{
-    StatusTone, Tip, badge, bytes, design_icon, fact, rate, status_icon, text_tip,
+    StatusTone, Tip, badge, bytes, design_icon, fact, rate, status_icon, text_tip, truncated,
 };
 use super::model::{ConnectionFilter, ConnectionRow, UiAction};
 use super::state::Desktop;
 use super::theme::{
-    RADIUS_CARD, RADIUS_CONTROL,
-    ACCENT, AMBER, DANGER_BG, INK, MONO_FONT, MUTED, ROUTE_DIRECT, ROUTE_DIRECT_BG, RULE, RUST,
-    SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL, WARNING_BG, app_rgb as rgb,
+    ACCENT, AMBER, DANGER_BG, INK, MONO_FONT, MUTED, RADIUS_CARD, RADIUS_CONTROL, ROUTE_DIRECT,
+    ROUTE_DIRECT_BG, RULE, RUST, SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL, WARNING_BG,
+    app_rgb as rgb,
 };
 
 const ROW_HEIGHT: f32 = 48.;
@@ -139,8 +139,11 @@ fn connection_row(row: &ConnectionRow) -> Stateful<Div> {
         ""
     };
     let destination = match &row.destination {
-        Some(destination) => div().child(destination.clone()),
-        None => div().text_color(rgb(MUTED)).child("原始目标未识别"),
+        Some(destination) => truncated("destination", destination.clone()),
+        None => div()
+            .id("destination")
+            .text_color(rgb(MUTED))
+            .child("原始目标未识别"),
     };
     // 已落盘的记录显示结束时间；还在内存里的连接没有结束时间。
     let (when, when_color) = match &row.ended_at {
@@ -169,7 +172,7 @@ fn connection_row(row: &ConnectionRow) -> Stateful<Div> {
         .border_color(rgb(RULE))
         .hover(|style| style.bg(rgb(SURFACE_SOFT)))
         .child(match &row.target {
-            Some(target) => cell(ENVIRONMENT_WIDTH).truncate().child(target.clone()),
+            Some(target) => cell(ENVIRONMENT_WIDTH).child(truncated("target", target.clone())),
             None => cell(ENVIRONMENT_WIDTH).text_color(rgb(MUTED)).child("—"),
         })
         .child(
@@ -301,7 +304,10 @@ impl Desktop {
             return;
         }
         let Some(generation) = self.generation_for(scope) else {
-            self.fail("后台状态未确认，请先刷新。", cx);
+            self.fail(
+                "后台状态未确认，请先点底部状态栏最左边的后台图标重新连接。",
+                cx,
+            );
             return;
         };
         self.send(
@@ -505,7 +511,7 @@ impl Desktop {
                     "公网出口".into(),
                     "未检测".into(),
                     MUTED,
-                    "在接管中的环境上点「复核公网出口」检测一次；结果只代表该次观测。",
+                    "在接管中的环境上点「检测公网出口」检测一次；结果只代表该次观测。",
                 )
             };
         let tip = exits
@@ -627,14 +633,14 @@ impl Desktop {
         let probe_buttons = if current {
             // 只有一个、且就是当前那个接管：走原来的检测（托盘也用它）。
             vec![
-                self.button("probe-exit", "复核公网出口", UiAction::Probe, locked, cx)
+                self.button("probe-exit", "检测公网出口", UiAction::Probe, locked, cx)
                     .tooltip("检测目标发行版实际的公网出口；只有接管中可用，结果只代表该次观测。")
                     .small(),
             ]
         } else if candidates.is_empty() {
             vec![
                 Button::new(("probe-exit", 0usize))
-                    .label("复核公网出口")
+                    .label("检测公网出口")
                     .disabled(true)
                     .tooltip("检测环境实际的公网出口；只有接管中的环境可用，结果只代表该次观测。")
                     .small(),
@@ -648,12 +654,12 @@ impl Desktop {
                     let scope = session["scope"].as_str().unwrap_or_default().to_owned();
                     let (label, tooltip) = if several {
                         (
-                            format!("复核出口 · {name}"),
+                            format!("检测出口 · {name}"),
                             format!("检测 {name} 实际的公网出口；结果只代表该次观测。"),
                         )
                     } else {
                         (
-                            "复核公网出口".to_owned(),
+                            "检测公网出口".to_owned(),
                             format!(
                                 "检测 {name} 实际的公网出口；只有接管中可用，结果只代表该次观测。"
                             ),

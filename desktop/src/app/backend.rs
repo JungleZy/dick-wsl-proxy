@@ -91,7 +91,7 @@ impl Kind {
             Self::InstallNftables => "安装 nftables",
             Self::Save => "保存修改",
             Self::Start => "启动接管",
-            Self::Stop => "停止并恢复",
+            Self::Stop => "停止接管并恢复直连",
             Self::Export => "导出诊断",
             Self::Probe => "检测出口",
             Self::EnvironmentView => "查看环境",
@@ -107,7 +107,7 @@ impl Kind {
             Self::WslUpdate => "升级 WSL 平台",
             Self::ResidentialProbe => "检测住宅代理",
             Self::ResetDnsAliases => "重置 DNS 别名",
-            Self::Abandon => "放弃本次记录",
+            Self::Abandon => "放弃记录",
             Self::Shutdown => "退出程序",
         }
     }
@@ -302,11 +302,11 @@ fn humanize_code(code: &str, message: &str) -> String {
             "这个环境的住宅代理和界面上显示的不一致，请刷新后再启动。".into()
         }
         "ingress_port_in_use" => {
-            "这个 Windows 入口端口已分给另一个环境，请换一个，或留空由程序分配。".into()
+            "这个 Windows 入口端口已分给另一个环境；请重新保存这个环境的住宅代理，由程序重新分配。".into()
         }
         "invalid_ingress_port" => "Windows 入口端口需为 1024–65535 的整数。".into(),
         "environment_residential_in_use" => {
-            "这个环境正在接管或需要恢复，先停止它再改住宅代理和入口端口。".into()
+            "这个环境正在接管或需要恢复，先停止它的接管再改住宅代理。".into()
         }
         "environment_residential_exists" => {
             "这个环境已经有自己的住宅代理；要换成旧的那一份，先清空这个环境的住宅代理并保存。".into()
@@ -402,11 +402,11 @@ fn humanize_code(code: &str, message: &str) -> String {
             "后台没有这次环境操作的结果（后台可能重启过），请刷新环境列表确认。".into()
         }
         "abandon_requires_unregistered_target" => {
-            "目标发行版仍在注册表里，请用「退出接管」正常停止。".into()
+            "目标发行版仍在 WSL 注册表里，请用「停止接管」正常停止。".into()
         }
         "abandon_nothing_recorded" => "没有可放弃的接管记录。".into(),
         "journal_distribution_no_longer_matches_registration" => {
-            "目标发行版已被注销，无法正常停止。请在概览页点「放弃本次记录」。".into()
+            "目标发行版已从 WSL 注销，无法正常停止。请在首页或环境页点这个环境的「放弃记录」。".into()
         }
         "tcp_peer_still_registered" => {
             "同一源端口的上一条连接还没关闭完，新连接被直接断开，不会直连；应用重试即可。".into()

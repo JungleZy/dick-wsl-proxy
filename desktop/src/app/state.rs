@@ -81,6 +81,13 @@ pub(crate) struct Desktop {
     /// 编辑表单的「保存」先存住宅代理时，存好之后还要做什么（决策 47）：
     /// `Some(request)` 是接着发的重装组件请求，`None` 表示存好就关表单。
     pub(crate) pending_edit: Option<Option<Value>>,
+    /// 住宅代理检测有了结果、还没弹结果框：进度框开着时要等它关掉再弹，否则关进度框时
+    /// 关掉的是压在上面的结果框，进度框就关不掉了。
+    pub(crate) residential_probe_dialog_pending: bool,
+    /// 进度框里的操作从什么时候开始，用来显示已用时间（审查第 18 条）；
+    /// 以及上次画的是第几秒，变了才重画。
+    pub(crate) operation_started: Option<Instant>,
+    pub(crate) operation_seconds_shown: u64,
     pub(crate) profile: Value,
     /// 配置库里各环境的住宅代理和入口端口（决策 40），每项带 `distro_id`、`revision`、
     /// `residential`、`ingress_port`。

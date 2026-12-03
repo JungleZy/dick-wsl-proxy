@@ -882,8 +882,9 @@ fn environment_list(details: &Details, palette: Palette) -> Div {
             match line {
                 Line::Environment { name, exit, rates } => row()
                     .child(
+                        // 名字列放宽到 96px：同前缀的环境名截到 76px 时分不清（审查第 16 条）。
                         div()
-                            .w(px(76.))
+                            .w(px(96.))
                             .flex_shrink_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)

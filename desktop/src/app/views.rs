@@ -22,16 +22,16 @@ use std::rc::Rc;
 use super::backend::Kind;
 use super::components::{
     StatusTone, Tip, app_icon, badge, design_icon, icon, status_chip, status_dot, status_icon,
-    text, text_tip,
+    text, text_tip, truncated,
 };
 use super::drafts::{RESIDENTIAL_PROTOCOLS, SaveScope};
 use super::environment_facts::{self, Component, ComponentState, Systemd};
 use super::model::{EnvironmentEditor, Field, LogFilter, Page, RuntimeLog, UiAction};
 use super::state::Desktop;
 use super::theme::{
-    RADIUS_CARD, RADIUS_CONTROL,
-    ACCENT, ACCENT_SOFT, AMBER, HOVER, INK, MONO_FONT, MUTED, PAPER, PRIMARY, RULE, RUST,
-    SELECTED_BG, SIDEBAR_BG, SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL, WARNING_BG, app_rgb as rgb,
+    ACCENT, ACCENT_SOFT, AMBER, HOVER, INK, MONO_FONT, MUTED, PAPER, PRIMARY, RADIUS_CARD,
+    RADIUS_CONTROL, RULE, RUST, SELECTED_BG, SIDEBAR_BG, SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL,
+    WARNING_BG, app_rgb as rgb,
 };
 
 const LOG_ROW_HEIGHT: f32 = 54.;
@@ -302,12 +302,9 @@ pub(crate) fn key_value(label: &'static str, value: impl Into<SharedString>) -> 
                 .child(label),
         )
         .child(
-            div()
+            truncated(SharedString::from(format!("key-value-{label}")), value)
                 .flex_1()
-                .min_w_0()
-                .text_sm()
-                .truncate()
-                .child(value.into()),
+                .text_sm(),
         )
 }
 
@@ -843,6 +840,13 @@ impl Desktop {
                     .loading(true)
                     .accessibility_label("正在加载"),
             )
+            // 每个进度框都写已用时间：启动接管要一两分钟，看得到时间在走才知道没卡住。
+            .children(self.operation_started.map(|started| {
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(format!("已用 {} 秒", started.elapsed().as_secs()))
+            }))
     }
 
     pub(crate) fn open_loading_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1568,13 +1572,10 @@ impl Desktop {
                 .min_w_0()
                 .child(div().flex_shrink_0().text_color(rgb(MUTED)).child("住宅"))
                 .child(
-                    div()
+                    truncated(("home-environment-server", index), server)
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
                         .font_family(MONO_FONT)
-                        .text_color(rgb(MUTED))
-                        .child(server),
+                        .text_color(rgb(MUTED)),
                 )
                 .into_any_element(),
         };
@@ -1619,16 +1620,18 @@ impl Desktop {
                             .flex_shrink_0()
                             .child(icon("icons/square-terminal.svg")),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(name)),
+                    .child(truncated(("home-environment-name", index), name).flex_1()),
             )
             .when(version == 2, |card| {
+                // 卡片只有 200px 宽：住宅那一行已经说了配没配代理，底行只放接管标记
+                // 和按钮，「恢复直连」不会被挤出去（审查第 17 条）。
                 card.child(second_line).child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(self.environment_status_badges(&id))
+                        .child(self.environment_takeover_badge(&id))
                         .children(action),
                 )
             })
@@ -1765,11 +1768,9 @@ impl Desktop {
                     ),
             )
             .child(
-                div()
+                truncated("environment-timezone", text(features, "timezone", "未读取"))
                     .font_family(MONO_FONT)
-                    .text_sm()
-                    .truncate()
-                    .child(text(features, "timezone", "未读取")),
+                    .text_sm(),
             );
         let system_info = div()
             .flex()
@@ -1818,7 +1819,7 @@ impl Desktop {
                             .flex_1()
                             .min_w_0()
                             .child(icon("icons/square-terminal.svg"))
-                            .child(div().text_sm().truncate().child(name))
+                            .child(truncated("environment-detail-name", name).text_sm())
                             .child(status),
                     )
                     .child(
@@ -1934,13 +1935,10 @@ impl Desktop {
                                     .child("安装位置"),
                             )
                             .child(
-                                div()
+                                truncated("environment-install-path", base_path)
                                     .flex_1()
-                                    .min_w_0()
                                     .font_family(MONO_FONT)
-                                    .text_sm()
-                                    .truncate()
-                                    .child(base_path),
+                                    .text_sm(),
                             )
                             .child(
                                 Button::new("environment-open-location")
@@ -2040,25 +2038,30 @@ impl Desktop {
             &self.environments,
             id,
         ));
-        let phase = self.phase_for(id);
-        let (takeover_label, takeover_color, takeover_background) = if phase == "recovery_required"
-        {
-            ("需恢复", RUST, super::theme::DANGER_BG)
-        } else if phase.starts_with("forwarding") {
-            ("接管", ACCENT, super::theme::TARGET_BG)
-        } else {
-            ("接管", MUTED, SURFACE_SOFT)
-        };
         div()
             .flex()
             .items_center()
             .gap_1()
+            // 开和关写不同的字，不只靠颜色区分（审查第 13 条）。
             .child(if configured {
-                badge("代理", TEAL, SUCCESS_BG)
+                badge("已配代理", TEAL, SUCCESS_BG)
             } else {
-                badge("代理", MUTED, SURFACE_SOFT)
+                badge("未配代理", MUTED, SURFACE_SOFT)
             })
-            .child(badge(takeover_label, takeover_color, takeover_background))
+            .child(self.environment_takeover_badge(id))
+    }
+
+    /// 接管状态的标记：每种状态写不同的字。后台状态没确认时写「未确认」，
+    /// 不画成未接管：这时接管可能仍在生效。
+    fn environment_takeover_badge(&self, id: &str) -> Div {
+        let (label, color, background) = match self.phase_for(id) {
+            "recovery_required" => ("需恢复", RUST, super::theme::DANGER_BG),
+            "forwarding_managed" => ("接管中", ACCENT, super::theme::TARGET_BG),
+            "forwarding_scoped" => ("诊断中", AMBER, WARNING_BG),
+            "idle" => ("未接管", MUTED, SURFACE_SOFT),
+            _ => ("未确认", AMBER, WARNING_BG),
+        };
+        badge(label, color, background)
     }
 
     /// 住宅代理的输入框，新建和编辑共用。新建时没有保存按钮；编辑时保存只写这个环境的
@@ -2246,13 +2249,10 @@ impl Desktop {
                         .child(label),
                 )
                 .child(
-                    div()
+                    truncated(SharedString::from(format!("residential-{label}")), value)
                         .flex_1()
-                        .min_w_0()
                         .font_family(MONO_FONT)
-                        .text_sm()
-                        .truncate()
-                        .child(value),
+                        .text_sm(),
                 )
         };
         let summary = if configured {
@@ -2445,11 +2445,9 @@ impl Desktop {
                                     .flex_1()
                                     .min_w_0()
                                     .child(
-                                        div()
+                                        truncated(("environment-row-name", index), name)
                                             .text_sm()
-                                            .text_color(rgb(if active { PRIMARY } else { INK }))
-                                            .truncate()
-                                            .child(name),
+                                            .text_color(rgb(if active { PRIMARY } else { INK })),
                                     )
                                     .children(state_line),
                             )
@@ -2635,8 +2633,11 @@ impl Desktop {
                         .gap_1()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().child(log.message))
-                        .child(div().text_color(rgb(MUTED)).truncate().child(context)),
+                        .child(truncated(("log-message", log.id as u64), log.message))
+                        .child(
+                            truncated(("log-context", log.id as u64), context)
+                                .text_color(rgb(MUTED)),
+                        ),
                 )
                 .child(
                     div()
@@ -3248,7 +3249,7 @@ impl Desktop {
                 SettingGroup::new()
                     .title("远端解析")
                     .description(
-                        "白名单以外的域名先回一个占位地址，连接时把域名交给住宅代理解析，省掉一次经代理链的 DNS 往返。住宅代理不支持按域名连接时自动不启用。下次启动或切换接管时生效。",
+                        "白名单以外的域名先回一个占位地址，连接时把域名交给住宅代理解析，省掉一次经代理链的 DNS 往返。住宅代理不支持按域名连接时自动不启用。下次启动接管时生效。",
                     )
                     .item(setting_row("白名单以外的域名由住宅代理解析", {
                         let view = view.clone();
@@ -3277,7 +3278,7 @@ impl Desktop {
                     "半关闭等待（秒）",
                     &self.fields.tcp_half_close_timeout,
                 ))
-                .footer(|_, _| "下次启动或切换接管时生效。"),
+                .footer(|_, _| "下次启动接管时生效。"),
         );
         // 开机自启沿用已经配好主题色的 Checkbox；gpui-kit 的 Switch 颜色没有跟应用主题设置。
         let autostart = self.autostart_enabled;
@@ -3319,7 +3320,7 @@ impl Desktop {
                     opacity_control(&opacity)
                 }))
                 .item(value_item("关闭窗口", "隐藏到托盘"))
-                .item(value_item("托盘退出", "停止接管并关闭后台"))
+                .item(value_item("托盘退出", "停止全部接管并关闭后台"))
                 .item(value_item("配置库", "SQLite"))
                 .item(value_item(
                     "配置状态",

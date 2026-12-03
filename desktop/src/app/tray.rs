@@ -737,10 +737,11 @@ fn style(look: Look) -> (u32, Line) {
     match look {
         // A flat line on amber: not "idle", since a takeover may still be live.
         Look::Unknown => (STATUS_WARN, Line::Flat),
-        Look::Idle => (TRAY_IDLE, Line::Pulse),
+        // 形状也要分得开，不能只靠颜色：未接管是空盾牌，需要恢复是感叹号。
+        Look::Idle => (TRAY_IDLE, Line::None),
         Look::Managed => (STATUS_OK, Line::Pulse),
         Look::Scoped => (STATUS_WARN, Line::Pulse),
-        Look::Recovery => (STATUS_ERROR, Line::Pulse),
+        Look::Recovery => (STATUS_ERROR, Line::Alert),
     }
 }
 
@@ -939,14 +940,20 @@ mod tests {
     fn icons_keep_row_and_channel_order() {
         let size = 32;
         let icons = Icons::draw(size);
-        let pixels = read_back(icons.get(Look::Idle, 0), size);
+        let pixels = read_back(icons.get(Look::Scoped, 0), size);
         let bgr = |x: usize, y: usize| {
             let offset = (y * size + x) * 4;
             [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
         };
-        // Inside the shield, above the line: the idle grey. Swapped red and blue
-        // would read 86 93 8b.
-        assert_eq!(bgr(16, 5), [0x8b, 0x93, 0x86]);
+        // Inside the shield, above the line: the diagnostic amber. Swapped red and
+        // blue would read the bytes the other way round.
+        let [red, green, blue] = [
+            ((STATUS_WARN >> 16) & 0xff) as u8,
+            ((STATUS_WARN >> 8) & 0xff) as u8,
+            (STATUS_WARN & 0xff) as u8,
+        ];
+        assert_ne!(red, blue);
+        assert_eq!(bgr(16, 5), [blue, green, red]);
         // The pulse peaks upward here; rows read bottom-up would land on grey.
         assert_eq!(bgr(15, 9), [0xff, 0xff, 0xff]);
     }

@@ -316,6 +316,8 @@ pub(crate) fn card_size(details: Option<&Details>) -> (f32, f32) {
 const NOTICE: Duration = Duration::from_secs(5);
 /// 需要用户留意的变化（需要恢复、状态未确认、警告类提醒）展开多久。
 const WARNING_NOTICE: Duration = Duration::from_secs(10);
+/// 光标停在岛上多久才展开。
+pub(crate) const HOVER_DWELL: Duration = Duration::from_millis(300);
 /// 鼠标移开后等多久收回：一晃而过不会让卡片闪一下就没了。
 const LEAVE_GRACE: Duration = Duration::from_millis(400);
 
@@ -393,10 +395,15 @@ pub(crate) fn actions(snapshot: &Snapshot) -> Vec<Action> {
             enabled: idle_ui,
             primary: false,
         });
-    } else if snapshot.look == Look::Managed {
+    } else if snapshot.probe_targets > 0 {
         actions.push(Action {
             command: Command::Probe,
-            label: short_label(Command::Probe).to_owned(),
+            // 多个环境时去连接页按环境选，按钮上写明（审查第 8 条）。
+            label: if snapshot.probe_targets > 1 {
+                "检测出口…".to_owned()
+            } else {
+                short_label(Command::Probe).to_owned()
+            },
             enabled: idle_ui,
             primary: false,
         });
@@ -785,6 +792,8 @@ pub(crate) struct Presence {
     notice: Option<Notice>,
     hovered: bool,
     left_at: Option<Instant>,
+    /// 光标从什么时候起停在岛上：停够 [`HOVER_DWELL`] 才展开，掠过不算。
+    entered_at: Option<Instant>,
 }
 
 impl Presence {
@@ -836,13 +845,20 @@ impl Presence {
             self.notice = None;
         }
         if cursor_inside {
-            self.hovered = true;
+            // 光标掠过屏幕顶部（例如去点浏览器标签页）时不展开，停一会儿才算（审查第 8 条）。
+            let entered = *self.entered_at.get_or_insert(now);
+            if self.hovered || now.duration_since(entered) >= HOVER_DWELL {
+                self.hovered = true;
+            }
             self.left_at = None;
-        } else if self.hovered {
-            let left_at = *self.left_at.get_or_insert(now);
-            if now.duration_since(left_at) >= LEAVE_GRACE {
-                self.hovered = false;
-                self.left_at = None;
+        } else {
+            self.entered_at = None;
+            if self.hovered {
+                let left_at = *self.left_at.get_or_insert(now);
+                if now.duration_since(left_at) >= LEAVE_GRACE {
+                    self.hovered = false;
+                    self.left_at = None;
+                }
             }
         }
         self.hovered || self.notice.is_some()
@@ -928,10 +944,16 @@ mod tests {
         let now = Instant::now();
         let idle = snapshot(Look::Idle);
         presence.update(&idle, false, now);
-        assert!(presence.update(&idle, true, now));
-        assert!(presence.update(&idle, false, now + Duration::from_millis(100)));
-        assert!(presence.update(&idle, false, now + Duration::from_millis(300)));
-        assert!(!presence.update(&idle, false, now + Duration::from_millis(600)));
+        // 掠过不展开，停够了才展开。
+        assert!(!presence.update(&idle, true, now));
+        assert!(!presence.update(&idle, true, now + Duration::from_millis(100)));
+        let shown = now + HOVER_DWELL;
+        assert!(presence.update(&idle, true, shown));
+        assert!(presence.update(&idle, false, shown + Duration::from_millis(100)));
+        assert!(presence.update(&idle, false, shown + Duration::from_millis(300)));
+        assert!(!presence.update(&idle, false, shown + Duration::from_millis(600)));
+        // 离开过一次，再进来要重新停够。
+        assert!(!presence.update(&idle, true, shown + Duration::from_millis(700)));
     }
 
     #[test]
@@ -982,6 +1004,7 @@ mod tests {
             look: Look::Managed,
             primary: Primary::Stop,
             busy: Some("正在停止接管…".into()),
+            probe_targets: 1,
             ..Snapshot::INITIAL
         };
         let found = actions(&busy);
@@ -1015,6 +1038,7 @@ mod tests {
         let managed = Snapshot {
             look: Look::Managed,
             primary: Primary::Stop,
+            probe_targets: 1,
             ..Snapshot::INITIAL
         };
         let labels: Vec<_> = actions(&managed).into_iter().map(|a| a.label).collect();

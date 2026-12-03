@@ -125,6 +125,9 @@ pub(crate) struct Snapshot {
     pub(crate) recovering: Vec<String>,
     /// 需要恢复的原因，每个环境「名字：结论」，多个用「；」连起来；没有时为空。
     pub(crate) reason: Option<String>,
+    /// 完整接管中、能检测公网出口的环境有几个。有一个就能检测（不管别的环境是不是
+    /// 需要恢复）；多于一个时去连接页按环境选（审查第 8 条）。
+    pub(crate) probe_targets: usize,
 }
 
 impl Snapshot {
@@ -139,6 +142,7 @@ impl Snapshot {
         owned: 0,
         recovering: Vec::new(),
         reason: None,
+        probe_targets: 0,
     };
 
     /// 一行状态，例如「接管中 · Ubuntu-24.04」。
@@ -230,7 +234,7 @@ impl Command {
             Self::Environments => "打开环境页",
             Self::Recover | Self::RecoverOne(_) => "去恢复接管",
             Self::Stop | Self::StopNow => "停止全部接管",
-            Self::Abandon => "放弃本次记录",
+            Self::Abandon => "放弃记录",
             Self::Probe => "检测公网出口",
             Self::Connections => "查看连接记录",
             Self::Logs => "查看运行日志",
@@ -314,7 +318,17 @@ pub(crate) fn menu(snapshot: &Snapshot) -> Vec<Entry> {
         entries.push(item(Command::Stop, idle_ui));
     }
     entries.extend([
-        item(Command::Probe, idle_ui && snapshot.look == Look::Managed),
+        Entry::Item {
+            command: Command::Probe,
+            label: if snapshot.probe_targets > 1 {
+                "检测公网出口（去连接页选环境）"
+            } else {
+                Command::Probe.label()
+            },
+            enabled: idle_ui && snapshot.probe_targets > 0,
+            checked: false,
+            default: false,
+        },
         Entry::Separator,
         item(Command::Connections, true),
         item(Command::Logs, true),
@@ -435,15 +449,22 @@ mod tests {
     }
 
     #[test]
-    fn the_exit_probe_is_only_offered_during_a_managed_takeover() {
-        for look in Look::ALL {
-            let entries = menu(&snapshot(look, Primary::Stop));
-            assert_eq!(
-                enabled(&entries, Command::Probe),
-                Some(look == Look::Managed),
-                "{look:?}"
-            );
+    fn the_exit_probe_is_offered_while_any_environment_is_fully_taken_over() {
+        for targets in [0, 1, 2] {
+            let entries = menu(&Snapshot {
+                probe_targets: targets,
+                ..snapshot(Look::Recovery, Primary::Stop)
+            });
+            assert_eq!(enabled(&entries, Command::Probe), Some(targets > 0));
         }
+        let several = menu(&Snapshot {
+            probe_targets: 2,
+            ..snapshot(Look::Managed, Primary::Stop)
+        });
+        assert!(several.iter().any(|entry| matches!(
+            entry,
+            Entry::Item { command: Command::Probe, label, .. } if label.contains("选环境")
+        )));
     }
 
     #[test]

@@ -5,9 +5,8 @@ use gpui_kit::{prelude::*, *};
 use serde_json::Value;
 
 use super::theme::{
-    RADIUS_CONTROL, RADIUS_SMALL,
-    ACCENT, DANGER_BG, MONO_FONT, MUTED, STATUS_ERROR, STATUS_OFF, STATUS_OK, STATUS_WARN,
-    SUCCESS_BG, SURFACE_SOFT, WARNING_BG, app_rgb as rgb,
+    ACCENT, DANGER_BG, MONO_FONT, MUTED, RADIUS_CONTROL, RADIUS_SMALL, STATUS_ERROR, STATUS_OFF,
+    STATUS_OK, STATUS_WARN, SUCCESS_BG, SURFACE_SOFT, WARNING_BG, app_rgb as rgb,
 };
 
 pub(crate) fn text(value: &Value, key: &str, fallback: &str) -> String {
@@ -30,6 +29,19 @@ pub(crate) fn rate(value: &Value) -> String {
         "{}/s",
         bytes(value.as_f64().unwrap_or_default().max(0.) as u64)
     )
+}
+
+/// 放不下时单行截断、悬停看全文的文字（审查第 16 条）。`id` 在同一层里要唯一，
+/// 悬停提示靠它记住自己的状态。
+pub(crate) fn truncated(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
+    let tip = text.clone();
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .child(text)
+        .tooltip(move |window, cx| text_tip(tip.clone(), window, cx))
 }
 
 pub(crate) fn badge(label: impl Into<SharedString>, color: u32, background: u32) -> Div {

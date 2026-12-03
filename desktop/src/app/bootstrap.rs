@@ -307,6 +307,9 @@ impl Desktop {
             stop_queue: Vec::new(),
             operation_target: None,
             pending_edit: None,
+            residential_probe_dialog_pending: false,
+            operation_started: None,
+            operation_seconds_shown: 0,
             profile: Value::Null,
             environments: Vec::new(),
             unassigned_residential: Value::Null,
@@ -416,6 +419,7 @@ impl Desktop {
             }
             self.epoch += 1;
             self.busy = Some(kind);
+            self.operation_started = Some(Instant::now());
             self.operation_target = request["target"]
                 .as_str()
                 .map(|target| self.environment_display_name(target));
@@ -455,6 +459,7 @@ impl Desktop {
             }
             self.reading = true;
             self.reading_kind = Some(kind);
+            self.operation_started = Some(Instant::now());
         }
         // 重新保存这一页时先去掉它的「保存失败」；别的页保持原样。
         if kind == Kind::Save
@@ -844,6 +849,16 @@ impl Desktop {
             self.handle_reply(reply, window, cx);
         }
         let operation_active = self.busy.is_some() || self.reading;
+        // 进度框里的已用时间每过一秒重画一次。
+        if self.loading_dialog_open
+            && let Some(started) = self.operation_started
+        {
+            let seconds = started.elapsed().as_secs();
+            if seconds != self.operation_seconds_shown {
+                self.operation_seconds_shown = seconds;
+                cx.notify();
+            }
+        }
         if self.loading_dialog_open && !operation_active {
             window.close_dialog(cx);
             self.loading_dialog_open = false;
@@ -895,6 +910,10 @@ impl Desktop {
         if self.exit_anyway_pending && !self.loading_dialog_open {
             self.exit_anyway_pending = false;
             self.open_exit_anyway_dialog(window, cx);
+        }
+        if self.residential_probe_dialog_pending && !self.loading_dialog_open {
+            self.residential_probe_dialog_pending = false;
+            self.show_residential_probe_dialog(window, cx);
         }
         if self.backup_result_pending
             && !self.loading_dialog_open
@@ -951,7 +970,7 @@ impl Desktop {
             let fresh = self.accept_residential_probe(reply.result);
             cx.notify();
             if fresh {
-                self.show_residential_probe_dialog(window, cx);
+                self.residential_probe_dialog_pending = true;
             }
             return;
         }
@@ -1316,7 +1335,7 @@ impl Desktop {
                 // 不知道保存的是哪一页时按已保存的配置全部重置。
                 None => {
                     self.accept_profile(&value, window, cx);
-                    self.notice = "配置已保存；不会立即改变当前接管。".into();
+                    self.notice = "配置已保存；下次启动接管时生效，已在接管的环境不受影响。".into();
                 }
             },
             Kind::Preflight => {
@@ -1730,9 +1749,18 @@ impl Desktop {
                     );
                 }
             }
+            // 多个环境在完整接管时不替用户挑：打开连接页，那里每个环境一个检测按钮。
             Command::Probe => {
                 self.page = Page::Connection;
-                self.probe(cx);
+                let managed = self
+                    .owned_sessions()
+                    .iter()
+                    .filter(|session| session["phase"] == "forwarding_managed")
+                    .count();
+                if managed <= 1 {
+                    self.probe(cx);
+                }
+                cx.notify();
             }
             Command::Island => {
                 let wanted = !self.island_enabled;
@@ -1783,7 +1811,9 @@ impl Desktop {
             } else {
                 self.status_valid = false;
                 self.error = true;
-                self.notice = "后台返回的状态缺少阶段或操作代数，已禁用接管操作。".into();
+                self.notice =
+                    "后台返回的状态不完整，暂时禁用接管操作；请重新连接后台，仍然这样请导出诊断。"
+                        .into();
                 return;
             }
         } else if well_formed(&status) {
@@ -1798,7 +1828,9 @@ impl Desktop {
         } else {
             self.status_valid = false;
             self.error = true;
-            self.notice = "后台返回的状态缺少阶段或操作代数，已禁用接管操作。".into();
+            self.notice =
+                "后台返回的状态不完整，暂时禁用接管操作；请重新连接后台，仍然这样请导出诊断。"
+                    .into();
             return;
         }
         let rank = |session: &Value| match session["phase"].as_str() {
@@ -1853,7 +1885,9 @@ impl Desktop {
         } else {
             self.status_valid = false;
             self.error = true;
-            self.notice = "后台返回的状态缺少阶段或操作代数，已禁用接管操作。".into();
+            self.notice =
+                "后台返回的状态不完整，暂时禁用接管操作；请重新连接后台，仍然这样请导出诊断。"
+                    .into();
         }
     }
 

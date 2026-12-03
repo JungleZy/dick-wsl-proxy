@@ -416,7 +416,7 @@ impl Desktop {
         let port = row
             .and_then(|row| row["ingress_port"].as_u64())
             .and_then(|port| u16::try_from(port).ok())
-            .ok_or_else(|| format!("{name} 保存的 Windows 入口端口无效，请改正后保存。"))?;
+            .ok_or_else(|| format!("{name} 保存的 Windows 入口端口无效，请重新保存一次它的住宅代理，由程序重新分配端口。"))?;
         Ok((distro_id.to_owned(), port))
     }
 
@@ -597,7 +597,10 @@ impl Desktop {
         }
         let scope = record_scope(&target);
         let Some(generation) = self.generation_for(&scope) else {
-            self.fail("后台状态未确认，请先刷新。", cx);
+            self.fail(
+                "后台状态未确认，请先点底部状态栏最左边的后台图标重新连接。",
+                cx,
+            );
             return;
         };
         let name = self
@@ -680,7 +683,7 @@ impl Desktop {
             message
         } else {
             format!(
-                "{message}{} 已不在 WSL 注册表里，停止不了，请在它那一行单独「放弃本次记录」。",
+                "{message}{} 已不在 WSL 注册表里，停止不了，请在它那一行单独点「放弃记录」。",
                 gone.join("、")
             )
         };
@@ -765,7 +768,10 @@ impl Desktop {
         let name = self.environment_display_name(&distro_id);
         match self.phase_for(&distro_id) {
             "unknown" => {
-                self.fail("后台状态未确认，请先刷新。", cx);
+                self.fail(
+                    "后台状态未确认，请先点底部状态栏最左边的后台图标重新连接。",
+                    cx,
+                );
                 return;
             }
             "idle" => {}
@@ -790,7 +796,10 @@ impl Desktop {
             }
         };
         let Some(generation) = self.generation_for(&target) else {
-            self.fail("后台状态未确认，请先刷新。", cx);
+            self.fail(
+                "后台状态未确认，请先点底部状态栏最左边的后台图标重新连接。",
+                cx,
+            );
             return;
         };
         self.preflight = None;
@@ -890,7 +899,10 @@ impl Desktop {
             return;
         }
         let Some(generation) = self.generation() else {
-            self.fail("后台状态未确认，请先刷新。", cx);
+            self.fail(
+                "后台状态未确认，请先点底部状态栏最左边的后台图标重新连接。",
+                cx,
+            );
             return;
         };
         self.confirmation = Some(Confirmation {
@@ -1107,7 +1119,10 @@ impl Desktop {
     /// 有接管或需要恢复时的退出：先确认停止全部接管并恢复直连。
     fn request_stop_and_exit(&mut self, cx: &mut Context<Self>) {
         let Some(confirmation) = self.stop_all_confirmation(true) else {
-            self.fail("后台状态未确认，程序没有退出；请先刷新。", cx);
+            self.fail(
+                "后台状态未确认，程序没有退出；请先点底部状态栏最左边的后台图标重新连接。",
+                cx,
+            );
             return;
         };
         self.confirmation = Some(confirmation);
@@ -1135,7 +1150,7 @@ impl Desktop {
         }
         self.exiting = false;
         let reason = if succeeded {
-            "停止后后台没有回到空闲状态，请查看总览。".to_owned()
+            "停止后后台没有回到空闲状态，请到首页查看各环境的状态。".to_owned()
         } else {
             self.notice.clone()
         };
@@ -1157,7 +1172,7 @@ impl Desktop {
             {
                 self.exiting = false;
                 self.fail(
-                    "后台已经不在运行，而它最后报告的状态不是空闲，接管可能没有停止，程序没有退出。点「刷新」重新连接后台后再停止接管。",
+                    "后台已经不在运行，而它最后报告的状态不是空闲，接管可能没有停止，程序没有退出。请点底部状态栏最左边的后台图标重新连接，再停止接管。",
                     cx,
                 );
                 self.exit_anyway_reason = Some((

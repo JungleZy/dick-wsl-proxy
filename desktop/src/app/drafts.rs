@@ -37,8 +37,8 @@ impl SaveScope {
     pub(crate) fn saved_notice(self) -> &'static str {
         match self {
             Self::Environment => "住宅代理已保存；下次启动这个环境的接管时生效。",
-            Self::Policy => "规则已保存；不会立即改变当前接管。",
-            Self::Settings => "设置已保存；不会立即改变当前接管。",
+            Self::Policy => "规则已保存；下次启动接管时生效，已在接管的环境不受影响。",
+            Self::Settings => "设置已保存；下次启动接管时生效，已在接管的环境不受影响。",
         }
     }
 }

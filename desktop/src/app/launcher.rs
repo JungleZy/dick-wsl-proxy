@@ -28,9 +28,8 @@ use gpui_kit::{prelude::*, *};
 use super::components::{app_icon, design_icon, text_tip};
 use super::state::Desktop;
 use super::theme::{
-    RADIUS_CONTROL, RADIUS_SMALL,
-    AMBER, HOVER, INK, MUTED, PAPER, RULE, RUST, SURFACE, SURFACE_SOFT, TEAL, UI_FONT,
-    app_rgb as rgb,
+    AMBER, HOVER, INK, MUTED, PAPER, RADIUS_CONTROL, RADIUS_SMALL, RULE, RUST, SURFACE,
+    SURFACE_SOFT, TEAL, UI_FONT, app_rgb as rgb,
 };
 use super::views::window_control_button;
 
@@ -333,12 +332,12 @@ fn skeleton_grid() -> Div {
                 .pb_2()
                 .child(Skeleton::new().size(px(ICON)).rounded(px(RADIUS_CONTROL)))
                 .child(
-                    div()
-                        .h(px(32.))
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .child(Skeleton::new().w(px(56.)).h(px(10.)).rounded(px(RADIUS_SMALL))),
+                    div().h(px(32.)).w_full().flex().justify_center().child(
+                        Skeleton::new()
+                            .w(px(56.))
+                            .h(px(10.))
+                            .rounded(px(RADIUS_SMALL)),
+                    ),
                 ),
         );
     }

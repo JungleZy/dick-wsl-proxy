@@ -225,7 +225,7 @@ The desktop UI is in Chinese; the labels above are translations.
 | Home | One fixed-size card per environment, laid out horizontally and scrolled sideways when they overflow; each card starts, stops or restores its takeover, and clicking it opens the environment. Below is the traffic chart summed over all environments (a zero baseline and time axis while idle) and the event timeline |
 | Environments | Distribution list on the left (each row shows proxy/takeover state, with its start/stop button) and a read-only detail on the right: system information, residential proxy (test result in a dialog), capabilities and takeover basics. Changes go through **Edit WSL environment**. Create, edit components, change timezone, back up and delete require no takeover in progress |
 | Rules | Direct rules in three columns: IP / CIDR, exact domain, domain suffix |
-| Connections | Connection records (the newest 50,000 finished connections are kept), re-check public exit, export redacted diagnostics, reset DNS aliases |
+| Connections | Connection records (the newest 50,000 finished connections are kept), check public exit, export redacted diagnostics, reset DNS aliases |
 | Logs | Run log with search and All / Errors / Warnings filters |
 | Settings | Network and DNS, forwarding limits, desktop (start at login), WSL platform, about (update check and upgrade) |
 

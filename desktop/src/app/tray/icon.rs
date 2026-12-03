@@ -24,6 +24,9 @@ const PULSE: [(f32, f32); 6] = [
 ];
 /// 没有信号时的一条平线。
 const FLAT: [(f32, f32); 2] = [(0.17, 0.47), (0.83, 0.47)];
+/// 感叹号的竖和点（点是极短的一段，按线宽画成圆点）。
+const ALERT_BAR: [(f32, f32); 2] = [(0.5, 0.22), (0.5, 0.56)];
+const ALERT_DOT: [(f32, f32); 2] = [(0.5, 0.74), (0.5, 0.745)];
 const LINE_COLOR: u32 = 0xffffff;
 /// 每个像素在每个方向上的采样数，用来抗锯齿。
 const SAMPLES: usize = 4;
@@ -35,10 +38,14 @@ const SWEEP_TAIL: f32 = 0.5;
 /// 亮段以外的波形亮度。
 const SWEEP_BASE: f32 = 0.3;
 
+/// 盾牌里画什么。状态不能只靠盾牌颜色区分，红绿色弱的人在 16px 下分不出来，
+/// 所以需要恢复画感叹号、未接管只画空盾牌（和状态岛的图形一致）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Line {
     Pulse,
     Flat,
+    Alert,
+    None,
 }
 
 /// 波形怎么画：整条都亮，或者动画第几帧（一道亮光从左往右扫过）。
@@ -74,22 +81,22 @@ struct Segment {
     length: f32,
 }
 
-fn segments(points: &[(f32, f32)]) -> (Vec<Segment>, f32) {
+/// 几笔折线拆成线段；笔与笔之间不相连。
+fn segments(strokes: &[&[(f32, f32)]]) -> (Vec<Segment>, f32) {
     let mut start = 0.;
-    let segments = points
-        .windows(2)
-        .map(|pair| {
+    let mut segments = Vec::new();
+    for stroke in strokes {
+        for pair in stroke.windows(2) {
             let length = (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
-            let segment = Segment {
+            segments.push(Segment {
                 from: pair[0],
                 to: pair[1],
                 start,
                 length,
-            };
+            });
             start += length;
-            segment
-        })
-        .collect();
+        }
+    }
     (segments, start)
 }
 
@@ -99,8 +106,8 @@ fn nearest(segments: &[Segment], total: f32, x: f32, y: f32) -> (f32, f32) {
     for segment in segments {
         let (dx, dy) = (segment.to.0 - segment.from.0, segment.to.1 - segment.from.1);
         let along = (((x - segment.from.0) * dx + (y - segment.from.1) * dy)
-            / (segment.length * segment.length))
-            .clamp(0., 1.);
+            / (segment.length * segment.length).max(f32::EPSILON))
+        .clamp(0., 1.);
         let distance = (x - segment.from.0 - along * dx).hypot(y - segment.from.1 - along * dy);
         if distance < best.0 {
             best = (distance, (segment.start + along * segment.length) / total);
@@ -131,11 +138,14 @@ fn channels(color: u32) -> [f32; 3] {
 /// 画一帧，返回 `size * size` 个像素的 BGRA 字节，自上而下逐行排列。
 /// `fill` 是盾牌的颜色（0xRRGGBB），波形是白色。
 pub(crate) fn render(size: usize, fill: u32, line: Line, shine: Shine) -> Vec<u8> {
-    let points: &[(f32, f32)] = match line {
-        Line::Pulse => &PULSE,
-        Line::Flat => &FLAT,
+    let strokes: &[&[(f32, f32)]] = match line {
+        Line::Pulse => &[&PULSE],
+        Line::Flat => &[&FLAT],
+        Line::Alert => &[&ALERT_BAR, &ALERT_DOT],
+        Line::None => &[],
     };
-    let (segments, total) = segments(points);
+    let (segments, total) = segments(strokes);
+    let total = total.max(f32::EPSILON);
     let scale = size.max(1) as f32;
     // 16px 时线宽约 1.8 像素：再细就成了时有时无的灰线。
     let half_width = (1.7 / scale).max(0.115) / 2.;
@@ -250,5 +260,18 @@ mod tests {
         let peak = (15, 9);
         assert_eq!(pixel(&pulse, size, peak.0, peak.1)[0], 255);
         assert_eq!(pixel(&flat, size, peak.0, peak.1), [0x50, 0x9d, 0x1f, 255]);
+    }
+
+    #[test]
+    fn recovery_and_idle_differ_by_shape_not_only_colour() {
+        let size = 32;
+        let alert = render(size, GREEN, Line::Alert, Shine::Full);
+        let empty = render(size, GREEN, Line::None, Shine::Full);
+        // 感叹号的竖在正中偏上，点在下面。
+        assert_eq!(pixel(&alert, size, 16, 12)[0], 255);
+        assert_eq!(pixel(&alert, size, 16, 24)[0], 255);
+        // 空盾牌里只有底色。
+        assert_eq!(pixel(&empty, size, 16, 12), [0x50, 0x9d, 0x1f, 255]);
+        assert_eq!(pixel(&empty, size, 15, 9), [0x50, 0x9d, 0x1f, 255]);
     }
 }

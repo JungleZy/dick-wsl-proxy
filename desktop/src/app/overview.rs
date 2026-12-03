@@ -5,13 +5,12 @@ use gpui_kit::component::chart::AreaChart;
 use gpui_kit::{prelude::*, *};
 use serde_json::Value;
 
-use super::components::{Tip, bytes, status_dot};
+use super::components::{Tip, bytes, status_dot, truncated};
 use super::model::TrafficSample;
 use super::state::Desktop;
 use super::theme::{
-    RADIUS_CONTROL,
-    AMBER, CHART_UP, INK, MONO_FONT, MUTED, ROUTE_DIRECT, RULE, RUST, SURFACE_SOFT, TEAL,
-    app_rgb as rgb,
+    AMBER, CHART_UP, INK, MONO_FONT, MUTED, RADIUS_CONTROL, ROUTE_DIRECT, RULE, RUST, SURFACE_SOFT,
+    TEAL, app_rgb as rgb,
 };
 use super::views::chart_card;
 
@@ -152,6 +151,10 @@ impl Desktop {
             owned: sessions.len(),
             recovering,
             reason,
+            probe_targets: sessions
+                .iter()
+                .filter(|session| session["phase"] == "forwarding_managed")
+                .count(),
         }
     }
 
@@ -312,7 +315,7 @@ impl Desktop {
                 .gap_2()
                 .flex_1()
                 .min_h_0()
-                .child(div().font_family(MONO_FONT).truncate().child(summary))
+                .child(truncated("overview-traffic-summary", summary).font_family(MONO_FONT))
                 .child(div().flex_1().min_h(px(96.)).child(chart))
                 .child(
                     div()
@@ -383,13 +386,17 @@ impl Desktop {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(event.message.clone()))
                             .child(
-                                div()
+                                truncated(
+                                    ("timeline-message", event.id as u64),
+                                    event.message.clone(),
+                                )
+                                .text_sm(),
+                            )
+                            .child(
+                                truncated(("timeline-detail", event.id as u64), detail)
                                     .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .truncate()
-                                    .child(detail),
+                                    .text_color(rgb(MUTED)),
                             ),
                     ),
             );
