@@ -372,8 +372,8 @@ impl Desktop {
             let install_dir = install_dir.clone();
             view.update(cx, |this, cx| this.start_download(install_dir, cx));
         });
-        window.open_dialog(cx, move |dialog, _, _| {
-            spec.render(dialog, div().text_sm().child(message.clone()))
+        window.open_dialog(cx, move |dialog, _, cx| {
+            spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
@@ -480,7 +480,7 @@ impl Desktop {
             "{title}。打开 WSL Proxy 查看原因和处理办法。"
         )));
         let spec = MessageDialog::notice("upgrade-outcome", title, "知道了", |_, _| {});
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             spec.render(
                 dialog,
                 div()
@@ -496,6 +496,7 @@ impl Desktop {
                             line
                         }
                     })),
+                cx,
             )
         });
     }

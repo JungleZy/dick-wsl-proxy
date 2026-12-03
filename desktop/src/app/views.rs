@@ -16,6 +16,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -86,7 +87,12 @@ type DialogCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 /// 设置时区的对话框同一种样式。不用组件库的 AlertDialog（按钮居中、不带图标）。
 ///
 /// 点遮罩不关闭，也没有右上角的 ×。Esc 和点「取消」一样走 `on_cancel` 做清理；
-/// 结果框没有「取消」，Esc 和点它唯一的按钮一样。Enter 等于点确认按钮。
+/// 结果框没有「取消」，Esc 和点它唯一的按钮一样。
+///
+/// 打开时焦点在确认按钮上，按 Enter 等于点它；危险操作的确认框焦点在「取消」上，
+/// 按 Enter 等于点「取消」，要执行得用鼠标点确认按钮（决策 48）。gpui-kit 0.12 起
+/// 对话框打开时会把焦点交给第一个可聚焦的控件，而「取消」排在最前；自己绑定了焦点的
+/// 控件会保留焦点，所以这里给要先聚焦的按钮绑上 `focus`。
 /// 点按钮时先关掉这个框再执行动作：动作可能接着弹出下一个框，先执行的话
 /// 关掉的就是新弹出的那个。
 #[derive(Clone)]
@@ -103,6 +109,9 @@ pub(crate) struct MessageDialog {
     on_cancel: DialogCallback,
     /// 「取消」和确认按钮之间的第三个按钮（默认样式），例如「丢弃修改」。
     secondary: Option<(SharedString, DialogCallback)>,
+    /// 打开时先聚焦的按钮的焦点句柄。构建闭包每次重建对话框都会调 `render`，
+    /// 句柄第一次用时创建、之后不变，否则每次重建都换一个，焦点会丢。
+    focus: Rc<OnceCell<FocusHandle>>,
 }
 
 impl MessageDialog {
@@ -125,6 +134,7 @@ impl MessageDialog {
             on_ok: Rc::new(on_ok),
             on_cancel: Rc::new(|_, _| {}),
             secondary: None,
+            focus: Rc::new(OnceCell::new()),
         }
     }
 
@@ -172,7 +182,8 @@ impl MessageDialog {
         self
     }
 
-    pub(crate) fn render(&self, dialog: Dialog, body: impl IntoElement) -> Dialog {
+    pub(crate) fn render(&self, dialog: Dialog, body: impl IntoElement, cx: &mut App) -> Dialog {
+        let focus = self.focus.get_or_init(|| cx.focus_handle()).clone();
         let ok = self.on_ok.clone();
         let dismiss = if self.cancel {
             self.on_cancel.clone()
@@ -195,6 +206,7 @@ impl MessageDialog {
                 Button::new(SharedString::from(format!("{}-cancel", self.id)))
                     .icon(design_icon("close", 15., MUTED))
                     .label("取消")
+                    .when(self.danger, |button| button.track_focus(&focus))
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
                         cancel(window, cx);
@@ -213,6 +225,7 @@ impl MessageDialog {
         }
         let ok_button = Button::new(SharedString::from(format!("{}-ok", self.id)))
             .label(self.ok_text.clone())
+            .when(!self.danger, |button| button.track_focus(&focus))
             .on_click({
                 let ok = ok.clone();
                 move |_, window, cx| {
@@ -238,7 +251,8 @@ impl MessageDialog {
             .overlay_closable(false)
             .keyboard(true)
             .close_button(false)
-            // 危险操作按 Enter 等于点「取消」，要执行得用鼠标点确认按钮（决策 48）。
+            // 焦点在按钮上时 Enter 由按钮自己处理；焦点不在按钮上时（例如被点到了正文）
+            // 才走这里，危险操作同样当作「取消」（决策 48）。
             .on_ok({
                 let danger = self.danger;
                 let cancel = self.on_cancel.clone();
@@ -927,8 +941,8 @@ impl Desktop {
             });
         })
         .icon(icon_name, icon_color);
-        window.open_dialog(cx, move |dialog, _, _| {
-            spec.render(dialog, div().text_sm().child(message.clone()))
+        window.open_dialog(cx, move |dialog, _, cx| {
+            spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
@@ -3113,7 +3127,7 @@ impl Desktop {
             return;
         }
         let spec = MessageDialog::notice("residential-probe-result", "检测结果", "关闭", |_, _| {});
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let body = if let Some(error) = &error {
                 div().child(alert(
                     "residential-probe-error",
@@ -3131,7 +3145,7 @@ impl Desktop {
             } else {
                 div()
             };
-            spec.render(dialog, body)
+            spec.render(dialog, body, cx)
         });
     }
 

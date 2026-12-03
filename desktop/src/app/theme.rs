@@ -189,7 +189,7 @@ pub(crate) fn apply(mode: ThemeMode, cx: &mut App) {
         theme.primary_hover = app_rgb(ACCENT).into();
         theme.primary_active = app_rgb(PRIMARY_PRESSED).into();
         theme.primary_foreground = app_rgb(SURFACE).into();
-        // gpui-kit 0.10 的主按钮读 `button_primary*`，它在加载默认主题时就取了默认主色（近黑），
+        // gpui-kit（0.10 起）的主按钮读 `button_primary*`，它在加载默认主题时就取了默认主色（近黑），
         // 之后改 `primary` 不会同步过去，所以这里要一起设。
         theme.button_primary = app_rgb(PRIMARY).into();
         theme.button_primary_hover = app_rgb(ACCENT).into();

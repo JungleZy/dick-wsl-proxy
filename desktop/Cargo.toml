@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-gpui-kit = { version = "=0.10.0" }
+gpui-kit = { version = "=0.12.0" }
 serde_json.workspace = true
 wsl-proxyctl = { path = ".." }
 winreg = "0.55"

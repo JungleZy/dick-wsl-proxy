@@ -538,8 +538,8 @@ impl Desktop {
                 cx.notify();
             });
         });
-        window.open_dialog(cx, move |dialog, _, _| {
-            spec.render(dialog, div().text_sm().child(message.clone()))
+        window.open_dialog(cx, move |dialog, _, cx| {
+            spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
@@ -1036,8 +1036,8 @@ impl Desktop {
                 });
             })
             .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
-        window.open_dialog(cx, move |dialog, _, _| {
-            spec.render(dialog, div().text_sm().child(message.clone()))
+        window.open_dialog(cx, move |dialog, _, cx| {
+            spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
@@ -1101,8 +1101,8 @@ impl Desktop {
             },
         )
         .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
-        window.open_dialog(cx, move |dialog, _, _| {
-            spec.render(dialog, div().text_sm().child(message.clone()))
+        window.open_dialog(cx, move |dialog, _, cx| {
+            spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
@@ -1129,12 +1129,13 @@ impl Desktop {
         let spec = MessageDialog::confirm("exit", "退出 WSL Proxy", "退出", move |_, cx| {
             view.update(cx, |this, cx| this.exit_confirmed(cx));
         });
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             spec.render(
                 dialog,
                 div()
                     .text_sm()
                     .child("会关闭后台、状态岛和应用窗口，程序完全退出。"),
+                cx,
             )
         });
     }
@@ -1252,8 +1253,8 @@ impl Desktop {
                 cx.quit();
             }
         });
-        window.open_dialog(cx, move |dialog, _, _| {
-            spec.render(dialog, div().text_sm().child(description))
+        window.open_dialog(cx, move |dialog, _, cx| {
+            spec.render(dialog, div().text_sm().child(description), cx)
         });
     }
 
@@ -1526,8 +1527,8 @@ impl Desktop {
         let message = format!(
             "{current} 的住宅代理改了还没保存。保存后再点别的环境；丢弃修改则直接打开点的那个环境。"
         );
-        window.open_dialog(cx, move |dialog, _, _| {
-            spec.render(dialog, div().text_sm().child(message.clone()))
+        window.open_dialog(cx, move |dialog, _, cx| {
+            spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
@@ -2088,8 +2089,8 @@ impl Desktop {
         let message = format!(
             "将注销 WSL 环境 {name}，环境内的文件和配置都会被删除，无法恢复；需要保留的话先备份。"
         );
-        window.open_dialog(cx, move |dialog, _, _| {
-            spec.render(dialog, div().text_sm().child(message.clone()))
+        window.open_dialog(cx, move |dialog, _, cx| {
+            spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
@@ -2164,8 +2165,8 @@ impl Desktop {
                 });
             },
         );
-        window.open_dialog(cx, move |dialog, _, _| {
-            spec.render(dialog, div().text_sm().child(message.clone()))
+        window.open_dialog(cx, move |dialog, _, cx| {
+            spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
