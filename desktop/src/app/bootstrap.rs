@@ -54,22 +54,29 @@ fn push_save_notice(result: Result<String, String>, window: &mut Window, cx: &mu
 /// 提醒通知的编号：和保存结果分开，两种通知互不顶替。
 struct ReminderNotice;
 
+/// 警告类提醒的编号：和普通提醒分开，普通提醒（如「已是最新版本」）顶不掉它。
+struct WarningNotice;
+
 /// 弹出提醒：警告类（如 UDP 已阻断）要用户自己关掉，其余 5 秒后自动消失。
+/// 新的警告只替换旧的警告，新的普通提醒只替换旧的普通提醒。
 /// 同保存结果通知一样不设通知类型，图标颜色自己给。
 fn push_reminder(reminder: Reminder, window: &mut Window, cx: &mut App) {
-    let notification = if reminder.warning {
-        Notification::new()
+    if reminder.warning {
+        let notification = Notification::new()
             .message(reminder.message)
             .icon(design_icon("info", 16., RUST))
             .autohide(false)
+            .id::<WarningNotice>();
+        window.remove_notification::<WarningNotice>(cx);
+        window.push_notification(notification, cx);
     } else {
-        Notification::new()
+        let notification = Notification::new()
             .message(reminder.message)
             .icon(design_icon("info", 16., TEAL))
+            .id::<ReminderNotice>();
+        window.remove_notification::<ReminderNotice>(cx);
+        window.push_notification(notification, cx);
     }
-    .id::<ReminderNotice>();
-    window.remove_notification::<ReminderNotice>(cx);
-    window.push_notification(notification, cx);
 }
 
 /// 状态查询失败通知的编号：和保存结果、提醒分开，互不顶替。
@@ -298,6 +305,7 @@ impl Desktop {
             selected: None,
             sessions: Vec::new(),
             stop_queue: Vec::new(),
+            operation_target: None,
             profile: Value::Null,
             environments: Vec::new(),
             unassigned_residential: Value::Null,
@@ -405,6 +413,9 @@ impl Desktop {
             }
             self.epoch += 1;
             self.busy = Some(kind);
+            self.operation_target = request["target"]
+                .as_str()
+                .map(|target| self.environment_display_name(target));
             self.confirmation = None;
             self.confirmation_pending = false;
         } else if kind == Kind::Status {
@@ -522,7 +533,7 @@ impl Desktop {
                         "正在运行 wsl --update 升级 WSL；期间 WSL 会重启，所有发行版中的程序都会停止。"
                             .into()
                     }
-                    _ => format!("{}中…", kind.label()),
+                    _ => format!("{}{}中…", self.target_prefix(), kind.label()),
                 };
                 self.error = false;
             }
@@ -996,8 +1007,15 @@ impl Desktop {
             Err(error) => self.on_reply_error(reply.kind, error, window, cx),
             Ok(value) => self.on_reply_value(reply.kind, value, window, cx),
         }
+        // 操作本身的结果先记下：之后读不到状态时只在后面补一句，不盖掉它。
+        let operation_failed = self.error;
         if let Some(error) = status_error {
-            self.fail(error, cx);
+            let message = if self.notice.trim().is_empty() {
+                error
+            } else {
+                format!("{} {error}", self.notice.trim_end())
+            };
+            self.fail(message, cx);
         }
         // 停止全部：上一个停下来了就接着停下一个；有一个失败就不再往下停。
         let queued_next = reply.kind == Kind::Stop
@@ -1013,7 +1031,7 @@ impl Desktop {
         if environment_operation {
             self.environment_result_pending = Some(EnvironmentResult {
                 kind: reply.kind,
-                success: result_succeeded && !self.error,
+                success: result_succeeded && !operation_failed,
                 message: self.notice.clone(),
                 timezone_only: self.environment_timezone_only,
             });
@@ -1094,7 +1112,11 @@ impl Desktop {
                 "{}失败：{readable_error}",
                 failed_save.map_or("保存修改", SaveScope::action)
             ),
-            _ => format!("{}失败：{readable_error}", kind.label()),
+            _ => format!(
+                "{}{}失败：{readable_error}",
+                self.target_prefix(),
+                kind.label()
+            ),
         };
         // 用户发起的保存用保存结果通知提示，不再弹全局错误条。
         if failed_save.is_some() {
@@ -1321,10 +1343,8 @@ impl Desktop {
                             super::backend::kernel_release_notice(&blockers)
                         {
                             notice
-                        } else if blockers.is_empty() {
-                            "预检未通过，请检查当前环境。".into()
                         } else {
-                            format!("预检未通过：{}", blockers.join("；"))
+                            super::backend::preflight_failure(&blockers)
                         };
                         self.notice = notice;
                     }
@@ -1402,11 +1422,16 @@ impl Desktop {
                     .unwrap_or_default()
                     .to_owned();
                 self.accept_status(value);
-                self.notice = match next.as_str() {
-                    "tables_removed" => "已放弃这个环境的接管记录，它的规则表也已在另一个接管中的环境里删掉。".into(),
-                    "tables_left" => "已放弃这个环境的接管记录，但没能删掉它的规则表；所有接管都停止后，请执行一次 wsl --shutdown。".into(),
-                    _ => "已放弃这个环境的接管记录。下次启动接管前，请先执行一次 wsl --shutdown。".into(),
+                let abandoned = match next.as_str() {
+                    "tables_removed" => {
+                        "已放弃这个环境的接管记录，它的规则表也已在另一个接管中的环境里删掉。"
+                    }
+                    "tables_left" => {
+                        "已放弃这个环境的接管记录，但没能删掉它的规则表；所有接管都停止后，请执行一次 wsl --shutdown。"
+                    }
+                    _ => "已放弃这个环境的接管记录。下次启动接管前，请先执行一次 wsl --shutdown。",
                 };
+                self.notice = format!("{}{abandoned}", self.target_prefix());
                 self.error = next == "tables_left";
             }
             Kind::ResetDnsAliases => {
@@ -1417,7 +1442,7 @@ impl Desktop {
             Kind::Shutdown => {}
             Kind::Probe => {
                 self.accept_status(value);
-                self.notice = "出口检测完成；仅代表本次结果。".into();
+                self.notice = format!("{}出口检测完成；仅代表本次结果。", self.target_prefix());
             }
             // 读详情是切页面、点列表时自动发出的，不改页面提示，保留之前操作的结果。
             Kind::EnvironmentView => self.accept_environment_detail(value, window, cx),
@@ -1468,11 +1493,13 @@ impl Desktop {
                         None,
                         &Value::Null,
                     );
-                    if !self.send_save(SaveScope::Environment, request, cx) {
-                        self.notice =
-                            "环境创建成功，但住宅代理没能保存，请在环境详情里重新填写并保存。"
-                                .into();
-                    }
+                    // 发出保存会把页面提示改成「保存修改中…」，结果框读的正是它，
+                    // 所以发出后再写一遍结论；保存的结果另由右上角通知说明。
+                    self.notice = if self.send_save(SaveScope::Environment, request, cx) {
+                        "环境创建成功，组件安装已完成。住宅代理正在保存，结果见右上角通知。".into()
+                    } else {
+                        "环境创建成功，但住宅代理没能保存，请在环境详情里重新填写并保存。".into()
+                    };
                 }
             }
             Kind::EnvironmentEdit => {
@@ -1560,30 +1587,36 @@ impl Desktop {
                     self.preflight = Some(value);
                     match super::backend::kernel_release_notice(&blockers) {
                         Some(notice) => self.fail(format!("{restarted}{notice}"), cx),
-                        None => {
-                            self.fail(format!("{restarted}操作前预检未通过；请查看阻断项。"), cx)
-                        }
+                        None => self.fail(
+                            format!(
+                                "{restarted}{}",
+                                super::backend::preflight_failure(&blockers)
+                            ),
+                            cx,
+                        ),
                     }
                 } else {
                     let udp_blocked =
                         kind != Kind::Stop && value["startup_verified"]["udp_supported"] == false;
                     let http_residential = value["active_policy"]["residential_protocol"] == "http";
+                    let prefix = self.target_prefix();
+                    // 警告写在最前面：状态岛只显示两行，时区那句放到后面。
                     self.notice = if udp_blocked && http_residential {
                         format!(
-                            "{}已完成。住宅代理是 HTTP 代理，不能转发 UDP：UDP（含 QUIC，直连例外也一样）已阻断，不会直连；TCP 和系统 DNS 照常经代理链。",
+                            "{prefix}{}已完成。住宅代理是 HTTP 代理，不能转发 UDP：UDP（含 QUIC，直连例外也一样）已阻断，不会直连；TCP 和系统 DNS 照常经代理链。",
                             kind.label()
                         )
                     } else if udp_blocked {
                         format!(
-                            "{}已完成，但住宅出口没有通过 UDP 探测：UDP（含 QUIC，直连例外也一样）已阻断，不会直连；TCP 和系统 DNS 照常经代理链。",
+                            "{prefix}{}已完成，但住宅出口没有通过 UDP 探测：UDP（含 QUIC，直连例外也一样）已阻断，不会直连；TCP 和系统 DNS 照常经代理链。",
                             kind.label()
                         )
                     } else {
-                        format!("{}已完成；请以后台状态为准。", kind.label())
+                        format!("{prefix}{}已完成；请以后台状态为准。", kind.label())
                     };
                     if let Some(timezone) = value["timezone_synced"].as_str() {
-                        self.notice =
-                            format!("目标时区已改为 {timezone} 并已重启目标。{}", self.notice);
+                        self.notice
+                            .push_str(&format!("目标时区已改为 {timezone} 并已重启目标。"));
                     }
                     // 停止成功后后台会关闭这个环境（本来没在运行也算关闭）；没能确认关闭时，
                     // 它如果还在运行，里面的程序已经直连。

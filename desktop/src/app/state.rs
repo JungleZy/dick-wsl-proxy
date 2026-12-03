@@ -75,6 +75,9 @@ pub(crate) struct Desktop {
     pub(crate) sessions: Vec<Value>,
     /// 「停止全部」还没停的环境（scope），上一个停下来后依次发出。
     pub(crate) stop_queue: Vec<String>,
+    /// 正在进行（或刚结束）的修改类操作针对哪个环境，显示名；不针对某个环境的操作
+    /// 为空。进度、成功和失败的提示都以它开头，多个环境时才分得清是哪个。
+    pub(crate) operation_target: Option<String>,
     pub(crate) profile: Value,
     /// 配置库里各环境的住宅代理和入口端口（决策 40），每项带 `distro_id`、`revision`、
     /// `residential`、`ingress_port`。

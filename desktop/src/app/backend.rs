@@ -246,6 +246,10 @@ fn humanize_code(code: &str, message: &str) -> String {
         "ipc_unavailable" if matches!(message.trim(), "Windows error 121" | "ipc_timeout") => {
             PIPE_BUSY.into()
         }
+        // ERROR_FILE_NOT_FOUND：管道不存在，后台进程没有在运行。
+        "ipc_unavailable" if message.trim() == "Windows error 2" => {
+            "后台没有在运行。点底部状态栏最左边的后台图标重新连接，会重新拉起后台。".into()
+        }
         "desktop_request_failed" | "controller_error" => humanize_error(message),
         "not_registered" => "找不到指定的 WSL 环境，请刷新列表后重试。".into(),
         "ambiguous_target" => "目标 WSL 名称不唯一，请刷新列表后重试。".into(),
@@ -423,9 +427,18 @@ fn humanize_code(code: &str, message: &str) -> String {
             }
         }
         "unsupported_platform" => "当前系统不支持此操作。".into(),
-        _ => humanize_detail(message),
+        // 没收录的错误码：内部细节不显示，但留下错误码，排查时对得上运行日志和诊断。
+        _ => match humanize_detail(message) {
+            detail if detail == GENERIC_FAILURE => format!(
+                "操作失败（错误码 {code}），请检查当前状态后重试；需要时可到连接页导出诊断。"
+            ),
+            detail => detail,
+        },
     }
 }
+
+/// 认不出原因时的兜底说法。
+const GENERIC_FAILURE: &str = "操作失败，请检查当前状态后重试。";
 
 /// 这句话也会接在「启动接管失败：」「连接后台失败：」后面，所以只说处处成立的：
 /// 请求没有发出，状态轮询会自己恢复，用户发起的操作要自己重试。
@@ -476,7 +489,64 @@ fn humanize_detail(detail: &str) -> String {
     if lower.starts_with("wsl_exit_failed") || lower.starts_with("wsl_start_failed") {
         return "WSL 命令执行失败，请检查 WSL 状态和网络后重试。".into();
     }
-    "操作失败，请检查当前状态后重试。".into()
+    GENERIC_FAILURE.into()
+}
+
+/// 预检阻断项的中文说明：原因和下一步。没收录的写「未知检查项」并带上原码。
+pub(crate) fn blocker_text(blocker: &str) -> String {
+    match blocker {
+        "permission.root_required" => "目标里的检查没有以 root 身份运行".into(),
+        "permission.cap_net_admin_missing" => {
+            "目标里缺少 CAP_NET_ADMIN 权限，写不了网络规则".into()
+        }
+        "tooling.iptables_legacy_missing_or_unsuitable" => {
+            "目标里没有可用的 iptables-legacy：请在目标里安装 iptables 包".into()
+        }
+        "tooling.ip6tables_legacy_missing_or_unsuitable" => {
+            "目标里没有可用的 ip6tables-legacy：请在目标里安装 iptables 包".into()
+        }
+        "tooling.nft_missing" => "目标里没有 nft 命令：请在目标里安装 nftables 包".into(),
+        KERNEL_RELEASE_UNVERIFIED => {
+            "目标的 WSL 内核低于 6.18.58.1：请在「设置 › WSL 平台」里升级 WSL".into()
+        }
+        "identity.networking_mode_not_verified_nat" => {
+            "WSL 不是 NAT 网络模式：只支持 NAT 模式（.wslconfig 里 networkingMode=nat）".into()
+        }
+        "identity.registered_guest_name_mismatch" => {
+            "WSL 注册的名称和目标里看到的不一致：请刷新环境列表后重试".into()
+        }
+        "network.default_ipv4_gateway_ambiguous_or_absent" => {
+            "目标没有唯一的 IPv4 默认网关：请检查目标的网络配置".into()
+        }
+        "host_gateway_unverified" => {
+            "无法确认 Windows 和目标之间的网关地址：请重启这个发行版后重试".into()
+        }
+        "host_port_unavailable" => {
+            "这个环境的入口端口在 Windows 上被别的程序占用：关闭占用它的程序后重试".into()
+        }
+        _ if blocker.starts_with("capability.") => {
+            format!("目标的 WSL 内核缺少所需能力（{blocker}）：请在「设置 › WSL 平台」里升级 WSL")
+        }
+        _ if blocker.starts_with("identity.") => {
+            format!("无法确认目标的身份（{blocker}）：请重启这个发行版后重试")
+        }
+        _ if blocker.starts_with("baseline.") => {
+            format!("读不到目标的网络基线（{blocker}）：请确认这个发行版能正常运行后重试")
+        }
+        _ => format!("未知检查项（{blocker}）：可到连接页导出诊断"),
+    }
+}
+
+/// 预检没通过时错误条里的话：逐项写出原因和下一步。
+pub(crate) fn preflight_failure(blockers: &[String]) -> String {
+    if blockers.is_empty() {
+        return "预检未通过，请检查当前环境。".into();
+    }
+    let items: Vec<String> = blockers
+        .iter()
+        .map(|blocker| blocker_text(blocker))
+        .collect();
+    format!("预检未通过：{}。", items.join("；"))
 }
 
 /// The preflight blocker for a target WSL kernel older than the one
@@ -559,12 +629,14 @@ pub(crate) fn kernel_prepare_notice(value: &Value) -> (String, bool) {
         message.push_str("准备记录写入失败，请检查本机配置目录。");
     }
     if value["inspection_error"].as_str().is_some() {
-        message.push_str("无法复核预检结果，请稍后手动预检。");
+        message.push_str("无法复核预检结果，再点一次「启动接管」时会重新检查。");
         return (message, true);
     }
     match blockers {
-        0 => message.push_str("可以在总览重新预检并启动接管。"),
-        blockers => message.push_str(&format!("仍有 {blockers} 个阻断项，请查看预检结果。")),
+        0 => message.push_str("可以启动接管了。"),
+        blockers => message.push_str(&format!(
+            "仍有 {blockers} 项检查没通过，再点一次「启动接管」时会逐项说明。"
+        )),
     }
     (
         message,
@@ -832,9 +904,10 @@ pub(crate) fn worker() -> (Sender<Job>, Receiver<Reply>) {
 mod tests {
     use super::Kind;
     use super::{
-        KERNEL_RELEASE_UNVERIFIED, PIPE_BUSY, humanize_error, kernel_gap, kernel_prepare_notice,
-        kernel_release_notice, offer_kernel_prepare, residential_probe_badge,
-        residential_stage_text, wsl_check_text, wsl_platform_badge, wsl_update_notice,
+        KERNEL_RELEASE_UNVERIFIED, PIPE_BUSY, blocker_text, humanize_error, kernel_gap,
+        kernel_prepare_notice, kernel_release_notice, offer_kernel_prepare, preflight_failure,
+        residential_probe_badge, residential_stage_text, wsl_check_text, wsl_platform_badge,
+        wsl_update_notice,
     };
     use serde_json::json;
 
@@ -948,7 +1021,7 @@ mod tests {
         });
         let (message, error) = kernel_prepare_notice(&incomplete);
         assert!(message.contains("1 个模块不可用"), "{message}");
-        assert!(message.contains("仍有 1 个阻断项"), "{message}");
+        assert!(message.contains("仍有 1 项检查没通过"), "{message}");
         assert!(error);
 
         let unrecorded = json!({
@@ -1189,11 +1262,32 @@ mod tests {
     }
 
     #[test]
-    fn hides_unrecognized_internal_error_details() {
+    fn hides_unrecognized_internal_error_details_but_keeps_the_code() {
         assert_eq!(
             humanize_error("transition_commit: os error 5"),
-            "操作失败，请检查当前状态后重试。"
+            "操作失败（错误码 transition_commit），请检查当前状态后重试；需要时可到连接页导出诊断。"
         );
+    }
+
+    #[test]
+    fn says_the_backend_is_not_running() {
+        assert!(humanize_error("ipc_unavailable: Windows error 2").starts_with("后台没有在运行。"));
+    }
+
+    #[test]
+    fn explains_preflight_blockers_in_chinese() {
+        assert_eq!(
+            preflight_failure(&["host_port_unavailable".into(), "tooling.nft_missing".into()]),
+            "预检未通过：这个环境的入口端口在 Windows 上被别的程序占用：关闭占用它的程序后重试；目标里没有 nft 命令：请在目标里安装 nftables 包。"
+        );
+        assert!(
+            blocker_text("capability.kernel.module.nf_nat.unverified").contains("WSL 内核缺少")
+        );
+        assert_eq!(
+            blocker_text("something.new"),
+            "未知检查项（something.new）：可到连接页导出诊断"
+        );
+        assert_eq!(preflight_failure(&[]), "预检未通过，请检查当前环境。");
     }
 
     #[test]

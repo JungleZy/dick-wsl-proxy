@@ -984,7 +984,11 @@ impl Render for Island {
         }
         self.shape = model::shape(m, self.card());
         let palette = self.palette();
-        let tone = Tone::of(&self.snapshot);
+        // 警告类提醒在显示时至少用待处理色，接管中弹出的 UDP 警告不再是绿色。
+        let tone = match Tone::of(&self.snapshot) {
+            Tone::Ok | Tone::Off if self.presence.warning() => Tone::Warn,
+            tone => tone,
+        };
         let (compact, full) = fades(m);
         self.strip = full > 0. && model::shows_strip(self.details.as_ref());
         if !self.strip {

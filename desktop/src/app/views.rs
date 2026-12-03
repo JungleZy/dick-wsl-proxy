@@ -826,7 +826,8 @@ impl Desktop {
                 Some(Kind::EnvironmentEdit) => "安装组件",
                 Some(Kind::EnvironmentDelete) => "删除环境",
                 Some(Kind::WslUpdate) => "升级 WSL 平台",
-                Some(_) => "正在处理",
+                // 标题写在做什么，例如「启动接管」「停止并恢复」；哪个环境写在正文开头。
+                Some(kind) => kind.label(),
                 None if this.pending_prepare.is_some() => "启动前检查",
                 None if this.reading_kind == Some(Kind::EnvironmentView) => "读取环境详情",
                 None if this.reading => "正在加载",

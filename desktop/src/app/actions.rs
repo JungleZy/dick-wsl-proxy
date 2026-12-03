@@ -78,7 +78,13 @@ impl Desktop {
                 self.error = false;
                 cx.notify();
             }
-            Err(error) => self.fail(format!("开机自启设置失败：{error}"), cx),
+            Err(error) => self.fail(
+                format!(
+                    "开机自启设置失败：{}",
+                    super::backend::humanize_error(&error)
+                ),
+                cx,
+            ),
         }
     }
 
@@ -101,7 +107,10 @@ impl Desktop {
                 cx.notify();
             }
             Err(error) => self.fail(
-                format!("状态岛设置没能保存，下次启动会恢复原样：{error}"),
+                format!(
+                    "状态岛设置没能保存，下次启动会恢复原样：{}",
+                    super::backend::humanize_error(&error)
+                ),
                 cx,
             ),
         }
@@ -117,7 +126,13 @@ impl Desktop {
             cx.notify();
         }
         if save && let Err(error) = super::opacity::save() {
-            self.fail(format!("不透明度没能保存，下次启动会恢复原样：{error}"), cx);
+            self.fail(
+                format!(
+                    "不透明度没能保存，下次启动会恢复原样：{}",
+                    super::backend::humanize_error(&error)
+                ),
+                cx,
+            );
         }
     }
 
@@ -138,6 +153,13 @@ impl Desktop {
         } else {
             "unknown"
         }
+    }
+    /// 提示开头的「环境名：」：当前操作针对某个环境时才有。
+    pub(crate) fn target_prefix(&self) -> String {
+        self.operation_target
+            .as_ref()
+            .map(|name| format!("{name}："))
+            .unwrap_or_default()
     }
     pub(crate) fn idle(&self) -> bool {
         self.status_valid && self.phase() == "idle"

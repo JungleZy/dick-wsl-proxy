@@ -89,6 +89,9 @@ impl Desktop {
         let target = look.target_label(&owned);
         let running = self.busy.or(self.reading_kind.filter(|_| self.reading));
         let busy = match running {
+            Some(kind) if self.busy.is_some() => {
+                Some(format!("{}正在{}…", self.target_prefix(), kind.label()))
+            }
             Some(kind) => Some(format!("正在{}…", kind.label())),
             None if self.confirmation.is_some() => Some("等待在主窗口确认".to_owned()),
             None => None,

@@ -734,6 +734,8 @@ pub(crate) fn caption(snapshot: &Snapshot, notice: Option<&str>) -> String {
 struct Notice {
     /// 有文字时卡片显示它；状态变化引起的展开没有文字，显示状态本身。
     message: Option<String>,
+    /// 警告类提醒（如 UDP 已阻断）：岛用待处理色画，普通提醒不能顶掉它。
+    warning: bool,
     until: Instant,
 }
 
@@ -749,12 +751,28 @@ pub(crate) struct Presence {
 
 impl Presence {
     /// 主界面弹出的提醒也在岛上展开显示。
+    /// 还在显示的警告不会被普通提醒顶掉：普通提醒这时直接丢弃，主窗口右上角仍有它。
     pub(crate) fn notify(&mut self, message: String, warning: bool, now: Instant) {
+        if !warning
+            && self.notice.as_ref().is_some_and(|notice| {
+                notice.warning && notice.message.is_some() && now < notice.until
+            })
+        {
+            return;
+        }
         let length = if warning { WARNING_NOTICE } else { NOTICE };
         self.notice = Some(Notice {
             message: Some(message),
+            warning,
             until: now + length,
         });
+    }
+
+    /// 正在显示的是不是警告类提醒。
+    pub(crate) fn warning(&self) -> bool {
+        self.notice
+            .as_ref()
+            .is_some_and(|notice| notice.warning && notice.message.is_some())
     }
 
     /// 正在显示的提醒文字。
@@ -817,6 +835,7 @@ impl Presence {
             None => {
                 self.notice = Some(Notice {
                     message: None,
+                    warning: false,
                     until,
                 })
             }
@@ -875,6 +894,24 @@ mod tests {
         assert!(presence.update(&idle, false, now + Duration::from_millis(100)));
         assert!(presence.update(&idle, false, now + Duration::from_millis(300)));
         assert!(!presence.update(&idle, false, now + Duration::from_millis(600)));
+    }
+
+    #[test]
+    fn a_plain_reminder_does_not_push_out_a_warning() {
+        let mut presence = Presence::default();
+        let now = Instant::now();
+        presence.notify("UDP 已阻断".into(), true, now);
+        presence.notify("已是最新版本".into(), false, now + Duration::from_secs(1));
+        assert_eq!(presence.notice(), Some("UDP 已阻断"));
+        assert!(presence.warning());
+        // 警告过期之后，普通提醒照常显示。
+        presence.notify("已是最新版本".into(), false, now + WARNING_NOTICE);
+        assert_eq!(presence.notice(), Some("已是最新版本"));
+        assert!(!presence.warning());
+        // 新的警告可以替换旧的警告。
+        presence.notify("警告一".into(), true, now + WARNING_NOTICE);
+        presence.notify("警告二".into(), true, now + WARNING_NOTICE);
+        assert_eq!(presence.notice(), Some("警告二"));
     }
 
     #[test]
