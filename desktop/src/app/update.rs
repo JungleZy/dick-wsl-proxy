@@ -28,11 +28,11 @@ use wsl_proxyctl::update::{self, Downloaded, RELEASES_PAGE, Release, UpdateError
 
 use super::components::{badge, design_icon};
 use super::state::{Desktop, Reminder};
-use super::views::MessageDialog;
 use super::theme::{
     ACCENT, AMBER, INK, MONO_FONT, MUTED, RUST, SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL,
     WARNING_BG, app_rgb as rgb,
 };
+use super::views::MessageDialog;
 
 /// 和主题设置同一个注册表键（见 `theme.rs`）。
 const PREFERENCES_KEY: &str = "Software\\WSLProxyLab";
@@ -477,16 +477,19 @@ impl Desktop {
         window.open_dialog(cx, move |dialog, _, _| {
             spec.render(
                 dialog,
-                div().flex().flex_col().gap_2().text_sm().children(
-                    description.iter().map(|(text, mono)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_sm()
+                    .children(description.iter().map(|(text, mono)| {
                         let line = div().child(text.clone());
                         if *mono {
                             line.font_family(MONO_FONT).text_color(rgb(MUTED))
                         } else {
                             line
                         }
-                    }),
-                ),
+                    })),
             )
         });
     }

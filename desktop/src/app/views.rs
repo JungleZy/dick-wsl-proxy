@@ -71,7 +71,10 @@ pub(crate) fn card_header(title: &'static str, caption: &'static str) -> Div {
 
 /// 对话框标题：12px、常规字重。直接传字符串时组件库会用 1rem 半粗体，和正文不一致。
 pub(crate) fn dialog_title(title: impl Into<SharedString>) -> Div {
-    div().text_sm().font_weight(FontWeight::NORMAL).child(title.into())
+    div()
+        .text_sm()
+        .font_weight(FontWeight::NORMAL)
+        .child(title.into())
 }
 
 type DialogCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -192,9 +195,13 @@ impl MessageDialog {
                 }
             });
         let ok_button = if self.danger {
-            ok_button.icon(design_icon(self.ok_icon, 15., SURFACE)).danger()
+            ok_button
+                .icon(design_icon(self.ok_icon, 15., SURFACE))
+                .danger()
         } else if self.cancel {
-            ok_button.icon(design_icon(self.ok_icon, 15., SURFACE)).primary()
+            ok_button
+                .icon(design_icon(self.ok_icon, 15., SURFACE))
+                .primary()
         } else {
             ok_button.icon(design_icon(self.ok_icon, 15., MUTED))
         };

@@ -888,16 +888,17 @@ impl Desktop {
         }
         let ok_view = cx.entity().clone();
         let cancel_view = ok_view.clone();
-        let spec = MessageDialog::confirm("wsl-update", "升级 WSL 平台", "升级", move |_, cx| {
-            ok_view.update(cx, |this, cx| {
-                this.send(
-                    Kind::WslUpdate,
-                    json!({"command":"wsl_platform_update","confirm":true}),
-                    cx,
-                );
-            });
-        })
-        .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
+        let spec =
+            MessageDialog::confirm("wsl-update", "升级 WSL 平台", "升级", move |_, cx| {
+                ok_view.update(cx, |this, cx| {
+                    this.send(
+                        Kind::WslUpdate,
+                        json!({"command":"wsl_platform_update","confirm":true}),
+                        cx,
+                    );
+                });
+            })
+            .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
         window.open_dialog(cx, move |dialog, _, _| {
             spec.render(dialog, div().text_sm().child(message.clone()))
         });
@@ -947,16 +948,21 @@ impl Desktop {
         );
         let ok_view = cx.entity().clone();
         let cancel_view = ok_view.clone();
-        let spec = MessageDialog::confirm("residential-probe", "检测住宅代理", "检测", move |_, cx| {
-            let distro_id = distro_id.clone();
-            ok_view.update(cx, move |this, cx| {
-                this.send(
-                    Kind::ResidentialProbe,
-                    json!({"command":"residential_probe","confirm":true,"distro_id":distro_id}),
-                    cx,
-                );
-            });
-        })
+        let spec = MessageDialog::confirm(
+            "residential-probe",
+            "检测住宅代理",
+            "检测",
+            move |_, cx| {
+                let distro_id = distro_id.clone();
+                ok_view.update(cx, move |this, cx| {
+                    this.send(
+                        Kind::ResidentialProbe,
+                        json!({"command":"residential_probe","confirm":true,"distro_id":distro_id}),
+                        cx,
+                    );
+                });
+            },
+        )
         .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
         window.open_dialog(cx, move |dialog, _, _| {
             spec.render(dialog, div().text_sm().child(message.clone()))
@@ -1743,18 +1749,23 @@ impl Desktop {
         let ok_view = cx.entity().clone();
         let cancel_view = ok_view.clone();
         let confirm_name = name.clone();
-        let spec = MessageDialog::confirm("environment-delete", "删除环境", "删除", move |_, cx| {
-            ok_view.update(cx, |this, cx| {
-                this.send(
-                    Kind::EnvironmentDelete,
-                    json!({
-                        "command":"environment_delete",
-                        "name":confirm_name.clone()
-                    }),
-                    cx,
-                );
-            });
-        })
+        let spec = MessageDialog::confirm(
+            "environment-delete",
+            "删除环境",
+            "删除",
+            move |_, cx| {
+                ok_view.update(cx, |this, cx| {
+                    this.send(
+                        Kind::EnvironmentDelete,
+                        json!({
+                            "command":"environment_delete",
+                            "name":confirm_name.clone()
+                        }),
+                        cx,
+                    );
+                });
+            },
+        )
         // 注销发行版并删除其中全部文件，不可恢复：用危险样式。
         .danger()
         .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
