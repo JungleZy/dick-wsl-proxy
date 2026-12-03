@@ -88,6 +88,10 @@ pub(crate) struct Desktop {
     /// 以及上次画的是第几秒，变了才重画。
     pub(crate) operation_started: Option<Instant>,
     pub(crate) operation_seconds_shown: u64,
+    /// 每个发行版安装目录下有没有发行版自带的图标（`shortcut.ico`）。按安装目录记一次，
+    /// 不在每次重画时都去查磁盘。
+    pub(crate) distro_icons:
+        std::cell::RefCell<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
     pub(crate) profile: Value,
     /// 配置库里各环境的住宅代理和入口端口（决策 40），每项带 `distro_id`、`revision`、
     /// `residential`、`ingress_port`。

@@ -310,6 +310,7 @@ impl Desktop {
             residential_probe_dialog_pending: false,
             operation_started: None,
             operation_seconds_shown: 0,
+            distro_icons: Default::default(),
             profile: Value::Null,
             environments: Vec::new(),
             unassigned_residential: Value::Null,

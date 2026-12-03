@@ -345,16 +345,31 @@ fn status_line(
 }
 
 /// 详情页系统信息里的一格：上面是 muted 名称，下面是等宽的值。
+/// 详情「系统信息」里的一格：名称在上、值在下。值只占一行，放不下时截断，
+/// 悬停看全文；九格排成三行三列，每格一样高。
 fn info_cell(label: &'static str, value: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_1()
-        .flex_1()
-        .min_w(px(150.))
-        .child(div().text_sm().text_color(rgb(MUTED)).child(label))
-        // 不截断：内核这类长值换行显示全，其余值本来就只有一行。
-        .child(div().font_family(MONO_FONT).text_sm().child(value.into()))
+        .min_w_0()
+        .child(info_label(label))
+        .child(
+            truncated(SharedString::from(format!("info-{label}")), value)
+                .font_family(MONO_FONT)
+                .text_sm(),
+        )
+}
+
+/// 一格的名称行：固定一行字高，时区旁边的铅笔按钮不会把下面的值顶下去。
+fn info_label(label: &'static str) -> Div {
+    div()
+        .h(px(18.))
+        .flex()
+        .items_center()
+        .text_sm()
+        .text_color(rgb(MUTED))
+        .child(label)
 }
 
 /// 两段之间的分隔线；内容放在它下面。
@@ -612,14 +627,29 @@ impl Desktop {
             .border_t_1()
             .border_color(rgb(RULE))
             .child(
-                // 图标作为子元素放进按钮：用 `.icon()` 会被缩成按钮的图标尺寸，比旁边的图标小一圈。
-                Button::new("status-online")
+                // 和旁边四个只读图标长得一样：不用组件库的按钮，免得悬停时多出一块按钮底色。
+                // 它仍是唯一能点的状态图标：鼠标手形、能用 Tab 聚焦、Enter / Space 触发。
+                div()
+                    .id("status-online")
+                    .role(Role::Button)
+                    .aria_label(online_label)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded(px(RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                     .child(status_chip("online", online_tone))
-                    .accessibility_label(online_label)
-                    .tooltip(online_label)
-                    .ghost()
-                    .compact()
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_or_reconnect(cx))),
+                    .tooltip(move |window, cx| text_tip(online_label, window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_or_reconnect(cx)))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.refresh_or_reconnect(cx);
+                        }
+                    })),
             )
             .child(status_icon("status-idle", "idle", idle_tip, idle_tone))
             .child(status_icon(
@@ -1624,11 +1654,11 @@ impl Desktop {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(icon("icons/square-terminal.svg")),
-                    )
+                    .child(div().flex_shrink_0().child(self.environment_icon(&text(
+                        distro,
+                        "base_path",
+                        "",
+                    ))))
                     .child(truncated(("home-environment-name", index), name).flex_1()),
             )
             .when(version == 2, |card| {
@@ -1755,21 +1785,19 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap_1()
-            .flex_1()
-            .min_w(px(150.))
+            .min_w_0()
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                // 名称行和别的格一样高，铅笔按钮比字高，压在这一行里居中，不撑高它。
+                info_label("时区")
                     .justify_between()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child("时区"))
+                    .overflow_hidden()
                     .child(
                         Button::new("environment-timezone-edit")
                             .icon(design_icon("edit", 15., MUTED))
                             .accessibility_label("修改时区")
                             .tooltip(change_tip("修改时区"))
                             .ghost()
-                            .compact()
+                            .xsmall()
                             .disabled(change_disabled)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_timezone_dialog(window, cx);
@@ -1782,8 +1810,8 @@ impl Desktop {
                     .text_sm(),
             );
         let system_info = div()
-            .flex()
-            .flex_wrap()
+            .grid()
+            .grid_cols(3)
             .gap_3()
             .child(info_cell("WSL 版本", format!("WSL {version}")))
             .child(info_cell(
@@ -1827,7 +1855,7 @@ impl Desktop {
                             .gap_2()
                             .flex_1()
                             .min_w_0()
-                            .child(icon("icons/square-terminal.svg"))
+                            .child(self.environment_icon(&base_path))
                             .child(truncated("environment-detail-name", name).text_sm())
                             .child(status),
                     )
@@ -2441,11 +2469,11 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .child(icon("icons/square-terminal.svg")),
-                            )
+                            .child(div().flex_shrink_0().child(self.environment_icon(&text(
+                                distro,
+                                "base_path",
+                                "",
+                            ))))
                             .child(
                                 div()
                                     .flex()
@@ -3587,5 +3615,31 @@ impl Desktop {
     /// 环境页的按钮置灰的原因：有操作在进行，或右侧的表单还开着（决策 48）。
     fn controls_locked_reason(&self) -> &'static str {
         disabled_reason(self.locked(), None).unwrap_or("先保存或取消右侧的表单")
+    }
+}
+
+impl Desktop {
+    /// 环境的图标：发行版自带的那个（新格式的发行版在安装目录下放一个 `shortcut.ico`，
+    /// 开始菜单用的也是它）；旧格式没有这个文件时用终端图标。不在程序里打包各家的 logo。
+    fn environment_icon(&self, base_path: &str) -> AnyElement {
+        match self.distro_icon(base_path) {
+            Some(path) => img(path).size(px(20.)).flex_shrink_0().into_any_element(),
+            None => icon("icons/square-terminal.svg").into_any_element(),
+        }
+    }
+
+    fn distro_icon(&self, base_path: &str) -> Option<std::path::PathBuf> {
+        let base_path = base_path.trim();
+        if base_path.is_empty() || base_path == "未读取" {
+            return None;
+        }
+        self.distro_icons
+            .borrow_mut()
+            .entry(base_path.to_owned())
+            .or_insert_with(|| {
+                let path = Path::new(base_path).join("shortcut.ico");
+                path.is_file().then_some(path)
+            })
+            .clone()
     }
 }
