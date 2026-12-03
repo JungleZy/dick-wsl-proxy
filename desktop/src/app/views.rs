@@ -21,8 +21,8 @@ use std::rc::Rc;
 
 use super::backend::Kind;
 use super::components::{
-    StatusTone, Tip, app_icon, badge, design_icon, icon, status_chip, status_dot, status_icon,
-    text, text_tip, truncated,
+    StatusTone, Tip, app_icon, badge, design_icon, icon, icon_size, status_chip, status_dot,
+    status_icon, text, text_tip, truncated,
 };
 use super::drafts::{RESIDENTIAL_PROTOCOLS, SaveScope};
 use super::environment_facts::{self, Component, ComponentState, Systemd};
@@ -1517,6 +1517,17 @@ impl Desktop {
     /// 启停按钮；点一行打开它的详情。首页不滚动，行多时这里自己滚。
     /// 首页中间的环境卡片：每个发行版一张卡，两个状态标记和这个环境自己的
     /// 启停按钮；点卡片打开它的详情。卡片两列铺开，行多时这里自己滚。
+    /// 首页卡片和环境列表的顺序：接管中、诊断中、需要恢复的环境排在前面，其余照
+    /// WSL 列出的顺序。返回的序号是在 `distributions` 里的位置，元素 ID 跟着环境走。
+    fn ordered_distributions(&self) -> Vec<(usize, &Value)> {
+        let mut ordered: Vec<(usize, &Value)> = self.distributions.iter().enumerate().collect();
+        ordered.sort_by_key(|(_, distro)| {
+            let phase = self.phase_for(&text(distro, "id", ""));
+            matches!(phase, "idle" | "unknown")
+        });
+        ordered
+    }
+
     /// 首页的环境卡片：固定宽高、横向排列，超出时这一行自己横向滚动；点卡片打开详情。
     pub(crate) fn home_environment_cards(&self, cx: &Context<Self>) -> Div {
         let locked = self.locked();
@@ -1529,7 +1540,7 @@ impl Desktop {
             .gap_2()
             .size_full()
             .overflow_x_scroll();
-        for (index, distro) in self.distributions.iter().enumerate() {
+        for (index, distro) in self.ordered_distributions() {
             row = row.child(self.home_environment_tile(index, distro, locked, cx));
         }
         if self.distributions.is_empty() {
@@ -1960,10 +1971,13 @@ impl Desktop {
                     .min_w_0()
                     .overflow_y_scroll()
                     .child(
+                        // 行高按文字算：图标按钮比文字高，让它溢出这一行，不把下面的分隔线撑远。
                         div()
                             .flex()
-                            .items_start()
+                            .items_center()
                             .gap_2()
+                            .h(px(20.))
+                            .flex_shrink_0()
                             .child(
                                 div()
                                     .w(px(72.))
@@ -2028,18 +2042,36 @@ impl Desktop {
         let gone = self
             .session_for(id)
             .is_some_and(|session| session["target_registered"] == false);
-        let (label, action) = match phase {
+        let (label, glyph, action) = match phase {
             _ if gone => (
                 "放弃记录",
+                None,
                 UiAction::PrepareFor(Kind::Abandon, id.to_owned()),
             ),
-            "recovery_required" => ("恢复直连", UiAction::PrepareFor(Kind::Stop, id.to_owned())),
-            "idle" | "unknown" => ("启动接管", UiAction::StartFor(id.to_owned())),
-            _ => ("停止接管", UiAction::PrepareFor(Kind::Stop, id.to_owned())),
+            "recovery_required" => (
+                "恢复直连",
+                None,
+                UiAction::PrepareFor(Kind::Stop, id.to_owned()),
+            ),
+            "idle" | "unknown" => (
+                "启动",
+                Some("icons/play.svg"),
+                UiAction::StartFor(id.to_owned()),
+            ),
+            _ => (
+                "停止",
+                Some("icons/square.svg"),
+                UiAction::PrepareFor(Kind::Stop, id.to_owned()),
+            ),
         };
         let running = phase.starts_with("forwarding");
         let button = Button::new(("environment-row-action", index))
             .label(label)
+            .when_some(glyph, |button, glyph| {
+                button
+                    .icon(icon_size(glyph, 14.))
+                    .accessibility_label(format!("{label}接管"))
+            })
             .small()
             .disabled(locked)
             .when(locked, |button| {
@@ -2216,14 +2248,18 @@ impl Desktop {
                 locked,
                 cx,
             )
+            .icon(icon_size("icons/square.svg", 14.))
+            .accessibility_label("停止接管")
         } else {
             self.button(
                 "environment-takeover-start",
-                "接管",
+                "启动",
                 UiAction::StartFor(id.to_owned()),
                 locked,
                 cx,
             )
+            .icon(icon_size("icons/play.svg", 14.))
+            .accessibility_label("启动接管")
         }
         .primary()
     }
@@ -2403,7 +2439,7 @@ impl Desktop {
         let controls_locked = locked || self.environment_editor.is_some();
         let selected = self.environment_selected.as_deref();
         let mut rows = div().flex().flex_col().gap_2();
-        for (index, distro) in self.distributions.iter().enumerate() {
+        for (index, distro) in self.ordered_distributions() {
             let id = text(distro, "id", "");
             let name = text(distro, "name", "未命名发行版");
             let version = distro["version"].as_u64().unwrap_or_default();
