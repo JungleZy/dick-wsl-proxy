@@ -12,6 +12,20 @@ publish = false
 [workspace.dependencies]
 serde_json = "1"
 
+# Release builds favour size. Link-time optimisation across all crates; the
+# third-party crates (mostly GPUI) and the desktop app are optimised for size,
+# while the backend's own forwarding code keeps opt-level 3. Unwinding stays on:
+# forwarding workers catch a panic instead of taking the whole backend down.
+[profile.release]
+lto = true
+codegen-units = 1
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.wsl-proxy-desktop]
+opt-level = "s"
+
 [package]
 name = "wsl-proxyctl"
 version.workspace = true
