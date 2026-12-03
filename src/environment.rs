@@ -5,6 +5,7 @@
 //! all process execution to the host adapter without constructing shell commands.
 
 pub(crate) mod apps;
+pub(crate) mod packages;
 pub(crate) mod timezone;
 
 use crate::host::{self, Distro};

@@ -1668,6 +1668,37 @@ impl Desktop {
         );
     }
 
+    /// 应用窗口顶部的升级按钮：在应用窗口当前的环境里以 root 运行
+    /// `apt-get update` 和 `apt-get -y upgrade`（决策 53）。不弹确认框；接管中也能升级，
+    /// 下载走这个环境的接管。进度和结果显示在应用窗口里。
+    pub(crate) fn environment_upgrade(&mut self, cx: &mut Context<Self>) {
+        if self.locked() || self.environment_launching.is_some() || self.shortcut_pending.is_some()
+        {
+            return;
+        }
+        let Some(name) = self
+            .environment_apps
+            .as_ref()
+            .and_then(|apps| apps["name"].as_str())
+            .or_else(|| {
+                self.environment_detail
+                    .as_ref()
+                    .and_then(|detail| detail["name"].as_str())
+            })
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.upgrade_target = Some(name.clone());
+        self.environment_launch_result = None;
+        self.environment_started = Some(std::time::Instant::now());
+        self.send(
+            Kind::EnvironmentUpgrade,
+            json!({"command":"environment_upgrade","name":name}),
+            cx,
+        );
+    }
+
     /// 应用窗口右键「放到桌面」（决策 52）：先请后台在环境里查出这个应用的启动命令，
     /// 回来后在本机写快捷方式（见 [`Self::accept_app_command`]）。
     pub(crate) fn environment_app_to_desktop(&mut self, app: String, cx: &mut Context<Self>) {

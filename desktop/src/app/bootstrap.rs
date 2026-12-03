@@ -312,6 +312,7 @@ impl Desktop {
             operation_seconds_shown: 0,
             distro_icons: Default::default(),
             shortcut_pending: None,
+            upgrade_target: None,
             hidden_apps: super::launcher::load_hidden_apps(),
             profile: Value::Null,
             environments: Vec::new(),
@@ -513,6 +514,10 @@ impl Desktop {
             if kind == Kind::EnvironmentAppCommand {
                 self.shortcut_pending = None;
             }
+            if kind == Kind::EnvironmentUpgrade {
+                self.upgrade_target = None;
+                self.environment_started = None;
+            }
             if kind == Kind::IslandApps {
                 self.island_apps_loading = false;
                 self.island_apps_error = Some("后台通信线程已退出".into());
@@ -544,6 +549,10 @@ impl Desktop {
                         "正在更新时区并刷新环境详情…".into()
                     }
                     Kind::EnvironmentEdit => "正在安装组件并刷新环境能力…".into(),
+                    Kind::EnvironmentUpgrade => format!(
+                        "正在升级 {} 的软件包…",
+                        self.upgrade_target.as_deref().unwrap_or("环境")
+                    ),
                     Kind::WslUpdate => {
                         "正在运行 wsl --update 升级 WSL；期间 WSL 会重启，所有发行版中的程序都会停止。"
                             .into()
@@ -797,14 +806,17 @@ impl Desktop {
     /// 字段值和路径在 UI 线程上取好，后台只做文件系统调用。
     fn refresh_environment_progress(&mut self, cx: &mut Context<Self>) {
         let creating = self.busy == Some(Kind::EnvironmentCreate);
-        if !creating && self.busy != Some(Kind::EnvironmentEdit)
-            || self.environment_timezone_only
+        let upgrading = self.busy == Some(Kind::EnvironmentUpgrade);
+        if !creating && !upgrading && self.busy != Some(Kind::EnvironmentEdit)
+            || self.environment_timezone_only && !upgrading
             || self.environment_progress_reading
         {
             return;
         }
         let name = if creating {
             Self::field_value(&self.fields.environment_name, cx)
+        } else if upgrading {
+            self.upgrade_target.clone().unwrap_or_default()
         } else {
             self.environment_edit_target.clone().unwrap_or_default()
         };
@@ -944,7 +956,7 @@ impl Desktop {
         }
         if matches!(
             self.busy,
-            Some(Kind::EnvironmentCreate | Kind::EnvironmentEdit)
+            Some(Kind::EnvironmentCreate | Kind::EnvironmentEdit | Kind::EnvironmentUpgrade)
         ) {
             cx.notify();
         }
@@ -1013,7 +1025,10 @@ impl Desktop {
             }
         } else if reply.kind.mutation() {
             self.busy = None;
-            if matches!(reply.kind, Kind::EnvironmentCreate | Kind::EnvironmentEdit) {
+            if matches!(
+                reply.kind,
+                Kind::EnvironmentCreate | Kind::EnvironmentEdit | Kind::EnvironmentUpgrade
+            ) {
                 self.environment_started = None;
                 self.environment_progress_snapshot = None;
             }
@@ -1155,6 +1170,13 @@ impl Desktop {
                 format!("组件安装失败，环境设置未更新：{readable_error}")
             }
             Kind::EnvironmentDelete => format!("环境删除失败：{readable_error}"),
+            Kind::EnvironmentUpgrade => {
+                let name = self.upgrade_target.take().unwrap_or_else(|| "环境".into());
+                let message = format!("升级 {name} 的软件包失败：{readable_error}");
+                // 升级是在应用窗口里点的，主窗口可能藏在托盘里：结果也写到那边。
+                self.environment_launch_result = Some(Err(message.clone()));
+                message
+            }
             Kind::WslUpdate => readable_error,
             Kind::Save => format!(
                 "{}失败：{readable_error}",
@@ -1594,6 +1616,20 @@ impl Desktop {
                 } else {
                     "组件安装成功，环境能力已刷新。".into()
                 };
+            }
+            Kind::EnvironmentUpgrade => {
+                let name = self.upgrade_target.take().unwrap_or_else(|| "环境".into());
+                let message = match value["upgraded"].as_u64().unwrap_or(0) {
+                    0 => format!("{name} 的软件包已是最新"),
+                    count => format!("已升级 {name} 的 {count} 个软件包"),
+                };
+                self.environment_launch_result = Some(Ok(message.clone()));
+                self.notice = format!("{message}。");
+                self.error = false;
+                // 升级可能装上或去掉图形应用。
+                if super::launcher::is_open() {
+                    self.refresh_environment_apps(cx);
+                }
             }
             Kind::EnvironmentBackup => {
                 self.export_path = value["backup"]["path"].as_str().map(str::to_owned);

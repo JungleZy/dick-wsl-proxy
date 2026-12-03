@@ -35,6 +35,9 @@ pub(crate) enum Kind {
     IslandLaunch,
     EnvironmentCreate,
     EnvironmentEdit,
+    /// 升级环境里的软件包（apt-get update && apt-get -y upgrade）：后台单独执行，
+    /// 应用窗口顶部的升级按钮发起，进度和结果显示在应用窗口里。
+    EnvironmentUpgrade,
     EnvironmentBackup,
     EnvironmentDelete,
     /// 只读检查 WSL 平台（wsl.exe、内核与默认版本）：和读日志一样静默，不占用界面。
@@ -61,6 +64,7 @@ impl Kind {
                 | Self::Probe
                 | Self::EnvironmentCreate
                 | Self::EnvironmentEdit
+                | Self::EnvironmentUpgrade
                 | Self::EnvironmentBackup
                 | Self::EnvironmentDelete
                 | Self::WslUpdate
@@ -74,6 +78,7 @@ impl Kind {
             self,
             Self::EnvironmentCreate
                 | Self::EnvironmentEdit
+                | Self::EnvironmentUpgrade
                 | Self::EnvironmentBackup
                 | Self::EnvironmentDelete
                 | Self::WslUpdate
@@ -104,6 +109,7 @@ impl Kind {
             Self::IslandLaunch => "启动接管环境的应用",
             Self::EnvironmentCreate => "新增环境",
             Self::EnvironmentEdit => "编辑环境",
+            Self::EnvironmentUpgrade => "升级软件包",
             Self::EnvironmentBackup => "备份环境",
             Self::EnvironmentDelete => "删除环境",
             Self::WslPlatform => "检查 WSL 平台",
@@ -125,6 +131,28 @@ pub(crate) struct Reply {
     pub(crate) epoch: u64,
     pub(crate) result: Result<Value, String>,
     pub(crate) status: Option<Result<Value, String>>,
+}
+
+/// 升级软件包失败的说明：`步骤:apt 日志最后几行`。
+fn upgrade_failure(message: &str) -> String {
+    let (step, tail) = message.split_once(':').unwrap_or((message, ""));
+    let step = match step {
+        "update" => "更新软件源（apt-get update）失败",
+        "upgrade" => "升级软件包（apt-get upgrade）失败",
+        _ => "升级没有完成",
+    };
+    // 没跑完（超时、wsl.exe 出错）时尾巴是 wsl.exe 的错误码，照常翻译。
+    let tail = if step == "升级没有完成" {
+        humanize_error(tail)
+    } else {
+        tail.trim().to_owned()
+    };
+    let hint = "如果停在安装中途，在发行版里运行 sudo dpkg --configure -a 修复。";
+    if tail.is_empty() {
+        format!("{step}。{hint}")
+    } else {
+        format!("{step}：{tail}。{hint}")
+    }
 }
 
 pub(crate) fn humanize_error(error: &str) -> String {
@@ -398,6 +426,13 @@ fn humanize_code(code: &str, message: &str) -> String {
         }
         "environment_app_exited" => format!("应用刚启动就退出了（退出码 {}）。", message.trim()),
         "environment_app_launch_failed" => "没能在环境里启动应用，请确认 WSL 可以正常运行。".into(),
+        "environment_upgrade_requires_apt" => {
+            "这个发行版没有 apt，只能在发行版里用它自己的包管理器升级。".into()
+        }
+        "environment_upgrade_unverified" => {
+            "升级脚本没有报告结果，请在发行版里运行 sudo apt upgrade 确认。".into()
+        }
+        "environment_upgrade_failed" => upgrade_failure(message),
         "environment_job_running" => {
             "后台正在执行环境操作，请等它完成后再试。".into()
         }
@@ -921,6 +956,7 @@ pub(crate) fn worker() -> (Sender<Job>, Receiver<Reply>) {
                         job.kind,
                         Kind::EnvironmentCreate
                             | Kind::EnvironmentEdit
+                            | Kind::EnvironmentUpgrade
                             | Kind::EnvironmentBackup
                             | Kind::EnvironmentDelete
                     ))

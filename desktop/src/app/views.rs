@@ -720,10 +720,11 @@ impl Desktop {
     fn environment_progress(&self) -> Option<Div> {
         let creating = self.busy == Some(Kind::EnvironmentCreate);
         let editing = self.busy == Some(Kind::EnvironmentEdit);
-        if !creating && !editing {
+        let upgrading = self.busy == Some(Kind::EnvironmentUpgrade);
+        if !creating && !editing && !upgrading {
             return None;
         }
-        if self.environment_timezone_only {
+        if self.environment_timezone_only && !upgrading {
             return None;
         }
         let elapsed = self
@@ -753,7 +754,14 @@ impl Desktop {
             ),
         };
         let reached = |threshold: u8| percent.is_some_and(|percent| percent >= threshold);
-        let mut steps = if creating {
+        let mut steps = if upgrading {
+            // 升级只有三步，百分比由后台按 apt 的进度换算：更新软件源到 20%，下载到 50%。
+            vec![
+                ("更新软件源", true, reached(20)),
+                ("下载软件包", true, reached(50)),
+                ("安装软件包", true, false),
+            ]
+        } else if creating {
             vec![
                 ("校验输入", true, percent.is_some() || target_ready),
                 ("下载发行版", true, target_ready),
@@ -763,24 +771,26 @@ impl Desktop {
         } else {
             vec![("准备组件", true, reached(10))]
         };
-        steps.extend([
-            (
-                "安装 zsh",
-                self.environment_zsh,
-                reached(if creating { 90 } else { 38 }),
-            ),
-            (
-                "安装 Chrome",
-                self.environment_chrome,
-                reached(if creating { 90 } else { 60 }),
-            ),
-            (
-                "中文输入法",
-                self.environment_chinese,
-                reached(if creating { 90 } else { 80 }),
-            ),
-        ]);
-        steps.push(("检查环境", true, false));
+        if !upgrading {
+            steps.extend([
+                (
+                    "安装 zsh",
+                    self.environment_zsh,
+                    reached(if creating { 90 } else { 38 }),
+                ),
+                (
+                    "安装 Chrome",
+                    self.environment_chrome,
+                    reached(if creating { 90 } else { 60 }),
+                ),
+                (
+                    "中文输入法",
+                    self.environment_chinese,
+                    reached(if creating { 90 } else { 80 }),
+                ),
+            ]);
+            steps.push(("检查环境", true, false));
+        }
         let mut step_view = div().flex().flex_col().gap_1();
         for (name, selected, done) in steps {
             let label = if selected {
@@ -895,6 +905,7 @@ impl Desktop {
                 Some(Kind::EnvironmentCreate) => "创建环境",
                 Some(Kind::EnvironmentEdit) if this.environment_timezone_only => "更新时区",
                 Some(Kind::EnvironmentEdit) => "安装组件",
+                Some(Kind::EnvironmentUpgrade) => "升级软件包",
                 Some(Kind::EnvironmentDelete) => "删除环境",
                 Some(Kind::WslUpdate) => "升级 WSL 平台",
                 // 标题写在做什么，例如「启动接管」「停止并恢复」；哪个环境写在正文开头。

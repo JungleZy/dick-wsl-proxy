@@ -92,6 +92,8 @@ pub(crate) struct Desktop {
     /// 不在每次重画时都去查磁盘。
     /// 正在放到桌面的应用（桌面文件 ID）：后台查启动命令、本机写快捷方式期间不为空。
     pub(crate) shortcut_pending: Option<String>,
+    /// 正在升级软件包的环境：应用窗口顶部的升级按钮发起，结束时清掉。
+    pub(crate) upgrade_target: Option<String>,
     /// 应用窗口里隐藏的应用：发行版 ID → 桌面文件 ID（决策 52），记在注册表的偏好里。
     pub(crate) hidden_apps: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub(crate) distro_icons:

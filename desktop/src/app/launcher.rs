@@ -22,6 +22,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
+    progress::Progress,
     skeleton::Skeleton,
     spinner::Spinner,
 };
@@ -32,8 +33,8 @@ use winreg::enums::HKEY_CURRENT_USER;
 use super::components::{app_icon, design_icon, text_tip};
 use super::state::Desktop;
 use super::theme::{
-    AMBER, HOVER, INK, MUTED, PAPER, PREFERENCES_KEY, RADIUS_CONTROL, RADIUS_SMALL, RULE, RUST,
-    SURFACE, SURFACE_SOFT, TEAL, UI_FONT, app_rgb as rgb,
+    ACCENT, AMBER, HOVER, INK, MUTED, PAPER, PREFERENCES_KEY, RADIUS_CONTROL, RADIUS_SMALL, RULE,
+    RUST, SURFACE, SURFACE_SOFT, TEAL, UI_FONT, app_rgb as rgb,
 };
 use super::views::window_control_button;
 
@@ -103,6 +104,16 @@ pub(crate) fn tiles(listed: &serde_json::Value) -> Option<Vec<AppTile>> {
     )
 }
 
+/// 升级软件包的进度（决策 53）：后台按 apt 的进度换算的百分比、阶段和 apt 正在做的事。
+/// 后台还没报告进度时 `percent` 是 `None`。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Upgrade {
+    pub(crate) percent: Option<u8>,
+    pub(crate) stage: String,
+    pub(crate) detail: String,
+    pub(crate) seconds: u64,
+}
+
 /// 窗口要画的全部内容，从主界面拍下来。
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Snapshot {
@@ -126,6 +137,8 @@ pub(crate) struct Snapshot {
     pub(crate) hidden: BTreeSet<String>,
     /// 正在放到桌面的应用。
     pub(crate) placing: Option<String>,
+    /// 正在升级软件包时的进度。
+    pub(crate) upgrade: Option<Upgrade>,
 }
 
 impl Desktop {
@@ -162,7 +175,36 @@ impl Desktop {
             opacity: super::opacity::percent(),
             hidden,
             placing: self.shortcut_pending.clone(),
+            upgrade: self.upgrade_progress(),
         }
+    }
+
+    fn upgrade_progress(&self) -> Option<Upgrade> {
+        if self.busy != Some(super::backend::Kind::EnvironmentUpgrade) {
+            return None;
+        }
+        let seconds = self
+            .environment_started
+            .map_or(0, |started| started.elapsed().as_secs());
+        let marker = self
+            .environment_progress_snapshot
+            .as_ref()
+            .filter(|progress| progress.epoch == self.epoch)
+            .and_then(|progress| progress.marker.clone());
+        Some(match marker {
+            Some((percent, stage, detail)) => Upgrade {
+                percent: Some(percent),
+                stage,
+                detail,
+                seconds,
+            },
+            None => Upgrade {
+                percent: None,
+                stage: "等待后台报告进度".into(),
+                detail: String::new(),
+                seconds,
+            },
+        })
     }
 }
 
@@ -262,6 +304,67 @@ impl Launcher {
             _observe: observe,
         }
     }
+}
+
+/// 标题栏下面的升级进度：阶段和百分比、进度条、apt 正在做的事和已用时间。
+fn upgrade_strip(upgrade: &Upgrade) -> Div {
+    let bar = match upgrade.percent {
+        Some(percent) => div()
+            .h(px(6.))
+            .w_full()
+            .bg(rgb(SURFACE_SOFT))
+            .rounded_full()
+            .child(
+                div()
+                    .h(px(6.))
+                    .w(relative(percent as f32 / 100.))
+                    .bg(rgb(ACCENT))
+                    .rounded_full(),
+            )
+            .into_any_element(),
+        None => Progress::new("launcher-upgrade-loading")
+            .loading(true)
+            .accessibility_label("正在等待后台报告进度")
+            .into_any_element(),
+    };
+    let detail = if upgrade.detail.is_empty() {
+        format!("已用 {} 秒", upgrade.seconds)
+    } else {
+        format!("{} · 已用 {} 秒", upgrade.detail, upgrade.seconds)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_3()
+        .pt_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .child(format!("升级软件包 · {}", upgrade.stage)),
+                )
+                .children(upgrade.percent.map(|percent| {
+                    div()
+                        .font_family(super::theme::MONO_FONT)
+                        .text_sm()
+                        .text_color(rgb(ACCENT))
+                        .child(format!("{percent}%"))
+                })),
+        )
+        .child(bar)
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(detail),
+        )
 }
 
 fn title_bar(environment: Option<&str>, refresh: AnyElement, opacity: u32) -> Div {
@@ -522,6 +625,42 @@ impl Render for Launcher {
                 .into_any_element()
         };
 
+        // 升级按钮在刷新左边。升级中换成转圈的加载图标，进度在标题栏下面。
+        let upgrade = if snapshot.upgrade.is_some() {
+            div()
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Spinner::new().small().color(rgb(MUTED).into()))
+                .into_any_element()
+        } else {
+            let weak = weak.clone();
+            Button::new("launcher-upgrade")
+                .icon(design_icon("upgrade", 15., MUTED))
+                .accessibility_label("升级软件包")
+                .tooltip("升级软件包（apt update && apt upgrade -y）")
+                .ghost()
+                .compact()
+                .disabled(
+                    snapshot.busy
+                        || environment.is_none()
+                        || launching.is_some()
+                        || placing.is_some(),
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |desktop, cx| desktop.environment_upgrade(cx));
+                })
+                .into_any_element()
+        };
+        let refresh = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(upgrade)
+            .child(refresh)
+            .into_any_element();
+
         let body = if let Some(error) = snapshot.error.as_ref() {
             note(format!("读取失败：{error}"), AMBER)
         } else if let Some(apps) = snapshot.apps.as_ref() {
@@ -574,6 +713,7 @@ impl Render for Launcher {
             .text_color(rgb(INK))
             .bg(translucent(PAPER, snapshot.opacity))
             .child(title_bar(environment, refresh, snapshot.opacity))
+            .children(snapshot.upgrade.as_ref().map(upgrade_strip))
             .children(status.map(|status| div().px_3().pt_2().child(status)))
             // 有隐藏的应用时，给一个开关把它们列出来，右键可以取消隐藏。
             .when(hidden_count > 0, |window| {

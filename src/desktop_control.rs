@@ -73,6 +73,7 @@ fn blocked_by_environment_job(command: &str, request: &Value, job: &EnvironmentJ
             | "shutdown_daemon"
             | "environment_create"
             | "environment_edit"
+            | "environment_upgrade"
             | "environment_backup"
             | "environment_delete"
             | "wsl_platform_update"
@@ -498,6 +499,7 @@ fn failed_action(command: &str) -> &'static str {
     match command {
         "environment_create" => "新建环境",
         "environment_edit" => "编辑环境",
+        "environment_upgrade" => "升级软件包",
         "environment_backup" => "备份环境",
         "environment_delete" => "删除环境",
         "wsl_platform_update" => "升级 WSL",
@@ -629,6 +631,15 @@ fn command_log(command: &str, response: &Value) -> (&'static str, String, String
         "export_diagnostics" => ("info", "diagnostics".into(), "诊断报告已导出".into()),
         "environment_create" => ("info", "environment".into(), "环境创建完成".into()),
         "environment_edit" => ("info", "environment".into(), "环境设置已更新".into()),
+        "environment_upgrade" => (
+            "info",
+            "environment".into(),
+            format!(
+                "已升级 {} 的软件包（{} 个）",
+                response["name"].as_str().unwrap_or("环境"),
+                response["upgraded"].as_u64().unwrap_or(0)
+            ),
+        ),
         "environment_backup" => ("info", "environment".into(), "环境备份完成".into()),
         "environment_delete" => ("info", "environment".into(), "环境已删除".into()),
         "wsl_platform_update" => {
@@ -1068,6 +1079,14 @@ pub fn handle(mut request: Value, controller: &mut controller::Controller) -> (V
                         ),
                     )?;
                     Ok(json!({"environment":environment}))
+                })?
+            }
+            // 接管中也能升级（决策 53）：不重启发行版，下载走这个环境的接管。
+            "environment_upgrade" => {
+                let req: EnvironmentKey = fields(&mut request, "invalid_environment_fields")?;
+                let target = req.name.clone();
+                start_environment_job("environment_upgrade", target, move || {
+                    environment::packages::upgrade(&req.name)
                 })?
             }
             "environment_backup" => {

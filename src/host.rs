@@ -23,8 +23,9 @@ pub enum LockError {
 
 #[cfg(windows)]
 pub use windows::{
-    acquire, data_dir, distributions, guest_script, guest_script_with_timeout, ipv6_scope_id,
-    launch_user_script, state_dir, user_script_with_timeout, wsl_command, wsl_executable,
+    acquire, data_dir, distributions, guest_script, guest_script_observed,
+    guest_script_with_timeout, ipv6_scope_id, launch_user_script, state_dir,
+    user_script_with_timeout, wsl_command, wsl_executable,
 };
 
 /// Whether this process runs with the administrator elevation token. Only the
@@ -106,6 +107,16 @@ pub fn guest_script_with_timeout(
     _distro: &Distro,
     _script: &str,
     _timeout: std::time::Duration,
+) -> Result<String, String> {
+    Err("unsupported_platform: Windows host required".into())
+}
+
+#[cfg(not(windows))]
+pub fn guest_script_observed(
+    _distro: &Distro,
+    _script: &str,
+    _timeout: std::time::Duration,
+    _observe: &mut dyn FnMut(&str),
 ) -> Result<String, String> {
     Err("unsupported_platform: Windows host required".into())
 }
@@ -311,6 +322,12 @@ mod windows {
     // File-backed standard handles avoid WSL interop pipe forwarding stalls. No guest path
     // or shell argument refers to these files. Even on a crash the OS removes them on close.
     fn scratch() -> io::Result<File> {
+        scratch_at().map(|(file, _)| file)
+    }
+
+    /// 和 [`scratch`] 一样，另外给出路径：边跑边读输出时要按路径另开一个句柄，
+    /// 不能动子进程那个句柄共享的文件位置。
+    fn scratch_at() -> io::Result<(File, PathBuf)> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
         };
@@ -328,6 +345,7 @@ mod windows {
             .attributes(FILE_ATTRIBUTE_TEMPORARY)
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&path)
+            .map(|file| (file, path.clone()))
             // Runtime files live beside the EXE; name the folder so a read-only
             // install location is recognisable from the error alone.
             .map_err(|error| {
@@ -355,6 +373,17 @@ mod windows {
         input_bytes: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<String, String> {
+        run_wsl_process_observed(args, input_bytes, timeout, None)
+    }
+
+    /// `observe` 不为空时，大约每半秒把标准输出里新写完的整行交给它，进程结束时
+    /// 再交一次剩下的。读用按路径另开的只读句柄；另开不了就只在最后返回全部输出。
+    fn run_wsl_process_observed(
+        args: &[String],
+        input_bytes: Option<&[u8]>,
+        timeout: Duration,
+        mut observe: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, String> {
         if cfg!(target_pointer_width = "32") {
             return Err("unsupported_windows_architecture: 64-bit controller required".into());
         }
@@ -368,8 +397,14 @@ mod windows {
                 Ok::<File, String>(file)
             })
             .transpose()?;
-        let stdout = scratch().map_err(|e| e.to_string())?;
+        let (stdout, stdout_path) = scratch_at().map_err(|e| e.to_string())?;
         let stderr = scratch().map_err(|e| e.to_string())?;
+        let mut follower = observe
+            .is_some()
+            .then(|| OpenOptions::new().read(true).open(&stdout_path).ok())
+            .flatten()
+            .map(|file| (file, Vec::<u8>::new()));
+        let mut last_read = Instant::now();
         let stdin = input
             .as_ref()
             .map(|file| file.try_clone().map(Stdio::from).map_err(|e| e.to_string()))
@@ -398,6 +433,12 @@ mod windows {
             {
                 break status;
             }
+            if let (Some(observe), Some((file, pending))) = (observe.as_mut(), follower.as_mut())
+                && last_read.elapsed() >= Duration::from_millis(500)
+            {
+                last_read = Instant::now();
+                follow(file, pending, &mut **observe, false);
+            }
             for f in [&stdout, &stderr] {
                 if f.metadata().map_err(|e| e.to_string())?.len() > OUTPUT_LIMIT as u64 {
                     return Err("wsl_output_limit_exceeded".into());
@@ -408,6 +449,9 @@ mod windows {
                 .ok_or("wsl_deadline_exceeded")?;
             thread::sleep(remaining.min(Duration::from_millis(20)));
         };
+        if let (Some(observe), Some((file, pending))) = (observe.as_mut(), follower.as_mut()) {
+            follow(file, pending, &mut **observe, true);
+        }
         let stdout = capture(stdout)?;
         let stderr = capture(stderr)?;
         if !status.success() {
@@ -419,6 +463,23 @@ mod windows {
             return Err(format!("wsl_exit_failed: {status}: {}", detail.trim()));
         }
         Ok(stdout)
+    }
+
+    /// 读 `file` 里新写的字节，凑成整行交给 `observe`；`finish` 时没有换行的最后一段也交。
+    fn follow(file: &mut File, pending: &mut Vec<u8>, observe: &mut dyn FnMut(&str), finish: bool) {
+        let mut chunk = Vec::new();
+        if file.read_to_end(&mut chunk).is_err() {
+            return;
+        }
+        pending.extend_from_slice(&chunk);
+        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            observe(String::from_utf8_lossy(&line).trim_end());
+        }
+        if finish && !pending.is_empty() {
+            observe(String::from_utf8_lossy(pending).trim_end());
+            pending.clear();
+        }
     }
 
     pub fn wsl_command(
@@ -438,6 +499,25 @@ mod windows {
         script: &str,
         timeout: Duration,
     ) -> Result<String, String> {
+        guest_script_inner(distro, script, timeout, None)
+    }
+
+    /// 以 root 运行脚本，边跑边把输出的每一行交给 `observe`（大约每半秒一批）。
+    pub fn guest_script_observed(
+        distro: &Distro,
+        script: &str,
+        timeout: Duration,
+        observe: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        guest_script_inner(distro, script, timeout, Some(observe))
+    }
+
+    fn guest_script_inner(
+        distro: &Distro,
+        script: &str,
+        timeout: Duration,
+        observe: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, String> {
         if !valid_distribution_id(&distro.id) {
             return Err("invalid_distribution_id".into());
         }
@@ -452,7 +532,7 @@ mod windows {
             "/bin/sh".into(),
             "-s".into(),
         ];
-        run_wsl_process(&args, Some(script.as_bytes()), timeout)
+        run_wsl_process_observed(&args, Some(script.as_bytes()), timeout, observe)
     }
 
     /// `wsl.exe` arguments that run `/bin/sh -s` as the distribution's default
