@@ -91,7 +91,7 @@ UDP never goes direct on purpose: a web page could use an allowlisted STUN serve
 **1. A takeover changes the target's timezone and restarts the target.**
 On every start of a takeover, after the preflight passes and you confirm, and before any rule is installed:
 
-- Windows queries `my.ippure.com` through both hops for the residential exit's timezone;
+- Windows queries `my.ippure.com` through both hops for the residential exit's timezone; on failure it retries once, then asks `ip.net.coffee` through both hops (first the exit IP, then that IP's timezone);
 - the target's timezone is set to it;
 - `[time] useWindowsTimezone=false` is written into the target's `/etc/wsl.conf`, otherwise WSL would put the Windows timezone back the next time the target starts;
 - only that distribution is restarted, and every program running in it is ended. This happens even when the timezone was already right.
@@ -405,7 +405,7 @@ The policy is a JSON file of at most 1 MiB; unknown fields are rejected. Minimal
 | `tcp_half_close_timeout_seconds` | no | `60` | Close after one side finishes and the other sends nothing for this long, 5–3600 |
 
 - The ingress port is not part of the policy. Set it with `--port`, at least 1024; without it, `desktop.sqlite` uses the port saved for the environment and a policy file uses 43531.
-- The allowlist must not match `my.ippure.com` (the timezone lookup has to go through the proxy) or `health_domain`.
+- The allowlist must not match `my.ippure.com` (the timezone lookup has to go through the proxy) or `health_domain`; matching the fallback `ip.net.coffee` is not an error, it only leaves no fallback when ippure fails.
 - The desktop Settings and Rules pages are a graphical editor for this policy, saved in `desktop.sqlite`; residential proxies and ingress ports are not in the policy and are saved per environment in the same store.
 
 ## Stopping and recovery

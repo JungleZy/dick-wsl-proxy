@@ -2098,6 +2098,7 @@ mod tests {
         for name in [
             default_health_domain().as_str(),
             "my.ippure.com",
+            "ip.net.coffee",
             "dns.google",
             "wpl-0000abcd-udp.example.com",
             "wpl-0000abcd-tcp.example.com",

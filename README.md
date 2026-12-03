@@ -91,7 +91,7 @@ UDP 不直连是有意为之：网页可以借白名单里的 STUN 服务器，�
 **1. 接管会改目标的时区，并重启目标。**
 每次启动接管，都发生在预检通过、确认之后、装规则之前：
 
-- Windows 经两跳代理访问 `my.ippure.com`，查住宅出口所在的时区；
+- Windows 经两跳代理访问 `my.ippure.com`，查住宅出口所在的时区；失败时重试一次，仍失败再经两跳问 `ip.net.coffee`（先取出口 IP，再查这个 IP 的时区）；
 - 把目标的时区改成它；
 - 在目标的 `/etc/wsl.conf` 写 `[time] useWindowsTimezone=false`，不然下次 WSL 启动目标时会改回 Windows 的时区；
 - 然后只重启这个发行版，里面正在运行的程序都会被结束。时区本来就对，也照样重启。
@@ -403,7 +403,7 @@ password=change-me
 | `tcp_half_close_timeout_seconds` | 否 | `60` | 一方结束后另一方多久没数据就断开，5–3600 |
 
 - 入口端口不写在策略里。用 `--port` 指定，必须不小于 1024；不指定时，`desktop.sqlite` 用这个环境保存的端口，策略文件用 43531。
-- 白名单不能命中 `my.ippure.com`（时区查询要经代理）和 `health_domain`。
+- 白名单不能命中 `my.ippure.com`（时区查询要经代理）和 `health_domain`；命中备用的 `ip.net.coffee` 时不报错，只是 ippure 失败后没有备用。
 - 桌面端的设置页、规则页就是这份策略的图形界面，保存在 `desktop.sqlite` 里；住宅代理和入口端口不在策略里，按环境保存在同一个库。
 
 ## 停止与故障恢复

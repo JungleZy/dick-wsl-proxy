@@ -251,7 +251,7 @@ fn timezone_sync_failure(message: &str) -> String {
     let detail = if message.contains("timezone_lookup_domain_is_direct") {
         "my.ippure.com 在直连例外里，经它查到的是本机出口而不是住宅出口；请把它移出直连例外。"
     } else if message.contains("timezone_lookup_failed") {
-        "经代理链查询住宅出口的时区失败（查询服务 my.ippure.com），目标没有被改动。请确认住宅代理可用后重试。"
+        "经代理链查询住宅出口的时区失败（my.ippure.com 试了两次，ip.net.coffee 也没查到），目标没有被改动。请确认住宅代理可用后重试。"
     } else if message.contains("timezone_not_in_target") {
         "目标里没有这个时区的数据（/usr/share/zoneinfo），目标没有被改动。请在目标里安装 tzdata 后重试。"
     } else if message.contains("timezone_apply_failed") {
