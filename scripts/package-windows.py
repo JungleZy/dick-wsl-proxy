@@ -195,12 +195,14 @@ def assemble(args):
     args.output_dir.mkdir(parents=True, exist_ok=True)
     output = args.output_dir / f"wsl-proxy-{args.version}-windows-x64.zip"
     require(not output.exists() and not output.with_suffix(".zip.sha256").exists(), "Output exists; choose a fresh named output directory")
-    with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_STORED) as archive:
+    # Deflate every entry: a ZipInfo carries its own compression type, so the
+    # archive-wide setting alone would leave the entries stored.
+    with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for name, data in sorted(payload.items()):
             info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            archive.writestr(info, data)
+            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
     sidecar = output.with_suffix(".zip.sha256")
     with sidecar.open("x", encoding="ascii", newline="\n") as stream:
         stream.write(f"{digest(output.read_bytes())}  {output.name}\n")

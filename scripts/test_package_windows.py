@@ -155,6 +155,7 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual((root / "one" / name).read_bytes(), (root / "two" / name).read_bytes())
                 with zipfile.ZipFile(root / "one" / name) as archive:
                     self.assertNotIn(".env", archive.namelist())
+                    self.assertEqual({i.compress_type for i in archive.infolist()}, {zipfile.ZIP_DEFLATED})
                     manifest = json.loads(archive.read("release.json"))
                     self.assertEqual(set(archive.namelist()), {p["path"] for p in manifest["files"]} | {"release.json"})
                     for item in manifest["files"]:
