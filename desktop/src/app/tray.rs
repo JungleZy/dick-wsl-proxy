@@ -36,9 +36,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
     FindWindowW, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON, IsWindow, KillTimer,
-    LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
+    GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IDYES, IMAGE_ICON, IsWindow,
+    KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW, MB_DEFBUTTON2, MB_ICONWARNING,
+    MB_SETFOREGROUND, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_RESTORE, SetForegroundWindow,
     SetMenuDefaultItem, SetTimer, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
@@ -498,6 +499,12 @@ fn show_menu(hwnd: HWND) {
         Some(Command::Autostart) => request_action(Command::Autostart),
         // 开关状态岛同样不用打开窗口。
         Some(Command::Island) => request_action(Command::Island),
+        // 停止全部在这里原地确认，不叫出主窗口（决策 48）。
+        Some(Command::Stop) => {
+            if confirm_stop_all(hwnd) {
+                request_action(Command::StopNow);
+            }
+        }
         // 其余命令要在窗口里确认或显示结果。退出也不直接关窗：
         // 后台要先停止接管、关闭，界面确认后才真正退出。
         Some(command) => {
@@ -505,6 +512,27 @@ fn show_menu(hwnd: HWND) {
             request_action(command);
         }
     }
+}
+
+/// 托盘「停止全部接管」的原地确认：系统消息框，默认按钮是「否」。
+fn confirm_stop_all(hwnd: HWND) -> bool {
+    let current = snapshot();
+    let who = current.target.unwrap_or_else(|| "在接管的环境".to_owned());
+    let text = wide(&format!(
+        "将停止 {who} 的接管并恢复直连，随后关闭这些环境，里面运行的程序都会退出。\n\n要停止吗？"
+    ));
+    let caption = wide("停止全部接管");
+    // SAFETY: both strings are NUL-terminated and outlive the call; `hwnd` is
+    // the tray window owned by this thread.
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd,
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
 }
 
 fn find_main_window(excluded: HWND) -> HWND {

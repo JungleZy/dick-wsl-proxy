@@ -537,14 +537,20 @@ pub(crate) fn blocker_text(blocker: &str) -> String {
     }
 }
 
-/// 预检没通过时错误条里的话：逐项写出原因和下一步。
-pub(crate) fn preflight_failure(blockers: &[String]) -> String {
+/// 预检没通过时错误条里的话：逐项写出原因和下一步。`port` 是这次预检用的入口端口，
+/// 知道时写进端口被占用那一项（决策 47）。
+pub(crate) fn preflight_failure(blockers: &[String], port: Option<u16>) -> String {
     if blockers.is_empty() {
         return "预检未通过，请检查当前环境。".into();
     }
     let items: Vec<String> = blockers
         .iter()
-        .map(|blocker| blocker_text(blocker))
+        .map(|blocker| match (blocker.as_str(), port) {
+            ("host_port_unavailable", Some(port)) => format!(
+                "这个环境的入口端口 {port} 在 Windows 上被别的程序占用：关闭占用它的程序后重试"
+            ),
+            _ => blocker_text(blocker),
+        })
         .collect();
     format!("预检未通过：{}。", items.join("；"))
 }
@@ -1277,7 +1283,10 @@ mod tests {
     #[test]
     fn explains_preflight_blockers_in_chinese() {
         assert_eq!(
-            preflight_failure(&["host_port_unavailable".into(), "tooling.nft_missing".into()]),
+            preflight_failure(
+                &["host_port_unavailable".into(), "tooling.nft_missing".into()],
+                None
+            ),
             "预检未通过：这个环境的入口端口在 Windows 上被别的程序占用：关闭占用它的程序后重试；目标里没有 nft 命令：请在目标里安装 nftables 包。"
         );
         assert!(
@@ -1287,7 +1296,11 @@ mod tests {
             blocker_text("something.new"),
             "未知检查项（something.new）：可到连接页导出诊断"
         );
-        assert_eq!(preflight_failure(&[]), "预检未通过，请检查当前环境。");
+        assert_eq!(preflight_failure(&[], None), "预检未通过，请检查当前环境。");
+        assert!(
+            preflight_failure(&["host_port_unavailable".into()], Some(43531))
+                .contains("入口端口 43531 在 Windows 上被别的程序占用")
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ impl Desktop {
             .gap_3()
             .h_full()
             .min_h_0()
+            .child(self.home_summary())
             .child(self.home_environment_cards(cx))
             .child(
                 div()
@@ -38,6 +39,50 @@ impl Desktop {
                             .h_full(),
                     ),
             )
+    }
+
+    /// 环境卡片上方的一行汇总：各状态的环境个数（决策 49）。需要恢复的部分用红色。
+    fn home_summary(&self) -> Div {
+        let row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .text_sm();
+        if !self.status_valid {
+            return row
+                .text_color(rgb(AMBER))
+                .child("后台状态未确认，各环境的接管状态未知。");
+        }
+        let owned = self.owned_sessions();
+        let count = |wanted: &dyn Fn(&str) -> bool| {
+            owned
+                .iter()
+                .filter(|session| wanted(session["phase"].as_str().unwrap_or("")))
+                .count()
+        };
+        let forwarding = count(&|phase| phase.starts_with("forwarding"));
+        let recovering = count(&|phase| phase == "recovery_required");
+        if forwarding == 0 && recovering == 0 {
+            return row
+                .text_color(rgb(MUTED))
+                .child("没有环境在接管，流量照常直连。");
+        }
+        let mut row = row.text_color(rgb(INK));
+        if forwarding > 0 {
+            row = row.child(format!("{forwarding} 个环境在接管"));
+        }
+        if recovering > 0 {
+            if forwarding > 0 {
+                row = row.child("，");
+            }
+            row = row.child(
+                div()
+                    .text_color(rgb(RUST))
+                    .child(format!("{recovering} 个需要恢复")),
+            );
+        }
+        row.child("。")
     }
 
     /// An environment that needs recovery and is no longer registered:

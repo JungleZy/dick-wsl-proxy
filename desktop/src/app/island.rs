@@ -313,12 +313,18 @@ fn with_island(cx: &mut App, f: impl FnOnce(&mut Island, &mut Window, &mut Conte
 }
 
 /// 岛上的按钮：和托盘菜单一样，先叫出主窗口，再让界面处理命令。
+/// 原地确认过的停止例外，不叫出主窗口（决策 48）。
 fn run(command: Command) {
-    super::tray::show_main_window();
+    if command != Command::StopNow {
+        super::tray::show_main_window();
+    }
     if command != Command::Open {
         super::tray::request_action(command);
     }
 }
+
+/// 停止要在岛上点两次：第一次按钮变成「确认停止」，这么久之内再点一次才停。
+const STOP_CONFIRM: Duration = Duration::from_secs(5);
 
 /// 鼠标主键现在是否按着。用户把左右键对调过时，主键是物理右键：
 /// `GetAsyncKeyState` 看的是物理按键，所以要换成右键来查。
@@ -363,6 +369,8 @@ struct Island {
     dragging: bool,
     /// 在按钮上长按拖动后松手时 gpui 照样会发一次点击，这次点击要吞掉。
     swallow_click: bool,
+    /// 点过一次「全部停止」「停止接管」后等第二次确认，到这个时刻为止（决策 48）。
+    stop_confirm_until: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -390,6 +398,7 @@ impl Island {
             region: None,
             strip: false,
             hint: None,
+            stop_confirm_until: None,
             born: Instant::now(),
             hidden: false,
             polls: 0,
@@ -692,8 +701,17 @@ impl Island {
             .hint
             .clone()
             .unwrap_or_else(|| model::caption(&self.snapshot, self.presence.notice()));
+        let confirming = self
+            .stop_confirm_until
+            .is_some_and(|until| Instant::now() < until);
         let buttons = model::actions(&self.snapshot)
             .into_iter()
+            .map(|mut action| {
+                if confirming && action.command == Command::Stop {
+                    action.label = "确认停止".to_owned();
+                }
+                action
+            })
             .map(|action| button(action, palette, cx));
         let rates = self
             .summary_rates()
@@ -1076,23 +1094,32 @@ impl Render for Island {
                 outline_color.map(|color| shoulder_outline(left + self.shape.width, true, color)),
             )
             .children(outline_color.map(|color| {
-                // 静止描边单独一层压在主体上，从肩的圆弧收拢处（往下一个肩高）才开始：
+                // 静止描边单独一层压在主体上，从肩的圆弧收拢处（往下一个肩高）才露出来：
                 // 再往上外沿是肩的圆弧（由上面两段肩的描边画），主体那段竖直边在形状里面，
-                // 描上色会多出一截直线。
+                // 描上色会多出一截直线。描边框本身和主体一样高，外面套一层裁掉上面那段：
+                // 框只有「高减肩高」那么高时，gpui 会把圆角压到框高的一半，药丸状态下
+                // 描边的圆角比主体小，外半截被窗口区域切掉，圆角处一级一级地出台阶。
                 let width: AbsoluteLength = px(model::OUTLINE).into();
                 let mut outline = div()
                     .absolute()
-                    .left(px(left))
-                    .top(px(model::FILLET))
+                    .left_0()
+                    .top(px(-model::FILLET))
                     .w(px(self.shape.width))
-                    .h(px((self.shape.height - model::FILLET).max(0.)))
+                    .h(px(self.shape.height))
                     .rounded_b(px(self.shape.radius))
                     .border_color(color);
                 let borders = &mut outline.style().border_widths;
                 borders.left = Some(width);
                 borders.right = Some(width);
                 borders.bottom = Some(width);
-                outline
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(model::FILLET))
+                    .w(px(self.shape.width))
+                    .h(px((self.shape.height - model::FILLET).max(0.)))
+                    .overflow_hidden()
+                    .child(outline)
             }))
             .children(flow)
             .children(strip)
@@ -1410,9 +1437,22 @@ fn button(action: Action, palette: Palette, cx: &mut Context<Island>) -> Statefu
         )
         .on_click(cx.listener(move |island, _, _, cx| {
             cx.stop_propagation();
-            if island.take_click() {
-                run(command);
+            if !island.take_click() {
+                return;
             }
+            // 停止在岛上原地确认：第一次点只把按钮换成「确认停止」（决策 48）。
+            if command == Command::Stop {
+                let now = Instant::now();
+                if island.stop_confirm_until.is_some_and(|until| now < until) {
+                    island.stop_confirm_until = None;
+                    run(Command::StopNow);
+                } else {
+                    island.stop_confirm_until = Some(now + STOP_CONFIRM);
+                    cx.notify();
+                }
+                return;
+            }
+            run(command);
         }))
 }
 

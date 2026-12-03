@@ -306,6 +306,7 @@ impl Desktop {
             sessions: Vec::new(),
             stop_queue: Vec::new(),
             operation_target: None,
+            pending_edit: None,
             profile: Value::Null,
             environments: Vec::new(),
             unassigned_residential: Value::Null,
@@ -1094,6 +1095,10 @@ impl Desktop {
         if let Some(scope) = failed_save {
             self.failed_saves.insert(scope);
         }
+        // 住宅代理没存上：表单留着，后面的重装也不做了。
+        if kind == Kind::Save {
+            self.pending_edit = None;
+        }
         let readable_error = super::backend::humanize_error(&error);
         let message = match kind {
             Kind::EnvironmentCreate => {
@@ -1126,6 +1131,14 @@ impl Desktop {
             cx.notify();
         } else {
             self.fail(message, cx);
+            // 停止可能是从托盘或状态岛原地发起的，主窗口藏着看不到错误条：
+            // 再推一条警告提醒，岛和右上角都看得到。
+            if kind == Kind::Stop {
+                self.reminder = Some(Reminder {
+                    message: self.notice.clone(),
+                    warning: true,
+                });
+            }
         }
     }
 
@@ -1263,6 +1276,12 @@ impl Desktop {
                         self.preflight = None;
                         self.pending_prepare = None;
                     }
+                    // 编辑表单的「保存」：住宅代理存好了，接着重装组件或关表单（决策 47）。
+                    let follow_up = if scope == SaveScope::Environment {
+                        self.pending_edit.take()
+                    } else {
+                        None
+                    };
                     self.notice = match self.unsaved.pages() {
                         Some(pages) => {
                             format!("{}{pages}还有未保存的修改。", scope.saved_notice())
@@ -1270,6 +1289,17 @@ impl Desktop {
                         None => scope.saved_notice().into(),
                     };
                     self.save_notice = Some(Ok(self.notice.clone()));
+                    match follow_up {
+                        Some(Some(request)) => {
+                            self.environment_started = Some(std::time::Instant::now());
+                            self.send(Kind::EnvironmentEdit, request, cx);
+                        }
+                        Some(None) => {
+                            self.environment_editor = None;
+                            self.environment_edit_target = None;
+                        }
+                        None => {}
+                    }
                 }
                 // 不知道保存的是哪一页时按已保存的配置全部重置。
                 None => {
@@ -1279,6 +1309,7 @@ impl Desktop {
             },
             Kind::Preflight => {
                 let passed = value["passed"] == true;
+                let port = self.pending_prepare.as_ref().map(|pending| pending.port);
                 let blockers = value["blockers"]
                     .as_array()
                     .map(|items| {
@@ -1344,7 +1375,7 @@ impl Desktop {
                         {
                             notice
                         } else {
-                            super::backend::preflight_failure(&blockers)
+                            super::backend::preflight_failure(&blockers, port)
                         };
                         self.notice = notice;
                     }
@@ -1590,7 +1621,7 @@ impl Desktop {
                         None => self.fail(
                             format!(
                                 "{restarted}{}",
-                                super::backend::preflight_failure(&blockers)
+                                super::backend::preflight_failure(&blockers, None)
                             ),
                             cx,
                         ),
@@ -1674,6 +1705,8 @@ impl Desktop {
                 self.page = Page::Overview;
                 self.prompt_stop_all(window, cx);
             }
+            // 托盘或状态岛上已经确认过：直接停，主窗口不出来（决策 48）。
+            Command::StopNow => self.stop_all_now(cx),
             Command::Abandon => {
                 self.page = Page::Overview;
                 if let Some(scope) = self.gone_scope() {

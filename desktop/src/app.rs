@@ -44,6 +44,7 @@ pub fn run() {
     let Some(_instance) = instance::acquire() else {
         return;
     };
+    autostart::refresh();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {
@@ -55,6 +56,9 @@ pub fn run() {
             options.window_bounds = Some(WindowBounds::Windowed(bounds));
             options.is_resizable = false;
             options.window_min_size = Some(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)));
+            // 开机自启时先不显示主窗口，托盘图标出来后就一直藏着（决策 49）。
+            let to_tray = autostart::started_to_tray();
+            options.show = !to_tray;
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title(TITLE);
                 // 托盘靠这个句柄找主窗口（显示、藏起、退出时关闭）；按枚举找会把
@@ -96,6 +100,22 @@ pub fn run() {
             if island::enabled_preference() {
                 island::open(cx);
             }
-            cx.activate(true);
+            if to_tray {
+                // 托盘图标 5 秒内没出来，藏着的窗口就找不回了：这时照常显示主窗口。
+                cx.spawn(async move |cx| {
+                    for _ in 0..50 {
+                        if tray::ready() {
+                            return;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    tray::show_main_window();
+                })
+                .detach();
+            } else {
+                cx.activate(true);
+            }
         });
 }

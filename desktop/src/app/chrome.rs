@@ -101,8 +101,8 @@ impl Desktop {
                         }
                     }
                     UiAction::EnvironmentCreate => this.environment_create(window, cx),
-                    UiAction::EnvironmentSubmit => this.environment_submit(cx),
-                    UiAction::EnvironmentCancel => this.environment_cancel(cx),
+                    UiAction::EnvironmentSubmit => this.environment_submit(window, cx),
+                    UiAction::EnvironmentCancel => this.environment_cancel(window, cx),
                     UiAction::EnvironmentPickInstall => this.environment_pick_install(window, cx),
                     UiAction::LogRefresh => this.refresh_logs(cx),
                     UiAction::LogLoadMore => this.load_more_logs(cx),

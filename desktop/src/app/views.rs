@@ -98,6 +98,8 @@ pub(crate) struct MessageDialog {
     cancel: bool,
     on_ok: DialogCallback,
     on_cancel: DialogCallback,
+    /// 「取消」和确认按钮之间的第三个按钮（默认样式），例如「丢弃修改」。
+    secondary: Option<(SharedString, DialogCallback)>,
 }
 
 impl MessageDialog {
@@ -119,7 +121,18 @@ impl MessageDialog {
             cancel: true,
             on_ok: Rc::new(on_ok),
             on_cancel: Rc::new(|_, _| {}),
+            secondary: None,
         }
+    }
+
+    /// 在「取消」和确认按钮之间加一个默认样式的按钮。
+    pub(crate) fn secondary(
+        mut self,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.secondary = Some((label.into(), Rc::new(on_click)));
+        self
     }
 
     /// 结果框：宽 520px，只有一个默认样式的按钮，关掉框的方式都执行 `on_close`。
@@ -185,6 +198,16 @@ impl MessageDialog {
                     }),
             );
         }
+        if let Some((label, action)) = self.secondary.clone() {
+            footer = footer.child(
+                Button::new(SharedString::from(format!("{}-secondary", self.id)))
+                    .label(label)
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        action(window, cx);
+                    }),
+            );
+        }
         let ok_button = Button::new(SharedString::from(format!("{}-ok", self.id)))
             .label(self.ok_text.clone())
             .on_click({
@@ -212,9 +235,18 @@ impl MessageDialog {
             .overlay_closable(false)
             .keyboard(true)
             .close_button(false)
-            .on_ok(move |_, window, cx| {
-                ok(window, cx);
-                true
+            // 危险操作按 Enter 等于点「取消」，要执行得用鼠标点确认按钮（决策 48）。
+            .on_ok({
+                let danger = self.danger;
+                let cancel = self.on_cancel.clone();
+                move |_, window, cx| {
+                    if danger {
+                        cancel(window, cx);
+                    } else {
+                        ok(window, cx);
+                    }
+                    true
+                }
             })
             .on_cancel(move |_, window, cx| {
                 dismiss(window, cx);
@@ -1381,12 +1413,18 @@ impl Desktop {
                     if creating {
                         "创建并设置"
                     } else {
-                        "保存设置"
+                        "保存"
                     },
                     UiAction::EnvironmentSubmit,
                     // 新建时默认用户、密码和住宅代理都填了才能创建。
                     locked || (creating && self.create_missing(cx).is_some()),
                     cx,
+                )
+                // 置灰时悬停说明缺什么（决策 48）。
+                .when_some(
+                    disabled_reason(locked, None)
+                        .or_else(|| creating.then(|| self.create_missing(cx)).flatten()),
+                    |button, reason| button.tooltip(reason),
                 )
                 .icon(design_icon(
                     if creating { "check" } else { "save" },
@@ -1614,6 +1652,10 @@ impl Desktop {
         let location_available = base_path != "未读取" && !base_path.is_empty();
         let version = detail["version"].as_u64().unwrap_or_default();
         let refresh_name = name.clone();
+        // 这个环境在接管或需要恢复时，会被后台拒绝的操作提前置灰并说明原因（决策 48）。
+        let blocked = environment_change_blocked(self.phase_for(&id));
+        let change_tip = |action: &'static str| disabled_reason(locked, blocked).unwrap_or(action);
+        let change_disabled = locked || blocked.is_some();
         let components = [
             environment_facts::zsh(features),
             environment_facts::chrome(features),
@@ -1712,10 +1754,10 @@ impl Desktop {
                         Button::new("environment-timezone-edit")
                             .icon(design_icon("edit", 15., MUTED))
                             .accessibility_label("修改时区")
-                            .tooltip("修改时区")
+                            .tooltip(change_tip("修改时区"))
                             .ghost()
                             .compact()
-                            .disabled(locked)
+                            .disabled(change_disabled)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_timezone_dialog(window, cx);
                             })),
@@ -1815,10 +1857,10 @@ impl Desktop {
                                 Button::new("environment-detail-edit")
                                     .label("编辑")
                                     .accessibility_label("编辑环境")
-                                    .tooltip("编辑环境")
+                                    .tooltip(change_tip("编辑环境"))
                                     .small()
                                     .ghost()
-                                    .disabled(locked)
+                                    .disabled(change_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.environment_edit(edit_name.clone(), window, cx)
                                     })),
@@ -1827,10 +1869,10 @@ impl Desktop {
                                 Button::new("environment-detail-backup")
                                     .label("备份")
                                     .accessibility_label("备份环境")
-                                    .tooltip("备份环境")
+                                    .tooltip(change_tip("备份环境"))
                                     .small()
                                     .ghost()
-                                    .disabled(locked)
+                                    .disabled(change_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.environment_backup(backup_name.clone(), window, cx)
                                     })),
@@ -1839,10 +1881,10 @@ impl Desktop {
                                 Button::new("environment-detail-delete")
                                     .label("删除")
                                     .accessibility_label("删除环境")
-                                    .tooltip("删除环境")
+                                    .tooltip(change_tip("删除环境"))
                                     .small()
                                     .ghost()
-                                    .disabled(locked)
+                                    .disabled(change_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.environment_delete(delete_name.clone(), window, cx)
                                     })),
@@ -1964,6 +2006,9 @@ impl Desktop {
             .label(label)
             .small()
             .disabled(locked)
+            .when(locked, |button| {
+                button.tooltip(self.controls_locked_reason())
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 match action.clone() {
@@ -2090,17 +2135,8 @@ impl Desktop {
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .children(self.unsaved_badge(SaveScope::Environment))
-                    .child(
-                        self.button(
-                            "environment-residential-save",
-                            SaveScope::Environment.action(),
-                            UiAction::Save(SaveScope::Environment),
-                            locked || self.profile_path.is_none(),
-                            cx,
-                        )
-                        .primary(),
-                    ),
+                    // 住宅代理和组件一起由底部的「保存」保存（决策 47）。
+                    .children(self.unsaved_badge(SaveScope::Environment)),
             );
         }
         section
@@ -2227,6 +2263,13 @@ impl Desktop {
                 .child(pair("服务器", server))
                 .child(pair("用户名", text_or_dash("username")))
                 .child(pair("密码", text_or_dash("password")))
+                // 入口端口由程序分配，只读显示，排查端口被占用时用得上（决策 47）。
+                .child(pair(
+                    "入口端口",
+                    self.selected_row()
+                        .and_then(|row| row["ingress_port"].as_u64())
+                        .map_or_else(|| "—".to_owned(), |port| port.to_string()),
+                ))
         } else {
             div()
                 .text_sm()
@@ -2444,7 +2487,10 @@ impl Desktop {
                 )
                 .icon(design_icon("plus", 15., SURFACE))
                 .small()
-                .primary(),
+                .primary()
+                .when(controls_locked, |button| {
+                    button.tooltip(self.controls_locked_reason())
+                }),
             )
             .child(
                 self.button(
@@ -2456,7 +2502,10 @@ impl Desktop {
                 )
                 .icon(design_icon("refresh", 15., MUTED))
                 .outline()
-                .small(),
+                .small()
+                .when(controls_locked, |button| {
+                    button.tooltip(self.controls_locked_reason())
+                }),
             );
         // 左右两栏中间只隔着拖动条，挨在一起，所以两栏都不要圆角。
         let left = div()
@@ -2869,6 +2918,18 @@ impl Desktop {
                                     UiAction::WslUpdate,
                                     self.locked() || !self.idle() || unavailable,
                                     cx,
+                                )
+                                .when_some(
+                                    disabled_reason(self.locked(), None).or_else(|| {
+                                        if !self.idle() {
+                                            Some("有环境在接管或需要恢复时不能升级：升级会重启 WSL")
+                                        } else if unavailable {
+                                            Some("没有找到 wsl.exe，无法升级")
+                                        } else {
+                                            None
+                                        }
+                                    }),
+                                    |button, reason| button.tooltip(reason),
                                 )
                                 .primary()
                                 .icon(design_icon("play", 15., SURFACE)),
@@ -3468,5 +3529,30 @@ impl Render for Desktop {
                     ),
             )
             .child(self.status_bar(cx))
+    }
+}
+
+/// 环境在接管或需要恢复时，改它的设置、备份、删除都会被后台拒绝；返回置灰的原因（决策 48）。
+pub(crate) fn environment_change_blocked(phase: &str) -> Option<&'static str> {
+    match phase {
+        "idle" => None,
+        "unknown" => Some("后台状态未确认，先重新连接后台"),
+        _ => Some("先停止这个环境的接管"),
+    }
+}
+
+/// 按钮置灰的原因：有操作在进行时先说这个，否则是 `blocked`。都没有时为 `None`。
+pub(crate) fn disabled_reason(locked: bool, blocked: Option<&'static str>) -> Option<&'static str> {
+    if locked {
+        Some("有操作在进行或等待确认，完成后再试")
+    } else {
+        blocked
+    }
+}
+
+impl Desktop {
+    /// 环境页的按钮置灰的原因：有操作在进行，或右侧的表单还开着（决策 48）。
+    fn controls_locked_reason(&self) -> &'static str {
+        disabled_reason(self.locked(), None).unwrap_or("先保存或取消右侧的表单")
     }
 }

@@ -475,13 +475,17 @@ impl Desktop {
         let kernel_prompt = confirmation.kind == Kind::PrepareKernel;
         let nft_prompt = confirmation.kind == Kind::InstallNftables;
         let (title, ok_text) = if kernel_prompt {
-            ("准备内核环境", "加载并继续")
+            ("准备内核环境".to_owned(), "加载并继续")
         } else if nft_prompt {
-            ("安装 nftables", "安装并继续")
+            ("安装 nftables".to_owned(), "安装并继续")
         } else if confirmation.exit {
-            ("退出 WSL Proxy", "停止接管并退出")
+            ("退出 WSL Proxy".to_owned(), "停止接管并退出")
         } else {
-            ("确认保护操作", "确认并执行")
+            // 标题写具体动作和环境名，按钮写动作本身（决策 48）。
+            let name = confirmation.request["target"]
+                .as_str()
+                .map(|target| self.environment_display_name(target));
+            confirmation_wording(confirmation.kind, name, confirmation.queue.len())
         };
         let ok_view = cx.entity().clone();
         let cancel_view = ok_view.clone();
@@ -679,6 +683,25 @@ impl Desktop {
                 });
             }
         }
+        cx.notify();
+    }
+
+    /// 托盘或状态岛上原地确认过的停止全部：不弹确认框，直接按顺序停（决策 48）。
+    /// 主窗口这时多半藏着，停不了的原因用警告提醒说，状态岛和右上角都看得到。
+    pub(crate) fn stop_all_now(&mut self, cx: &mut Context<Self>) {
+        let message = if self.locked() {
+            "有操作在进行或等待确认，没有停止接管；完成后再试。"
+        } else if let Some(confirmation) = self.stop_all_confirmation(false) {
+            self.confirmation = Some(confirmation);
+            self.confirm(cx);
+            return;
+        } else {
+            "当前没有正在接管的环境。"
+        };
+        self.reminder = Some(super::state::Reminder {
+            message: message.to_owned(),
+            warning: true,
+        });
         cx.notify();
     }
 
@@ -1183,6 +1206,7 @@ impl Desktop {
             SaveScope::Environment => match self.environment_request(cx) {
                 Ok(request) => request,
                 Err(error) => {
+                    self.pending_edit = None;
                     self.save_notice = Some(Err(super::backend::humanize_error(&error)));
                     cx.notify();
                     return;
@@ -1370,8 +1394,12 @@ impl Desktop {
             return;
         }
         if self.environment_editor.is_some() {
-            self.fail("请先取消或保存当前环境表单。", cx);
-            return;
+            // 表单开着时换环境：没改过就直接关掉表单；改过住宅代理先问（决策 47）。
+            if self.unsaved.contains(SaveScope::Environment) {
+                self.prompt_leave_editor(name, window, cx);
+                return;
+            }
+            self.environment_cancel(window, cx);
         }
         self.environment_selected = Some(name.clone());
         self.select_environment(Some(&name), window, cx);
@@ -1386,6 +1414,39 @@ impl Desktop {
             json!({"command":"environment_view","name":name}),
             cx,
         );
+    }
+
+    /// 编辑表单里住宅代理有没保存的修改时换环境：「保存 / 丢弃 / 取消」三选一（决策 47）。
+    /// 保存后留在表单里，存好了再点别的环境；丢弃则关掉表单、打开点的那个环境。
+    fn prompt_leave_editor(&mut self, next: String, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self
+            .environment_edit_target
+            .as_deref()
+            .map(|target| self.environment_display_name(target))
+            .unwrap_or_else(|| "这个环境".to_owned());
+        let save_view = cx.entity().clone();
+        let discard_view = save_view.clone();
+        let spec = MessageDialog::confirm(
+            "environment-leave",
+            format!("{current} 的住宅代理还没保存"),
+            "保存",
+            move |window, cx| {
+                save_view.update(cx, |this, cx| this.environment_submit(window, cx));
+            },
+        )
+        .secondary("丢弃修改", move |window, cx| {
+            let next = next.clone();
+            discard_view.update(cx, |this, cx| {
+                this.environment_cancel(window, cx);
+                this.environment_view(next, window, cx);
+            });
+        });
+        let message = format!(
+            "{current} 的住宅代理改了还没保存。保存后再点别的环境；丢弃修改则直接打开点的那个环境。"
+        );
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(dialog, div().text_sm().child(message.clone()))
+        });
     }
 
     /// 环境页换到另一个环境（`None` 表示不看任何环境）：住宅代理和入口端口输入框换成它
@@ -1613,7 +1674,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn environment_submit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn environment_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.locked() {
             return;
         }
@@ -1681,16 +1742,8 @@ impl Desktop {
                     .environment_edit_target
                     .clone()
                     .unwrap_or_else(|| name.clone());
-                (
-                    Kind::EnvironmentEdit,
-                    json!({
-                        "command":"environment_edit",
-                        "name":target,
-                        "install_zsh":self.environment_zsh,
-                        "install_chrome":self.environment_chrome,
-                        "install_chinese":self.environment_chinese
-                    }),
-                )
+                self.submit_environment_edit(target, window, cx);
+                return;
             }
         };
         self.environment_timezone_only = false;
@@ -1804,18 +1857,109 @@ impl Desktop {
         // 注销发行版并删除其中全部文件，不可恢复：用危险样式。
         .danger()
         .on_cancel(move |_, cx| cancel_view.update(cx, |_this, cx| cx.notify()));
-        let message = format!("将注销 WSL 环境 {name}，环境内的文件和配置都会被删除。");
+        let message = format!(
+            "将注销 WSL 环境 {name}，环境内的文件和配置都会被删除，无法恢复；需要保留的话先备份。"
+        );
         window.open_dialog(cx, move |dialog, _, _| {
             spec.render(dialog, div().text_sm().child(message.clone()))
         });
     }
 
-    pub(crate) fn environment_cancel(&mut self, cx: &mut Context<Self>) {
+    /// 取消编辑：住宅代理输入框还原成已保存的值，免得没保存的修改留着挡住启动（决策 47）。
+    pub(crate) fn environment_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.environment_editor = None;
         self.environment_edit_target = None;
+        self.pending_edit = None;
+        self.load_environment_fields(window, cx);
+        self.unsaved = self.draft_unsaved(cx);
         self.error = false;
         self.notice = "已取消编辑。".into();
         cx.notify();
+    }
+
+    /// 编辑表单的「保存」：住宅代理和组件一起保存（决策 47）。只改了住宅代理时只存它，
+    /// 不重装、不重启；要重装组件（会开启 systemd 并重启发行版）时先确认，确认后
+    /// 先存住宅代理，存好再重装。
+    fn submit_environment_edit(
+        &mut self,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let residential_changed = self.unsaved.contains(SaveScope::Environment);
+        let edit_request = json!({
+            "command":"environment_edit",
+            "name":target.clone(),
+            "install_zsh":self.environment_zsh,
+            "install_chrome":self.environment_chrome,
+            "install_chinese":self.environment_chinese
+        });
+        if !self.edit_needs_reinstall() {
+            if residential_changed {
+                self.pending_edit = Some(None);
+                self.save(SaveScope::Environment, cx);
+            } else {
+                self.environment_editor = None;
+                self.environment_edit_target = None;
+                self.error = false;
+                self.notice = "没有需要保存的修改。".into();
+                cx.notify();
+            }
+            return;
+        }
+        let name = self.environment_display_name(&target);
+        let message = if residential_changed {
+            format!(
+                "将先保存住宅代理，再按当前版本重装勾选的组件、开启 systemd 并重启 {name}，它里面运行的程序都会退出。"
+            )
+        } else {
+            format!(
+                "将按当前版本重装勾选的组件、开启 systemd 并重启 {name}，它里面运行的程序都会退出。"
+            )
+        };
+        let view = cx.entity().clone();
+        let spec = MessageDialog::confirm(
+            "environment-edit",
+            format!("重装 {name} 的组件并重启？"),
+            "重装并重启",
+            move |_, cx| {
+                let request = edit_request.clone();
+                view.update(cx, |this, cx| {
+                    if residential_changed {
+                        this.pending_edit = Some(Some(request));
+                        this.save(SaveScope::Environment, cx);
+                    } else {
+                        this.environment_timezone_only = false;
+                        this.environment_started = Some(std::time::Instant::now());
+                        this.send(Kind::EnvironmentEdit, request, cx);
+                    }
+                });
+            },
+        );
+        window.open_dialog(cx, move |dialog, _, _| {
+            spec.render(dialog, div().text_sm().child(message.clone()))
+        });
+    }
+
+    /// 保存编辑表单要不要重装组件：勾选的组件有没装好的，或者 systemd 没在运行。
+    /// 没读到环境详情时按要重装算。
+    fn edit_needs_reinstall(&self) -> bool {
+        use super::environment_facts::{ComponentState, Systemd, chinese, chrome, systemd, zsh};
+        let Some(features) = self
+            .environment_detail
+            .as_ref()
+            .map(|detail| &detail["features"])
+        else {
+            return true;
+        };
+        [
+            (self.environment_zsh, zsh(features)),
+            (self.environment_chrome, chrome(features)),
+            (self.environment_chinese, chinese(features)),
+        ]
+        .into_iter()
+        .any(|(wanted, component)| wanted && component.state != ComponentState::Ready)
+            || systemd(features) != Systemd::Running
     }
 
     pub(crate) fn environment_pick_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1874,4 +2018,52 @@ pub(crate) fn record_scope(distro_id: &str) -> String {
         .trim_start_matches('{')
         .trim_end_matches('}')
         .to_ascii_lowercase()
+}
+
+/// 确认框的标题和确认按钮：标题写要做什么、对哪个环境，按钮写动作本身（决策 48）。
+/// `more` 是「停止全部」时这一个之后还要停的环境数。
+fn confirmation_wording(kind: Kind, name: Option<String>, more: usize) -> (String, &'static str) {
+    let name = name.unwrap_or_else(|| "这个环境".to_owned());
+    match kind {
+        Kind::Start => (format!("启动 {name} 的接管？"), "启动接管"),
+        Kind::Stop if more > 0 => (
+            format!("停止全部 {} 个环境的接管并恢复直连？", more + 1),
+            "全部停止并恢复直连",
+        ),
+        Kind::Stop => (format!("停止 {name} 的接管并恢复直连？"), "停止并恢复直连"),
+        Kind::Abandon => (format!("放弃 {name} 的接管记录？"), "放弃记录"),
+        Kind::ResetDnsAliases => ("重置 DNS 别名？".to_owned(), "重置"),
+        _ => ("确认操作？".to_owned(), "确认"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, confirmation_wording};
+
+    #[test]
+    fn confirmations_name_the_action_and_the_environment() {
+        assert_eq!(
+            confirmation_wording(Kind::Stop, Some("Test-Alpha".into()), 0),
+            (
+                "停止 Test-Alpha 的接管并恢复直连？".to_owned(),
+                "停止并恢复直连"
+            )
+        );
+        assert_eq!(
+            confirmation_wording(Kind::Stop, Some("Test-Alpha".into()), 2),
+            (
+                "停止全部 3 个环境的接管并恢复直连？".to_owned(),
+                "全部停止并恢复直连"
+            )
+        );
+        assert_eq!(
+            confirmation_wording(Kind::Start, Some("Test-Alpha".into()), 0).1,
+            "启动接管"
+        );
+        assert_eq!(
+            confirmation_wording(Kind::Abandon, None, 0).0,
+            "放弃 这个环境 的接管记录？"
+        );
+    }
 }

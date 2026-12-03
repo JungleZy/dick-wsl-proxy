@@ -175,6 +175,9 @@ pub(crate) enum Command {
     Environments,
     Recover,
     Stop,
+    /// 托盘或状态岛上已经原地确认过的「停止全部接管」：界面直接执行，不再弹确认框，
+    /// 也不叫出主窗口（决策 48）。不出现在菜单里。
+    StopNow,
     Abandon,
     Probe,
     Connections,
@@ -185,12 +188,13 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Open,
         Self::Reconnect,
         Self::Environments,
         Self::Recover,
         Self::Stop,
+        Self::StopNow,
         Self::Abandon,
         Self::Probe,
         Self::Connections,
@@ -225,7 +229,7 @@ impl Command {
             Self::Reconnect => "重新连接后台",
             Self::Environments => "打开环境页",
             Self::Recover | Self::RecoverOne(_) => "去恢复接管",
-            Self::Stop => "停止全部接管",
+            Self::Stop | Self::StopNow => "停止全部接管",
             Self::Abandon => "放弃本次记录",
             Self::Probe => "检测公网出口",
             Self::Connections => "查看连接记录",

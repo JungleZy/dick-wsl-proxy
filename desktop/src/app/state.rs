@@ -78,6 +78,9 @@ pub(crate) struct Desktop {
     /// 正在进行（或刚结束）的修改类操作针对哪个环境，显示名；不针对某个环境的操作
     /// 为空。进度、成功和失败的提示都以它开头，多个环境时才分得清是哪个。
     pub(crate) operation_target: Option<String>,
+    /// 编辑表单的「保存」先存住宅代理时，存好之后还要做什么（决策 47）：
+    /// `Some(request)` 是接着发的重装组件请求，`None` 表示存好就关表单。
+    pub(crate) pending_edit: Option<Option<Value>>,
     pub(crate) profile: Value,
     /// 配置库里各环境的住宅代理和入口端口（决策 40），每项带 `distro_id`、`revision`、
     /// `residential`、`ingress_port`。
