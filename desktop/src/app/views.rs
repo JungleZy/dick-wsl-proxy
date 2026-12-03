@@ -2506,7 +2506,8 @@ impl Desktop {
                     button.tooltip(self.controls_locked_reason())
                 }),
             );
-        // 左右两栏中间只隔着拖动条，挨在一起，所以两栏都不要圆角。
+        // 左右两栏合成一个外框：左栏左边两个角、右栏右边两个角是卡片圆角；
+        // 中间只隔着拖动条，挨着它的一侧保持直角，两栏才接得齐。
         let left = div()
             .flex()
             .flex_col()
@@ -2515,6 +2516,8 @@ impl Desktop {
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(RULE))
+            .rounded_tl(px(RADIUS_CARD))
+            .rounded_bl(px(RADIUS_CARD))
             .child(
                 div()
                     .flex()
@@ -2557,7 +2560,12 @@ impl Desktop {
             .gap_3()
             .flex_1()
             .min_w_0()
-            .child(right_main.rounded_none());
+            .child(
+                right_main
+                    .rounded_none()
+                    .rounded_tr(px(RADIUS_CARD))
+                    .rounded_br(px(RADIUS_CARD)),
+            );
         // 窗口固定 980 宽，左右两栏总放得下，不需要窄窗口的上下堆叠。
         let columns = div().flex_1().h_full().min_h_0().child(
             h_resizable("environment-panels")
@@ -3377,6 +3385,9 @@ impl Desktop {
                 .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(RULE))
+                // 外框是卡片圆角；裁掉超出的部分，左侧分区栏的底色才不会盖住圆角。
+                .rounded(px(RADIUS_CARD))
+                .overflow_hidden()
                 .child(settings),
         )
     }
