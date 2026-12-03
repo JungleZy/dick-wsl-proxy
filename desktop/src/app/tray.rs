@@ -46,7 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
-pub(crate) use model::{Command, Look, Primary, Snapshot};
+pub(crate) use model::{Command, EnvironmentAction, Look, Primary, Snapshot, TrayEnvironment};
 
 use self::icon::{Line, SWEEP_FRAMES, Shine};
 use self::model::Entry;
@@ -447,11 +447,16 @@ fn show_menu(hwnd: HWND) {
             if submenu.is_null() {
                 continue;
             }
-            for (command, text) in items {
+            for (command, text, enabled) in items {
                 let text = wide(&text.replace('&', "&&"));
+                let flags = if *enabled {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
                 // SAFETY: `submenu` is live; the label is NUL-terminated and kept
                 // in `labels` until the menu is destroyed.
-                unsafe { AppendMenuW(submenu, MF_STRING, command.id(), text.as_ptr()) };
+                unsafe { AppendMenuW(submenu, flags, command.id(), text.as_ptr()) };
                 labels.push(text);
             }
             let text = wide(label);
@@ -533,6 +538,14 @@ fn show_menu(hwnd: HWND) {
                 request_action(Command::StopNow);
             }
         }
+        // 停止某一个环境（或恢复直连）同样原地确认（决策 51）。
+        Some(Command::StopOne(index)) => {
+            if let Some(name) = environment_target(index)
+                && confirm_stop_one(hwnd, &name)
+            {
+                request_action(Command::StopOne(index));
+            }
+        }
         // 其余命令要在窗口里确认或显示结果。退出也不直接关窗：
         // 后台要先停止接管、关闭，界面确认后才真正退出。
         Some(command) => {
@@ -540,6 +553,33 @@ fn show_menu(hwnd: HWND) {
             request_action(command);
         }
     }
+}
+
+/// 「启动或停止接管」二级菜单里第 `index` 项是哪个环境：按画菜单时的那份快照算。
+pub(crate) fn environment_target(index: usize) -> Option<String> {
+    snapshot()
+        .environments
+        .get(index)
+        .map(|environment| environment.name.clone())
+}
+
+/// 托盘里停止某一个环境的原地确认：系统消息框，默认按钮是「否」。
+fn confirm_stop_one(hwnd: HWND, name: &str) -> bool {
+    let text = wide(&format!(
+        "将停止 {name} 的接管并恢复直连，随后关闭这个环境，它里面运行的程序都会退出；别的环境的接管不受影响。\n\n要停止吗？"
+    ));
+    let caption = wide(&format!("停止 {name} 的接管"));
+    // SAFETY: both strings are NUL-terminated and outlive the call; `hwnd` is
+    // the tray window owned by this thread.
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd,
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
 }
 
 /// 托盘「停止全部接管」的原地确认：系统消息框，默认按钮是「否」。

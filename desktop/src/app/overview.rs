@@ -151,6 +151,19 @@ impl Desktop {
                 .iter()
                 .filter(|session| session["phase"] == "forwarding_managed")
                 .count(),
+            // 托盘「启动或停止接管」二级菜单：每个 WSL 2 环境一项（决策 51）。
+            environments: self
+                .distributions
+                .iter()
+                .filter(|distro| distro["version"].as_u64() == Some(2))
+                .filter_map(|distro| {
+                    let id = distro["id"].as_str()?;
+                    Some(super::tray::TrayEnvironment {
+                        name: distro["name"].as_str().unwrap_or(id).to_owned(),
+                        action: super::tray::EnvironmentAction::of_phase(self.phase_for(id)),
+                    })
+                })
+                .collect(),
         }
     }
 

@@ -595,18 +595,32 @@ impl Desktop {
         if self.locked() {
             return;
         }
-        let scope = record_scope(&target);
+        match self.single_confirmation(kind, &target) {
+            Ok(Some(confirmation)) => {
+                self.confirmation = Some(confirmation);
+                self.open_confirmation_dialog(window, cx);
+            }
+            Ok(None) => return,
+            Err(message) => self.fail(message, cx),
+        }
+        cx.notify();
+    }
+
+    /// 停止或放弃某一个环境要确认的内容。后台状态没确认时返回原因；
+    /// 别的操作不在这里确认，返回 `None`。
+    fn single_confirmation(
+        &self,
+        kind: Kind,
+        target: &str,
+    ) -> Result<Option<Confirmation>, &'static str> {
+        let scope = record_scope(target);
         let Some(generation) = self.generation_for(&scope) else {
-            self.fail(
-                "后台状态未确认，请先点底部状态栏最左边的后台图标重新连接。",
-                cx,
-            );
-            return;
+            return Err("后台状态未确认，请先点底部状态栏最左边的后台图标重新连接。");
         };
         let name = self
             .session_for(&scope)
             .map(Self::session_name)
-            .unwrap_or_else(|| self.environment_display_name(&target));
+            .unwrap_or_else(|| self.environment_display_name(target));
         let (request, message) = match kind {
             Kind::Abandon => (
                 json!({"command":"abandon","confirm":true,"expected_generation":generation,"target":scope}),
@@ -620,17 +634,40 @@ impl Desktop {
                     "将停止 {name} 的接管并恢复直连，随后关闭这个环境，它里面运行的程序都会退出；别的环境的接管不受影响。"
                 ),
             ),
-            _ => return,
+            _ => return Ok(None),
         };
-        self.confirmation = Some(Confirmation {
+        Ok(Some(Confirmation {
             kind,
             generation,
             request,
             message,
             exit: false,
             queue: Vec::new(),
+        }))
+    }
+
+    /// 托盘里原地确认过的停止某一个环境：不弹确认框，直接停（决策 51）。
+    /// 主窗口这时多半藏着，停不了的原因用警告提醒说。
+    pub(crate) fn stop_one_now(&mut self, distro_id: String, cx: &mut Context<Self>) {
+        let message = if self.locked() {
+            "有操作在进行或等待确认，没有停止接管；完成后再试。"
+        } else if self.phase_for(&distro_id) == "idle" {
+            "这个环境已经没有在接管。"
+        } else {
+            match self.single_confirmation(Kind::Stop, &distro_id) {
+                Ok(Some(confirmation)) => {
+                    self.confirmation = Some(confirmation);
+                    self.confirm(cx);
+                    return;
+                }
+                Ok(None) => return,
+                Err(message) => message,
+            }
+        };
+        self.reminder = Some(super::state::Reminder {
+            message: message.to_owned(),
+            warning: true,
         });
-        self.open_confirmation_dialog(window, cx);
         cx.notify();
     }
 

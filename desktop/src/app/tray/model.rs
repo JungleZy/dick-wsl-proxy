@@ -128,6 +128,49 @@ pub(crate) struct Snapshot {
     /// 完整接管中、能检测公网出口的环境有几个。有一个就能检测（不管别的环境是不是
     /// 需要恢复）；多于一个时去连接页按环境选（审查第 8 条）。
     pub(crate) probe_targets: usize,
+    /// 可以接管的每个环境（WSL 2）和它现在能做的事，给「启动或停止接管」二级菜单
+    /// （决策 51）。
+    pub(crate) environments: Vec<TrayEnvironment>,
+}
+
+/// 二级菜单里的一个环境。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrayEnvironment {
+    pub(crate) name: String,
+    pub(crate) action: EnvironmentAction,
+}
+
+/// 一个环境在托盘里能做的事，跟着它的阶段走。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnvironmentAction {
+    /// 空闲：启动接管。要在主窗口里预检、确认，所以会叫出主窗口。
+    Start,
+    /// 接管中：停止接管并恢复直连，在托盘里原地确认。
+    Stop,
+    /// 需要恢复：恢复直连（也是停止），同样原地确认。
+    Recover,
+    /// 后台状态未确认：什么都不能做。
+    Unknown,
+}
+
+impl EnvironmentAction {
+    pub(crate) fn of_phase(phase: &str) -> Self {
+        match phase {
+            "idle" => Self::Start,
+            "recovery_required" => Self::Recover,
+            phase if phase.starts_with("forwarding") => Self::Stop,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Start => "启动接管",
+            Self::Stop => "停止接管",
+            Self::Recover => "恢复直连",
+            Self::Unknown => "状态未确认",
+        }
+    }
 }
 
 impl Snapshot {
@@ -143,6 +186,7 @@ impl Snapshot {
         recovering: Vec::new(),
         reason: None,
         probe_targets: 0,
+        environments: Vec::new(),
     };
 
     /// 一行状态，例如「接管中 · Ubuntu-24.04」。
@@ -174,6 +218,10 @@ impl Snapshot {
 pub(crate) enum Command {
     /// 「去恢复接管」二级菜单里的一项：[`Snapshot::recovering`] 里第几个环境。
     RecoverOne(usize),
+    /// 「启动或停止接管」二级菜单里的一项：[`Snapshot::environments`] 里第几个环境。
+    /// 启动叫出主窗口去预检、确认；停止（和恢复直连）在托盘里原地确认过才发出。
+    StartOne(usize),
+    StopOne(usize),
     Open,
     Reconnect,
     Environments,
@@ -209,8 +257,11 @@ impl Command {
     ];
 
     pub(crate) fn id(self) -> usize {
-        if let Self::RecoverOne(index) = self {
-            return RECOVER_ONE_BASE + index;
+        match self {
+            Self::RecoverOne(index) => return RECOVER_ONE_BASE + index,
+            Self::StartOne(index) => return START_ONE_BASE + index,
+            Self::StopOne(index) => return STOP_ONE_BASE + index,
+            _ => {}
         }
         Self::ALL
             .iter()
@@ -219,6 +270,12 @@ impl Command {
     }
 
     pub(crate) fn from_id(id: usize) -> Option<Self> {
+        if let Some(index) = id.checked_sub(STOP_ONE_BASE) {
+            return Some(Self::StopOne(index));
+        }
+        if let Some(index) = id.checked_sub(START_ONE_BASE) {
+            return Some(Self::StartOne(index));
+        }
         if let Some(index) = id.checked_sub(RECOVER_ONE_BASE) {
             return Some(Self::RecoverOne(index));
         }
@@ -233,6 +290,8 @@ impl Command {
             Self::Reconnect => "重新连接后台",
             Self::Environments => "打开环境页",
             Self::Recover | Self::RecoverOne(_) => "去恢复接管",
+            Self::StartOne(_) => "启动接管",
+            Self::StopOne(_) => "停止接管",
             Self::Stop | Self::StopNow => "停止全部接管",
             Self::Abandon => "放弃记录",
             Self::Probe => "检测公网出口",
@@ -245,16 +304,20 @@ impl Command {
     }
 }
 
-/// 二级菜单里各环境那几项的编号从这里开始，和固定命令的编号分开。
+/// 二级菜单里各环境那几项的编号从这里开始，和固定命令的编号分开；每段留 100 个。
 const RECOVER_ONE_BASE: usize = 100;
+const START_ONE_BASE: usize = 200;
+const STOP_ONE_BASE: usize = 300;
+/// 「启动或停止接管」二级菜单最多列几个环境，编号不越段。
+const ENVIRONMENT_ITEMS: usize = 99;
 
 /// 菜单的一行。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
-    /// 二级菜单：标题和里面的各项（命令，文字）。
+    /// 二级菜单：标题和里面的各项（命令，文字，能不能点）。
     Submenu {
         label: String,
-        items: Vec<(Command, String)>,
+        items: Vec<(Command, String, bool)>,
     },
     /// 只显示、不能点的说明文字。
     Text(String),
@@ -304,7 +367,7 @@ pub(crate) fn menu(snapshot: &Snapshot) -> Vec<Entry> {
                 .recovering
                 .iter()
                 .enumerate()
-                .map(|(index, name)| (Command::RecoverOne(index), name.clone()))
+                .map(|(index, name)| (Command::RecoverOne(index), name.clone(), true))
                 .collect(),
         });
     } else {
@@ -316,6 +379,28 @@ pub(crate) fn menu(snapshot: &Snapshot) -> Vec<Entry> {
     // 去恢复或放弃排在前面时，还有别的环境在接管：「停止全部接管」降为下一项。
     if matches!(snapshot.primary, Primary::Recover | Primary::Abandon) && snapshot.owned > 1 {
         entries.push(item(Command::Stop, idle_ui));
+    }
+    // 按环境启动或停止接管（决策 51）：每个环境一项，写它现在能做的事。
+    // 界面忙时都置灰：启动和停止都会发请求。
+    if !snapshot.environments.is_empty() {
+        entries.push(Entry::Submenu {
+            label: "启动或停止接管".to_owned(),
+            items: snapshot
+                .environments
+                .iter()
+                .take(ENVIRONMENT_ITEMS)
+                .enumerate()
+                .map(|(index, environment)| {
+                    let command = match environment.action {
+                        EnvironmentAction::Start => Command::StartOne(index),
+                        _ => Command::StopOne(index),
+                    };
+                    let enabled = idle_ui && environment.action != EnvironmentAction::Unknown;
+                    let label = format!("{}：{}", environment.name, environment.action.label());
+                    (command, label, enabled)
+                })
+                .collect(),
+        });
     }
     entries.extend([
         Entry::Item {
@@ -542,8 +627,8 @@ mod tests {
             Some((
                 "去恢复接管（2 个）".to_owned(),
                 vec![
-                    (Command::RecoverOne(0), "Test-Alpha".to_owned()),
-                    (Command::RecoverOne(1), "Test-Beta".to_owned()),
+                    (Command::RecoverOne(0), "Test-Alpha".to_owned(), true),
+                    (Command::RecoverOne(1), "Test-Beta".to_owned(), true),
                 ]
             ))
         );
@@ -563,12 +648,65 @@ mod tests {
     }
 
     #[test]
-    fn recover_one_ids_stay_apart_from_the_fixed_commands() {
-        for index in [0, 1, 7] {
-            let command = Command::RecoverOne(index);
-            assert!(command.id() > Command::ALL.len());
-            assert_eq!(Command::from_id(command.id()), Some(command));
+    fn per_environment_ids_stay_apart_from_each_other_and_the_fixed_commands() {
+        for index in [0, 1, 7, 98] {
+            for command in [
+                Command::RecoverOne(index),
+                Command::StartOne(index),
+                Command::StopOne(index),
+            ] {
+                assert!(command.id() > Command::ALL.len());
+                assert_eq!(Command::from_id(command.id()), Some(command));
+            }
         }
+    }
+
+    #[test]
+    fn each_environment_can_be_started_or_stopped_from_the_tray() {
+        let environment = |name: &str, phase: &str| TrayEnvironment {
+            name: name.into(),
+            action: EnvironmentAction::of_phase(phase),
+        };
+        let snapshot = Snapshot {
+            environments: vec![
+                environment("Test-Alpha", "idle"),
+                environment("Test-Beta", "forwarding_managed"),
+                environment("Test-Gamma", "recovery_required"),
+                environment("Test-Delta", "unknown"),
+            ],
+            ..snapshot(Look::Managed, Primary::Stop)
+        };
+        let items = |snapshot: &Snapshot| {
+            menu(snapshot).into_iter().find_map(|entry| match entry {
+                Entry::Submenu { label, items } if label == "启动或停止接管" => Some(items),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            items(&snapshot),
+            Some(vec![
+                (
+                    Command::StartOne(0),
+                    "Test-Alpha：启动接管".to_owned(),
+                    true
+                ),
+                (Command::StopOne(1), "Test-Beta：停止接管".to_owned(), true),
+                (Command::StopOne(2), "Test-Gamma：恢复直连".to_owned(), true),
+                (
+                    Command::StopOne(3),
+                    "Test-Delta：状态未确认".to_owned(),
+                    false
+                ),
+            ])
+        );
+        // 界面忙时都置灰。
+        let busy = Snapshot {
+            busy: Some("正在启动接管…".into()),
+            ..snapshot.clone()
+        };
+        assert!(items(&busy).unwrap().iter().all(|(_, _, enabled)| !enabled));
+        // 没有环境时不出现这个二级菜单。
+        assert_eq!(items(&Snapshot::INITIAL), None);
     }
 
     #[test]

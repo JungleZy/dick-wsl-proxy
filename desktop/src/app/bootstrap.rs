@@ -1738,6 +1738,30 @@ impl Desktop {
             }
             // 托盘或状态岛上已经确认过：直接停，主窗口不出来（决策 48）。
             Command::StopNow => self.stop_all_now(cx),
+            // 托盘「启动或停止接管」里点的那个环境（决策 51）。启动照常在主窗口里
+            // 预检、确认；停止已经在托盘里确认过，直接停。菜单画好后环境不见了就不做。
+            Command::StartOne(index) => {
+                match super::tray::environment_target(index).and_then(|name| self.distro_id(&name))
+                {
+                    Some(id) => {
+                        self.open_page(Page::Environment, cx);
+                        self.start_environment(id, cx);
+                    }
+                    None => self.open_page(Page::Environment, cx),
+                }
+            }
+            Command::StopOne(index) => {
+                match super::tray::environment_target(index).and_then(|name| self.distro_id(&name))
+                {
+                    Some(id) => self.stop_one_now(id, cx),
+                    None => {
+                        self.reminder = Some(Reminder {
+                            message: "托盘菜单里的那个环境已经不在列表里，没有停止。".into(),
+                            warning: true,
+                        });
+                    }
+                }
+            }
             Command::Abandon => {
                 self.page = Page::Overview;
                 if let Some(scope) = self.gone_scope() {
