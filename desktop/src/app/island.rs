@@ -1307,7 +1307,9 @@ fn slot(
 }
 
 /// 接管中沿岛的轮廓（不含贴着屏幕顶边的那条边）流动的两道光，从尾到头逐渐变亮。
-/// 画在轮廓往里 1px 处，压在主体的描边上，不会被窗口区域裁掉。
+/// 光就是静止描边那圈几何（主体的边框加两肩的细圆环）换个颜色重画，按
+/// [`model::flow_bands`] 切成一个物理像素长的细带逐条裁出来，每条带一个亮度：
+/// 边缘和静止描边一样逐像素抗锯齿，不用 gpui 的路径（只有 4 倍多重采样，圆角上出台阶）。
 fn flowing_light(shape: Shape, left: f32, phase: f32, palette: Palette) -> Canvas<()> {
     // 深色岛上光头偏白，浅色岛上用饱和的状态色，两种底色上都看得清。
     let head = if palette.bg == DARK.bg {
@@ -1318,13 +1320,20 @@ fn flowing_light(shape: Shape, left: f32, phase: f32, palette: Palette) -> Canva
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
+            let origin = bounds.origin;
             let points = model::light_path(shape, left);
-            for (piece, brightness) in model::flow(&points, phase) {
+            for band in model::flow_bands(&points, phase, window.scale_factor()) {
                 let color = Rgba {
-                    a: brightness,
+                    a: band.brightness,
                     ..rgb(head)
                 };
-                stroke(window, bounds.origin, &piece, model::OUTLINE + 0.5, color);
+                let mask = Bounds::new(
+                    point(origin.x + px(band.x), origin.y + px(band.y)),
+                    size(px(band.width), px(band.height)),
+                );
+                window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                    paint_outline(window, origin, shape, left, mask, color.into());
+                });
             }
         },
     )
@@ -1334,26 +1343,69 @@ fn flowing_light(shape: Shape, left: f32, phase: f32, palette: Palette) -> Canva
     .size_full()
 }
 
-fn stroke(
+/// 在当前裁剪框里画一遍静止描边的几何：主体左、右、底三边的边框（从肩下面开始），
+/// 加两肩的细圆环。和 [`Island::render`] 里的描边、[`shoulder_outline`] 同一套尺寸。
+/// 和 `mask` 不相交的部分不画。
+fn paint_outline(
     window: &mut Window,
     origin: Point<Pixels>,
-    points: &[(f32, f32)],
-    width: f32,
-    color: Rgba,
+    shape: Shape,
+    left: f32,
+    mask: Bounds<Pixels>,
+    color: Hsla,
 ) {
-    let mut points = points
-        .iter()
-        .map(|&(x, y)| point(origin.x + px(x), origin.y + px(y)));
-    let Some(first) = points.next() else {
-        return;
+    let f = model::FILLET;
+    let width = model::OUTLINE;
+    let at = |x: f32, y: f32, w: f32, h: f32| {
+        Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)))
     };
-    let mut builder = PathBuilder::stroke(px(width));
-    builder.move_to(first);
-    for next in points {
-        builder.line_to(next);
+    let body = at(left, f, shape.width, (shape.height - f).max(0.));
+    if body.intersects(&mask) {
+        window.with_content_mask(Some(ContentMask { bounds: body }), |window| {
+            let radius = px(shape.radius);
+            window.paint_quad(quad(
+                at(left, 0., shape.width, shape.height),
+                Corners {
+                    top_left: px(0.),
+                    top_right: px(0.),
+                    bottom_right: radius,
+                    bottom_left: radius,
+                },
+                transparent_black(),
+                Edges {
+                    top: px(0.),
+                    right: px(width),
+                    bottom: px(width),
+                    left: px(width),
+                },
+                color,
+                BorderStyle::default(),
+            ));
+        });
     }
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
+    // 两肩：和 `quarter_ring(edge, right, OUTLINE, 2., ..)` 一样的方框和圆环。
+    let spill = 2.;
+    let outer = f + width;
+    for (edge, right) in [(left, false), (left + shape.width, true)] {
+        let (square_left, center) = if right {
+            (edge - spill, f + spill)
+        } else {
+            (edge - f, 0.)
+        };
+        let square = at(square_left, 0., f + spill, f);
+        if !square.intersects(&mask) {
+            continue;
+        }
+        window.with_content_mask(Some(ContentMask { bounds: square }), |window| {
+            window.paint_quad(quad(
+                at(square_left + center - outer, f - outer, outer * 2., outer * 2.),
+                px(outer),
+                transparent_black(),
+                px(width),
+                color,
+                BorderStyle::default(),
+            ));
+        });
     }
 }
 

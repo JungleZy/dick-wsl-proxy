@@ -555,44 +555,32 @@ pub(crate) fn light_path(shape: Shape, left: f32) -> Vec<(f32, f32)> {
 pub(crate) const FLOW_PERIOD: Duration = Duration::from_millis(3200);
 /// 一道光（含渐隐的尾巴）占轮廓全长的比例。
 const FLOW_LENGTH: f32 = 0.3;
-/// 一道光切成几段，从尾到头逐段变亮。
-const FLOW_PIECES: usize = 12;
+/// 一道光里沿轮廓多远（物理像素）取一次样。小于一个像素，任何一个像素都不会漏掉。
+const FLOW_SAMPLE: f32 = 0.25;
+/// 光带横跨轮廓的宽度往两边各多留几个物理像素，描边边缘的抗锯齿像素都在带里。
+const FLOW_REACH: f32 = 3.;
 
-/// 折线上从起点量起 `from` 到 `to` 这一段（按长度），两端落在线段中间时插值。
-/// `cumulative[i]` 是第 `i` 个点离起点的长度。
-fn slice(points: &[(f32, f32)], cumulative: &[f32], from: f32, to: f32) -> Vec<(f32, f32)> {
-    let at = |length: f32| {
-        let i = cumulative
-            .partition_point(|&c| c < length)
-            .clamp(1, points.len() - 1);
-        let (a, b) = (points[i - 1], points[i]);
-        let span = cumulative[i] - cumulative[i - 1];
-        let t = if span > 0. {
-            ((length - cumulative[i - 1]) / span).clamp(0., 1.)
-        } else {
-            0.
-        };
-        (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
-    };
-    let mut piece = vec![at(from)];
-    piece.extend(
-        points
-            .iter()
-            .zip(cumulative)
-            .filter(|&(_, &c)| c > from && c < to)
-            .map(|(&point, _)| point),
-    );
-    piece.push(at(to));
-    piece
+/// 流动光切成的一条细带（逻辑像素）：沿轮廓方向只有一个物理像素长，横跨描边，
+/// 带着这一小段的亮度。把描边的几何裁到这条带里再上色，光的边缘就和静止描边一样
+/// 逐像素抗锯齿；gpui 画路径只有 4 倍多重采样，圆角上会出台阶。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Band {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) brightness: f32,
 }
 
-/// 流动光这一刻要画的几段折线和各自的亮度（0 到 1，越靠光头越亮）。
+/// 流动光这一刻的细带，亮度 0 到 1，越靠光头越亮。
 ///
 /// `points` 是岛的轮廓（不含顶边，从右肩沿右侧、底边绕到左肩），`phase` 是一圈里走到
-/// 哪了（0 到 1）。两道光相隔半圈，从右肩进来、绕过底边、从左肩出去；光头出了轮廓，
-/// 尾巴还会接着走完，所以任何时候边上都有光。
-pub(crate) fn flow(points: &[(f32, f32)], phase: f32) -> Vec<(Vec<(f32, f32)>, f32)> {
-    if points.len() < 2 {
+/// 哪了（0 到 1），`scale` 是显示缩放。两道光相隔半圈，从右肩进来、绕过底边、从左肩
+/// 出去；光头出了轮廓，尾巴还会接着走完，所以任何时候边上都有光。
+///
+/// 轮廓偏竖直的地方按物理像素行切，偏水平的地方按列切；相邻的带不重叠，亮度不会叠加。
+pub(crate) fn flow_bands(points: &[(f32, f32)], phase: f32, scale: f32) -> Vec<Band> {
+    if points.len() < 2 || scale <= 0. {
         return Vec::new();
     }
     let mut cumulative = Vec::with_capacity(points.len());
@@ -605,27 +593,77 @@ pub(crate) fn flow(points: &[(f32, f32)], phase: f32) -> Vec<(Vec<(f32, f32)>, f
     if total <= 0. {
         return Vec::new();
     }
+    // 离起点 `length` 处的点和那一段的走向。
+    let at = |length: f32| {
+        let i = cumulative
+            .partition_point(|&c| c < length)
+            .clamp(1, points.len() - 1);
+        let (a, b) = (points[i - 1], points[i]);
+        let span = cumulative[i] - cumulative[i - 1];
+        let t = if span > 0. {
+            ((length - cumulative[i - 1]) / span).clamp(0., 1.)
+        } else {
+            0.
+        };
+        (
+            (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t),
+            (b.0 - a.0, b.1 - a.1),
+        )
+    };
     let tail = total * FLOW_LENGTH;
-    let step = tail / FLOW_PIECES as f32;
-    let mut pieces = Vec::new();
+    let step = FLOW_SAMPLE / scale;
+    // 带的边界离像素边缘留一点余量：gpui 把裁剪框向外取整到物理像素，正好落在像素
+    // 边缘上时浮点误差会让它多出一个像素，和相邻的带重叠。
+    let edge = 0.02;
+    let mut bands: Vec<(bool, i32, i32, f32)> = Vec::new();
     for offset in [0., 0.5] {
         // 光头从起点前一个光长走到终点，走完正好一圈，接上下一圈不跳。
         let head = (phase + offset).fract() * (total + tail);
-        for k in 0..FLOW_PIECES {
-            let from = head - tail + k as f32 * step;
-            let to = from + step;
-            let (from, to) = (from.max(0.), to.min(total));
-            if to - from < 0.5 {
-                continue;
+        let start = head - tail;
+        let mut length = start.max(0.);
+        let first = bands.len();
+        while length <= head.min(total) {
+            let t = (length - start) / tail;
+            let brightness = t * t;
+            let ((x, y), (dx, dy)) = at(length);
+            let (x, y) = (x * scale, y * scale);
+            // 偏竖直按行切（沿 y），偏水平按列切（沿 x）。
+            let rows = dy.abs() >= dx.abs();
+            let (along, across) = if rows { (y, x) } else { (x, y) };
+            let (along, across) = (along.floor() as i32, across.floor() as i32);
+            match bands[first..].last_mut() {
+                Some(last) if last.0 == rows && last.1 == along => last.3 = last.3.max(brightness),
+                _ => bands.push((rows, along, across, brightness)),
             }
-            let brightness = (k + 1) as f32 / FLOW_PIECES as f32;
-            pieces.push((
-                slice(points, &cumulative, from, to),
-                brightness * brightness,
-            ));
+            length += step;
         }
     }
-    pieces
+    bands
+        .into_iter()
+        .filter(|band| band.3 > 0.005)
+        .map(|(rows, along, across, brightness)| {
+            let (a0, a1) = (
+                (along as f32 + edge) / scale,
+                (along as f32 + 1. - edge) / scale,
+            );
+            let (c0, c1) = (
+                (across as f32 - FLOW_REACH) / scale,
+                (across as f32 + 1. + FLOW_REACH) / scale,
+            );
+            let (x, y, width, height) = if rows {
+                (c0, a0, c1 - c0, a1 - a0)
+            } else {
+                (a0, c0, a1 - a0, c1 - c0)
+            };
+            Band {
+                x,
+                y,
+                width,
+                height,
+                brightness: brightness.min(1.),
+            }
+        })
+        .collect()
 }
 
 /// 一段临界阻尼弹簧：平滑减速，正好停在终点，不冲过头、不来回晃。`omega` 越大越快。
@@ -1320,23 +1358,38 @@ mod tests {
         assert!(points.iter().any(|&(x, y)| {
             (x - (left + shape.width - OUTLINE / 2.)).abs() < 1e-3 && (y - FILLET).abs() < 1e-3
         }));
-        for i in 0..=40 {
-            let pieces = flow(&points, i as f32 / 40.);
-            assert!(!pieces.is_empty(), "phase {i}/40 时边上没有光");
-            for (piece, brightness) in &pieces {
-                assert!(piece.len() >= 2);
-                assert!(*brightness > 0. && *brightness <= 1.);
-                for &(x, y) in piece {
-                    assert!(x >= 0. && x <= WINDOW.0 && y >= 0. && y <= WINDOW.1);
+        for scale in [1., 1.25, 1.5, 2.] {
+            for i in 0..=40 {
+                let bands = flow_bands(&points, i as f32 / 40., scale);
+                assert!(!bands.is_empty(), "phase {i}/40 时边上没有光");
+                for band in &bands {
+                    assert!(band.brightness > 0. && band.brightness <= 1.);
+                    // 沿轮廓方向不到一个物理像素，向外取整后正好一个。
+                    let along = band.width.min(band.height) * scale;
+                    assert!(along > 0.9 && along < 1.);
+                    // 横跨方向两边各多留 `FLOW_REACH` 个物理像素，贴着顶边的带会伸出窗口一点。
+                    let reach = (FLOW_REACH + 1.) / scale;
+                    assert!(band.x >= -reach && band.x + band.width <= WINDOW.0 + reach);
+                    assert!(band.y >= -reach && band.y + band.height <= WINDOW.1 + reach);
+                }
+                // 同一方向切的相邻两条带不重叠，亮度不会叠加。
+                for pair in bands.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let overlap = a.x < b.x + b.width
+                        && b.x < a.x + a.width
+                        && a.y < b.y + b.height
+                        && b.y < a.y + a.height;
+                    let same = (a.width < a.height) == (b.width < b.height);
+                    assert!(!(same && overlap), "{a:?} 和 {b:?} 重叠");
                 }
             }
         }
-        // 每道光从尾到头逐段变亮。
-        let pieces = flow(&points, 0.3);
-        assert!(pieces.windows(2).any(|pair| pair[1].1 > pair[0].1));
+        // 每道光从尾到头逐渐变亮。
+        let bands = flow_bands(&points, 0.3, 1.);
+        assert!(bands.windows(2).any(|pair| pair[1].brightness > pair[0].brightness));
         // 一圈首尾相接：phase 0 和 1 画的一样。
-        assert_eq!(flow(&points, 0.), flow(&points, 1.));
-        assert!(flow(&points[..1], 0.5).is_empty());
+        assert_eq!(flow_bands(&points, 0., 1.), flow_bands(&points, 1., 1.));
+        assert!(flow_bands(&points[..1], 0.5, 1.).is_empty());
     }
 
     #[test]
