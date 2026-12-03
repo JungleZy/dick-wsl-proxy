@@ -1668,6 +1668,121 @@ impl Desktop {
         );
     }
 
+    /// 应用窗口右键「放到桌面」（决策 52）：先请后台在环境里查出这个应用的启动命令，
+    /// 回来后在本机写快捷方式（见 [`Self::accept_app_command`]）。
+    pub(crate) fn environment_app_to_desktop(&mut self, app: String, cx: &mut Context<Self>) {
+        if self.shortcut_pending.is_some() || self.environment_launching.is_some() {
+            return;
+        }
+        let Some(name) = self
+            .environment_apps
+            .as_ref()
+            .and_then(|apps| apps["name"].as_str())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.shortcut_pending = Some(app.clone());
+        self.environment_launch_result = None;
+        self.send(
+            Kind::EnvironmentAppCommand,
+            json!({"command":"environment_app_command","name":name,"app":app}),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 后台查出了启动命令：在后台线程里写快捷方式（要跑 PowerShell，约一秒），
+    /// 写完把结果显示在应用窗口里。
+    pub(crate) fn accept_app_command(
+        &mut self,
+        result: Result<Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.shortcut_pending.clone() else {
+            return;
+        };
+        let label = self.environment_app_name(&app);
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                self.shortcut_pending = None;
+                self.environment_launch_result = Some(Err(format!(
+                    "没能把 {label} 放到桌面：{}",
+                    super::backend::humanize_error(&error)
+                )));
+                return;
+            }
+        };
+        let distro = value["name"].as_str().unwrap_or_default().to_owned();
+        let argv: Vec<String> = value["argv"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|arg| arg.as_str().map(str::to_owned))
+            .collect();
+        let icon = self
+            .environment_apps
+            .as_ref()
+            .and_then(super::launcher::tiles)
+            .and_then(|tiles| tiles.into_iter().find(|tile| tile.id == app))
+            .and_then(|tile| tile.icon);
+        let distro_icon = self
+            .distributions
+            .iter()
+            .find(|entry| entry["name"].as_str() == Some(distro.as_str()))
+            .and_then(|distro| distro["base_path"].as_str())
+            .and_then(|base| self.distro_icon(base));
+        let request = super::shortcut::Request {
+            distro,
+            app_name: label.clone(),
+            app_id: app,
+            argv,
+            icon,
+            distro_icon,
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { super::shortcut::create(&request) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.shortcut_pending = None;
+                this.environment_launch_result = Some(match result {
+                    Ok(_) => Ok(format!("已把 {label} 放到桌面")),
+                    Err(error) => Err(format!("没能把 {label} 放到桌面：{error}")),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 应用窗口右键「隐藏」/「取消隐藏」（决策 52）：按环境记住，存进注册表的偏好。
+    pub(crate) fn toggle_app_hidden(&mut self, app: String, cx: &mut Context<Self>) {
+        let Some(id) = self
+            .environment_apps
+            .as_ref()
+            .and_then(|apps| apps["name"].as_str())
+            .and_then(|name| self.distro_id(name))
+        else {
+            return;
+        };
+        let hidden = self.hidden_apps.entry(id.clone()).or_default();
+        if !hidden.remove(&app) {
+            hidden.insert(app);
+        }
+        if hidden.is_empty() {
+            self.hidden_apps.remove(&id);
+        }
+        if let Err(error) = super::launcher::save_hidden_apps(&self.hidden_apps) {
+            self.environment_launch_result = Some(Err(format!(
+                "隐藏的应用没能记下来，下次打开会恢复原样：{error}"
+            )));
+        }
+        cx.notify();
+    }
+
     /// 后台确认正在接管时的接管目标（`active_target`，发行版 ID 或名称）；其余情况为空。
     pub(crate) fn island_target(&self) -> Option<&str> {
         if !self.status_valid || self.phase() != "forwarding_managed" {

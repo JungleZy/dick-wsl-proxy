@@ -56,7 +56,7 @@ fn blocked_by_environment_job(command: &str, request: &Value, job: &EnvironmentJ
     // that one is being changed, nor while `wsl --update` restarts WSL.
     let in_distribution = matches!(
         command,
-        "environment_view" | "environment_apps" | "environment_launch"
+        "environment_view" | "environment_apps" | "environment_launch" | "environment_app_command"
     );
     if in_distribution
         && (job.command == "wsl_platform_update" || request["name"].as_str() == Some(target))
@@ -783,13 +783,15 @@ const TERMINATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3
 /// Requests that never touch the controller: they look at or start programs
 /// in a distribution, or check a residential proxy, and each can spend up to
 /// a minute in `wsl.exe` or on the network.
-const WITHOUT_CONTROLLER: [&str; 5] = [
+const WITHOUT_CONTROLLER: [&str; 6] = [
     "environment_view",
     "environment_apps",
     "environment_launch",
     "residential_probe",
     // 只读配置库里的连接记录：连接页每 2 秒读一次，不该挡住定时核对。
     "connection_records",
+    // 只读：查一个应用的启动命令，给桌面快捷方式用（决策 52）。
+    "environment_app_command",
 ];
 
 fn without_controller(cmd: &str, request: &mut Value) -> Result<Value, crate::command::Failure> {
@@ -808,6 +810,10 @@ fn without_controller(cmd: &str, request: &mut Value) -> Result<Value, crate::co
         "environment_launch" => {
             let req: EnvironmentLaunch = fields(request, "invalid_environment_fields")?;
             environment::apps::launch(&req.name, &req.app).map_err(bad)
+        }
+        "environment_app_command" => {
+            let req: EnvironmentLaunch = fields(request, "invalid_environment_fields")?;
+            environment::apps::command(&req.name, &req.app).map_err(bad)
         }
         "residential_probe" => {
             residential_probe_confirmed(request)?;

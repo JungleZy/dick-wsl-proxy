@@ -11,12 +11,14 @@
 //! 它留着；程序真正退出前要调用 [`close`]，还有窗口开着 gpui 就不会退出进程。
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use windows_sys::Win32::Foundation::HWND;
 
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{
     Disableable as _, IconName, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
@@ -24,12 +26,14 @@ use gpui_kit::component::{
     spinner::Spinner,
 };
 use gpui_kit::{prelude::*, *};
+use winreg::RegKey;
+use winreg::enums::HKEY_CURRENT_USER;
 
 use super::components::{app_icon, design_icon, text_tip};
 use super::state::Desktop;
 use super::theme::{
-    AMBER, HOVER, INK, MUTED, PAPER, RADIUS_CONTROL, RADIUS_SMALL, RULE, RUST, SURFACE,
-    SURFACE_SOFT, TEAL, UI_FONT, app_rgb as rgb,
+    AMBER, HOVER, INK, MUTED, PAPER, PREFERENCES_KEY, RADIUS_CONTROL, RADIUS_SMALL, RULE, RUST,
+    SURFACE, SURFACE_SOFT, TEAL, UI_FONT, app_rgb as rgb,
 };
 use super::views::window_control_button;
 
@@ -118,6 +122,10 @@ pub(crate) struct Snapshot {
     pub(crate) dark: bool,
     /// 底色不透明度（百分比），设置里拖动时窗口跟着重画。
     pub(crate) opacity: u32,
+    /// 这个环境里被隐藏的应用（桌面文件 ID，决策 52）。
+    pub(crate) hidden: BTreeSet<String>,
+    /// 正在放到桌面的应用。
+    pub(crate) placing: Option<String>,
 }
 
 impl Desktop {
@@ -132,6 +140,11 @@ impl Desktop {
             })
             .map(str::to_owned);
         let apps = listed.and_then(tiles);
+        let hidden = environment
+            .as_deref()
+            .and_then(|name| self.distro_id(name))
+            .and_then(|id| self.hidden_apps.get(&id).cloned())
+            .unwrap_or_default();
         let traffic = environment
             .as_deref()
             .and_then(|name| self.environment_traffic_hint(name));
@@ -147,8 +160,32 @@ impl Desktop {
             traffic,
             dark: super::theme::is_dark(),
             opacity: super::opacity::percent(),
+            hidden,
+            placing: self.shortcut_pending.clone(),
         }
     }
+}
+
+/// 注册表偏好里记隐藏应用的值：JSON，发行版 ID → 桌面文件 ID 列表。
+const HIDDEN_APPS_VALUE: &str = "HiddenApps";
+
+/// 读隐藏的应用；没记过或读不懂时什么都不隐藏。
+pub(crate) fn load_hidden_apps() -> BTreeMap<String, BTreeSet<String>> {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(PREFERENCES_KEY)
+        .and_then(|key| key.get_value::<String, _>(HIDDEN_APPS_VALUE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_hidden_apps(hidden: &BTreeMap<String, BTreeSet<String>>) -> Result<(), String> {
+    let text = serde_json::to_string(hidden).map_err(|error| error.to_string())?;
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(PREFERENCES_KEY)
+        .map_err(|error| format!("写不进注册表：{error}"))?;
+    key.set_value(HIDDEN_APPS_VALUE, &text)
+        .map_err(|error| format!("写不进注册表：{error}"))
 }
 
 /// 打开应用窗口；已经开着就叫到前面。开不出来不影响主窗口。
@@ -203,6 +240,8 @@ pub(crate) fn close(cx: &mut App) {
 struct Launcher {
     desktop: WeakEntity<Desktop>,
     snapshot: Snapshot,
+    /// 把隐藏的应用也列出来（半透明），右键可以取消隐藏。
+    show_hidden: bool,
     _observe: Subscription,
 }
 
@@ -219,6 +258,7 @@ impl Launcher {
         Self {
             desktop: desktop.downgrade(),
             snapshot,
+            show_hidden: false,
             _observe: observe,
         }
     }
@@ -344,15 +384,19 @@ fn skeleton_grid() -> Div {
     grid
 }
 
-/// 一个格子：上面大图标，下面应用名（最多两行）。整格可点。
+/// 一个格子：上面大图标，下面应用名（最多两行）。整格可点；右键可以隐藏（或取消
+/// 隐藏）、放到桌面（决策 52）。
 fn app_tile(
     index: usize,
     app: &AppTile,
     launching: Option<&str>,
+    placing: Option<&str>,
+    hidden: bool,
     disabled: bool,
     desktop: WeakEntity<Desktop>,
-) -> Stateful<Div> {
+) -> AnyElement {
     let starting = launching == Some(app.id.as_str());
+    let placed = placing == Some(app.id.as_str());
     let icon = match app.icon.clone() {
         Some(path) => {
             let name = app.name.clone();
@@ -366,6 +410,8 @@ fn app_tile(
     };
     let label = if starting {
         "启动中…".to_owned()
+    } else if placed {
+        "放到桌面中…".to_owned()
     } else {
         app.name.clone()
     };
@@ -381,7 +427,7 @@ fn app_tile(
         .pt_3()
         .pb_2()
         .rounded(px(RADIUS_CONTROL))
-        .when(disabled && !starting, |tile| tile.opacity(0.5))
+        .when((disabled && !starting) || hidden, |tile| tile.opacity(0.5))
         .child(icon)
         .child(
             div()
@@ -390,27 +436,66 @@ fn app_tile(
                 .text_xs()
                 .text_center()
                 .line_clamp(2)
-                .text_color(rgb(if starting { AMBER } else { INK }))
+                .text_color(rgb(if starting || placed { AMBER } else { INK }))
                 .child(label),
         )
         .tooltip(move |window, cx| text_tip(tip.clone(), window, cx));
-    if disabled {
-        return tile;
-    }
+    let tile = if disabled {
+        tile
+    } else {
+        let id = app.id.clone();
+        let desktop = desktop.clone();
+        tile.cursor_pointer()
+            .hover(|style| style.bg(rgb(HOVER)))
+            .on_click(move |_, _, cx| {
+                let _ =
+                    desktop.update(cx, |desktop, cx| desktop.environment_launch(id.clone(), cx));
+            })
+    };
+    // 放到桌面要请后台查启动命令：有启动或放到桌面在进行时不能点。
+    let can_place = launching.is_none() && placing.is_none();
     let id = app.id.clone();
-    tile.cursor_pointer()
-        .hover(|style| style.bg(rgb(HOVER)))
-        .on_click(move |_, _, cx| {
-            let _ = desktop.update(cx, |desktop, cx| desktop.environment_launch(id.clone(), cx));
-        })
+    tile.context_menu(move |menu, _, _| {
+        let hide_id = id.clone();
+        let hide_desktop = desktop.clone();
+        let place_id = id.clone();
+        let place_desktop = desktop.clone();
+        menu.item(
+            PopupMenuItem::new(if hidden { "取消隐藏" } else { "隐藏" }).on_click(
+                move |_, _, cx| {
+                    let _ = hide_desktop.update(cx, |desktop, cx| {
+                        desktop.toggle_app_hidden(hide_id.clone(), cx)
+                    });
+                },
+            ),
+        )
+        .item(
+            PopupMenuItem::new("放到桌面")
+                .disabled(!can_place)
+                .on_click(move |_, _, cx| {
+                    let _ = place_desktop.update(cx, |desktop, cx| {
+                        desktop.environment_app_to_desktop(place_id.clone(), cx)
+                    });
+                }),
+        )
+    })
+    .into_any_element()
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = &self.snapshot;
         let environment = snapshot.environment.as_deref();
         let launching = snapshot.launching.as_deref();
-        let disabled = !snapshot.graphics || snapshot.busy || launching.is_some();
+        let placing = snapshot.placing.as_deref();
+        let disabled =
+            !snapshot.graphics || snapshot.busy || launching.is_some() || placing.is_some();
+        let hidden_count = snapshot
+            .apps
+            .iter()
+            .flatten()
+            .filter(|app| snapshot.hidden.contains(&app.id))
+            .count();
         let weak = self.desktop.clone();
 
         // 读取中把刷新按钮换成转圈的加载图标，占同样的位置，标题栏不跳动。
@@ -440,12 +525,27 @@ impl Render for Launcher {
         let body = if let Some(error) = snapshot.error.as_ref() {
             note(format!("读取失败：{error}"), AMBER)
         } else if let Some(apps) = snapshot.apps.as_ref() {
+            let shown: Vec<(usize, &AppTile)> = apps
+                .iter()
+                .enumerate()
+                .filter(|(_, app)| self.show_hidden || !snapshot.hidden.contains(&app.id))
+                .collect();
             if apps.is_empty() {
                 note("没有图形应用", MUTED)
+            } else if shown.is_empty() {
+                note("应用都已隐藏", MUTED)
             } else {
                 let mut grid = div().flex().flex_wrap().gap_1();
-                for (index, app) in apps.iter().enumerate() {
-                    grid = grid.child(app_tile(index, app, launching, disabled, weak.clone()));
+                for (index, app) in shown {
+                    grid = grid.child(app_tile(
+                        index,
+                        app,
+                        launching,
+                        placing,
+                        snapshot.hidden.contains(&app.id),
+                        disabled,
+                        weak.clone(),
+                    ));
                 }
                 grid
             }
@@ -475,6 +575,26 @@ impl Render for Launcher {
             .bg(translucent(PAPER, snapshot.opacity))
             .child(title_bar(environment, refresh, snapshot.opacity))
             .children(status.map(|status| div().px_3().pt_2().child(status)))
+            // 有隐藏的应用时，给一个开关把它们列出来，右键可以取消隐藏。
+            .when(hidden_count > 0, |window| {
+                let label = if self.show_hidden {
+                    "收起已隐藏的应用".to_owned()
+                } else {
+                    format!("显示已隐藏的 {hidden_count} 个应用")
+                };
+                window.child(
+                    div().px_3().pt_2().child(
+                        Button::new("launcher-show-hidden")
+                            .label(label)
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|launcher, _, _, cx| {
+                                launcher.show_hidden = !launcher.show_hidden;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
             .child(
                 div()
                     .id("launcher-scroll")

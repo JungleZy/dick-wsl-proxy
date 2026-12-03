@@ -90,6 +90,10 @@ pub(crate) struct Desktop {
     pub(crate) operation_seconds_shown: u64,
     /// 每个发行版安装目录下有没有发行版自带的图标（`shortcut.ico`）。按安装目录记一次，
     /// 不在每次重画时都去查磁盘。
+    /// 正在放到桌面的应用（桌面文件 ID）：后台查启动命令、本机写快捷方式期间不为空。
+    pub(crate) shortcut_pending: Option<String>,
+    /// 应用窗口里隐藏的应用：发行版 ID → 桌面文件 ID（决策 52），记在注册表的偏好里。
+    pub(crate) hidden_apps: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub(crate) distro_icons:
         std::cell::RefCell<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
     pub(crate) profile: Value,

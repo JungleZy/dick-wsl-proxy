@@ -849,7 +849,7 @@ fn overlaps(left: &Path, right: &Path) -> bool {
 }
 
 /// 系统目录里的 Windows PowerShell 5.1；不靠 PATH，免得找到别的同名程序。
-fn powershell() -> Result<PathBuf, String> {
+pub(crate) fn powershell() -> Result<PathBuf, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt as _;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;

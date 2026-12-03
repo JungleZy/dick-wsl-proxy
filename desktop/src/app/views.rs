@@ -1882,7 +1882,7 @@ impl Desktop {
                             )
                             .child(
                                 Button::new("environment-detail-apps")
-                                    .label("程序")
+                                    .label("应用")
                                     .accessibility_label("已安装应用")
                                     .tooltip("已安装应用：在新窗口里列出并启动")
                                     .small()
@@ -3628,7 +3628,7 @@ impl Desktop {
         }
     }
 
-    fn distro_icon(&self, base_path: &str) -> Option<std::path::PathBuf> {
+    pub(crate) fn distro_icon(&self, base_path: &str) -> Option<std::path::PathBuf> {
         let base_path = base_path.trim();
         if base_path.is_empty() || base_path == "未读取" {
             return None;

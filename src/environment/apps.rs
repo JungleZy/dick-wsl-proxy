@@ -172,22 +172,12 @@ done
     )
 }
 
-/// Runs in a login shell, so `/etc/profile.d` (the input method variables)
-/// applies as in a terminal. Exit codes: 66 entry not found, 65 entry without
-/// a usable `Exec`, 127 program not installed, otherwise the program's own
-/// code when it fails. The body is a function so the shell has read the whole
-/// script from standard input before it runs anything.
-///
-/// The program runs in a session of its own and the script stays until no
-/// process is left in that session. Many programs hand off to a background
-/// process and exit at once (the tool's Chrome launcher runs the browser with
-/// `nohup … &`). Ending the script there would end `wsl.exe`, and WSL then
-/// reclaims what the program left running, before its window ever shows.
-fn launch_script() -> String {
+/// The part both scripts share: find the app's desktop file, read its `Exec=`
+/// line, drop the field codes and route Chrome through the tool launcher.
+/// Leaves the command in `"$@"`.
+fn resolve_lines() -> String {
     format!(
-        r#"set -u
-main() {{
-    id=$1
+        r#"    id=$1
     file=""
     for dir in {APPLICATION_DIRS}; do
         if [ -f "$dir/$id" ]; then
@@ -224,7 +214,26 @@ main() {{
             fi
             ;;
     esac
-    command -v "$1" >/dev/null 2>&1 || exit 127
+"#
+    )
+}
+
+/// Runs in a login shell, so `/etc/profile.d` (the input method variables)
+/// applies as in a terminal. Exit codes: 66 entry not found, 65 entry without
+/// a usable `Exec`, 127 program not installed, otherwise the program's own
+/// code when it fails. The body is a function so the shell has read the whole
+/// script from standard input before it runs anything.
+///
+/// The program runs in a session of its own and the script stays until no
+/// process is left in that session. Many programs hand off to a background
+/// process and exit at once (the tool's Chrome launcher runs the browser with
+/// `nohup … &`). Ending the script there would end `wsl.exe`, and WSL then
+/// reclaims what the program left running, before its window ever shows.
+fn launch_script() -> String {
+    format!(
+        r#"set -u
+main() {{
+{resolve}    command -v "$1" >/dev/null 2>&1 || exit 127
     if ! command -v setsid >/dev/null 2>&1; then
         exec "$@" </dev/null >/dev/null 2>&1
     fi
@@ -254,7 +263,26 @@ session_alive() {{
     return 1
 }}
 main "$@"
-"#
+"#,
+        resolve = resolve_lines()
+    )
+}
+
+/// Prints the command one app starts with, one argument per NUL-terminated
+/// field, without starting it: a Windows shortcut then starts it through
+/// `wslg.exe` the way WSL's own start-menu entries do.
+fn command_script(app: &str) -> String {
+    format!(
+        r#"set -u
+main() {{
+{resolve}    command -v "$1" >/dev/null 2>&1 || exit 127
+    for arg in "$@"; do
+        printf '%s\0' "$arg"
+    done
+}}
+main '{app}'
+"#,
+        resolve = resolve_lines()
     )
 }
 
@@ -304,6 +332,21 @@ fn valid_icon_path(path: &str) -> bool {
         && !path.split('/').any(|part| part == "..")
 }
 
+/// The read-only command script fails through `wsl.exe` (`wsl_exit_failed:
+/// exit status: 66: …`); its own exit codes mean what they mean for a launch.
+fn command_failure(error: String) -> String {
+    let code = error
+        .strip_prefix("wsl_exit_failed:")
+        .and_then(|rest| rest.split(':').nth(1))
+        .map(str::trim);
+    match code {
+        Some(code) if code.bytes().all(|byte| byte.is_ascii_digit()) && !code.is_empty() => {
+            launch_failure(format!("guest_exit:{code}"))
+        }
+        _ => format!("environment_app_launch_failed:{error}"),
+    }
+}
+
 fn launch_failure(error: String) -> String {
     match error.strip_prefix("guest_exit:") {
         Some("66") => "environment_app_not_found".into(),
@@ -319,6 +362,22 @@ pub(crate) fn list(key: &str) -> Result<Value, String> {
     let output = host::user_script_with_timeout(&distro, &list_script(), INSPECT_DEADLINE)
         .map_err(|error| format!("environment_apps_failed:{error}"))?;
     Ok(json!({"name": distro.name, "apps": parse_apps(&output)}))
+}
+
+/// The command one listed app starts with (decision 52): read-only, for a
+/// desktop shortcut. The ID is checked first, so quoting it in the script is safe.
+pub(crate) fn command(key: &str, app: &str) -> Result<Value, String> {
+    if !valid_app_id(app) {
+        return Err("environment_app_invalid".into());
+    }
+    let distro = locate(key)?;
+    let output = host::user_script_with_timeout(&distro, &command_script(app), INSPECT_DEADLINE)
+        .map_err(command_failure)?;
+    let argv: Vec<&str> = output.split('\0').filter(|arg| !arg.is_empty()).collect();
+    if argv.is_empty() {
+        return Err("environment_app_exited:65".into());
+    }
+    Ok(json!({"name": distro.name, "id": distro.id, "app": app, "argv": argv}))
 }
 
 /// Starts one listed app. Starting it starts the distribution if it is not
@@ -403,6 +462,23 @@ mod tests {
         assert_eq!(
             launch_failure("wsl_start_failed: denied".into()),
             "environment_app_launch_failed:wsl_start_failed: denied"
+        );
+    }
+
+    #[test]
+    fn the_command_script_prints_the_resolved_command_without_starting_it() {
+        let script = super::command_script("google-chrome.desktop");
+        assert!(script.contains("set -- /usr/local/bin/chrome \"$@\""));
+        assert!(script.contains("printf '%s\\0' \"$arg\""));
+        assert!(!script.contains("setsid"));
+        assert!(script.trim_end().ends_with("main 'google-chrome.desktop'"));
+        assert_eq!(
+            super::command_failure("wsl_exit_failed: exit status: 66: ".into()),
+            "environment_app_not_found"
+        );
+        assert_eq!(
+            super::command_failure("wsl_deadline_exceeded".into()),
+            "environment_app_launch_failed:wsl_deadline_exceeded"
         );
     }
 

@@ -311,6 +311,8 @@ impl Desktop {
             operation_started: None,
             operation_seconds_shown: 0,
             distro_icons: Default::default(),
+            shortcut_pending: None,
+            hidden_apps: super::launcher::load_hidden_apps(),
             profile: Value::Null,
             environments: Vec::new(),
             unassigned_residential: Value::Null,
@@ -446,8 +448,8 @@ impl Desktop {
             // 应用列表同样静默：卡片自己显示「读取中」。
             self.environment_apps_loading = true;
             self.environment_apps_error = None;
-        } else if kind == Kind::EnvironmentLaunch {
-            // 启动应用不锁界面：只禁用应用按钮，结果弹成通知。
+        } else if kind == Kind::EnvironmentLaunch || kind == Kind::EnvironmentAppCommand {
+            // 启动应用、放到桌面都不锁界面：只禁用应用按钮，结果显示在应用窗口里。
         } else if kind == Kind::IslandApps {
             // 岛上的应用列表同样静默：岛自己转圈。
             self.island_apps_loading = true;
@@ -508,6 +510,9 @@ impl Desktop {
             if kind == Kind::EnvironmentLaunch {
                 self.environment_launching = None;
             }
+            if kind == Kind::EnvironmentAppCommand {
+                self.shortcut_pending = None;
+            }
             if kind == Kind::IslandApps {
                 self.island_apps_loading = false;
                 self.island_apps_error = Some("后台通信线程已退出".into());
@@ -527,6 +532,7 @@ impl Desktop {
                     | Kind::EnvironmentView
                     | Kind::EnvironmentApps
                     | Kind::EnvironmentLaunch
+                    | Kind::EnvironmentAppCommand
                     | Kind::IslandApps
                     | Kind::IslandLaunch
                     | Kind::WslPlatform
@@ -985,6 +991,11 @@ impl Desktop {
             cx.notify();
             return;
         }
+        if reply.kind == Kind::EnvironmentAppCommand {
+            self.accept_app_command(reply.result, cx);
+            cx.notify();
+            return;
+        }
         if reply.kind == Kind::IslandApps {
             self.accept_island_apps(reply.result, cx);
             cx.notify();
@@ -1284,6 +1295,7 @@ impl Desktop {
             // 已在循环开头单独处理，不会走到这里。
             Kind::EnvironmentApps
             | Kind::EnvironmentLaunch
+            | Kind::EnvironmentAppCommand
             | Kind::IslandApps
             | Kind::IslandLaunch => {}
             Kind::List => {

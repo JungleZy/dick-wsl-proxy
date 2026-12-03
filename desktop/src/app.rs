@@ -22,6 +22,7 @@ mod opacity;
 mod overview;
 mod policy;
 mod recovery;
+mod shortcut;
 mod state;
 mod theme;
 mod timezones;
