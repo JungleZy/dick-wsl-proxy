@@ -783,11 +783,13 @@ const TERMINATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3
 /// Requests that never touch the controller: they look at or start programs
 /// in a distribution, or check a residential proxy, and each can spend up to
 /// a minute in `wsl.exe` or on the network.
-const WITHOUT_CONTROLLER: [&str; 4] = [
+const WITHOUT_CONTROLLER: [&str; 5] = [
     "environment_view",
     "environment_apps",
     "environment_launch",
     "residential_probe",
+    // 只读配置库里的连接记录：连接页每 2 秒读一次，不该挡住定时核对。
+    "connection_records",
 ];
 
 fn without_controller(cmd: &str, request: &mut Value) -> Result<Value, crate::command::Failure> {
@@ -813,6 +815,19 @@ fn without_controller(cmd: &str, request: &mut Value) -> Result<Value, crate::co
                 .as_str()
                 .ok_or_else(|| bad("distro_id_required".into()))?;
             residential_probe(distro_id).map_err(bad)
+        }
+        "connection_records" => {
+            let req: ConnectionRecords = fields(request, "invalid_connection_record_fields")?;
+            let mut records = desktop_store::connection_records(
+                &profile_path().map_err(bad)?,
+                req.status.as_deref(),
+                req.target.as_deref(),
+                req.before_id,
+                req.limit,
+            )
+            .map_err(bad)?;
+            records["queue_dropped"] = json!(crate::ingress::flow_sink_dropped());
+            Ok(records)
         }
         _ => Err(bad("command_not_available_on_desktop_channel".into())),
     }
@@ -1000,20 +1015,6 @@ pub fn handle(mut request: Value, controller: &mut controller::Controller) -> (V
                     req.limit,
                 )
                 .map_err(bad)?
-            }
-            "connection_records" => {
-                let req: ConnectionRecords =
-                    fields(&mut request, "invalid_connection_record_fields")?;
-                let mut records = desktop_store::connection_records(
-                    &profile_path().map_err(bad)?,
-                    req.status.as_deref(),
-                    req.target.as_deref(),
-                    req.before_id,
-                    req.limit,
-                )
-                .map_err(bad)?;
-                records["queue_dropped"] = json!(crate::ingress::flow_sink_dropped());
-                records
             }
             cmd if WITHOUT_CONTROLLER.contains(&cmd) => without_controller(cmd, &mut request)?,
             // A new distribution touches no takeover: its setup's legacy

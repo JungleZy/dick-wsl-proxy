@@ -673,11 +673,15 @@ fn insert_connection_batch(
         .map_err(|error| format!("desktop_store_connection_commit:{error}"))
 }
 
+/// 只留最新的 `keep` 条。按 id 删一段范围：id 只增不减、只从最旧的一头删，
+/// 所以 `MAX(id) - keep` 以下的都是要删的，走主键就够，不用每批都数一遍全部记录
+/// （原来的 `OFFSET` 写法要在 5 万条里走 5 万步）。id 中间有空号时留下的会少于
+/// `keep` 条，但绝不会多。
 fn prune_connection_records(connection: &Connection, keep: i64) -> Result<(), String> {
     connection
         .execute(
             "DELETE FROM connection_records
-             WHERE id <= (SELECT id FROM connection_records ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+             WHERE id <= (SELECT MAX(id) FROM connection_records) - ?1",
             params![keep],
         )
         .map(|_| ())
@@ -733,6 +737,10 @@ pub(crate) fn spawn_connection_recorder(
 
 /// Newest finished connections first, paged by `before_id`. Status and target
 /// are optional exact filters.
+/// 连接页每 2 秒读一次：复用同一个读连接，不必每次重新打开配置库、重跑建表语句。
+/// 读出错时丢掉它，下次重新打开。
+static CONNECTION_READER: Mutex<Option<(PathBuf, Connection)>> = Mutex::new(None);
+
 pub(crate) fn connection_records(
     path: &Path,
     status: Option<&str>,
@@ -740,7 +748,30 @@ pub(crate) fn connection_records(
     before_id: Option<i64>,
     limit: u32,
 ) -> Result<Value, String> {
-    let connection = open(path)?;
+    let mut reader = CONNECTION_READER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !reader
+        .as_ref()
+        .is_some_and(|(open_path, _)| open_path == path)
+    {
+        *reader = Some((path.to_path_buf(), open(path)?));
+    }
+    let (_, connection) = reader.as_ref().expect("opened above");
+    let result = read_connection_records(connection, status, target, before_id, limit);
+    if result.is_err() {
+        *reader = None;
+    }
+    result
+}
+
+fn read_connection_records(
+    connection: &Connection,
+    status: Option<&str>,
+    target: Option<&str>,
+    before_id: Option<i64>,
+    limit: u32,
+) -> Result<Value, String> {
     let status = status.filter(|value| *value == "failed");
     let target = target.filter(|value| !value.is_empty());
     let limit = i64::from(limit.clamp(1, 1000));
@@ -1568,6 +1599,32 @@ mod tests {
         assert_eq!(rows["total"], 3);
         assert_eq!(rows["records"][0]["flow_id"], 6);
         assert_eq!(rows["records"][2]["flow_id"], 4);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn pruning_never_keeps_more_than_asked_even_with_gaps_in_the_ids() {
+        let path = connection_store("prune-gaps");
+        let mut connection = open(&path).unwrap();
+        let flows = (1..=10)
+            .map(|id| finished_flow(id, "completed"))
+            .collect::<Vec<_>>();
+        insert_connection_batch(&mut connection, &flows).unwrap();
+        // 中间删掉几条，id 留下空号。
+        connection
+            .execute("DELETE FROM connection_records WHERE flow_id IN (8, 9)", [])
+            .unwrap();
+        prune_connection_records(&connection, 4).unwrap();
+        let rows = connection_records(&path, None, None, None, 50).unwrap();
+        assert!(rows["total"].as_i64().unwrap() <= 4, "{rows}");
+        assert_eq!(rows["records"][0]["flow_id"], 10);
+        // 没有超出时什么都不删。
+        prune_connection_records(&connection, 50).unwrap();
+        assert_eq!(
+            connection_records(&path, None, None, None, 50).unwrap()["total"],
+            rows["total"]
+        );
+        drop(connection);
         let _ = fs::remove_file(path);
     }
 
