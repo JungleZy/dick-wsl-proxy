@@ -452,6 +452,47 @@ fn failure_code(response: &Value) -> Option<&str> {
     Some(inner.unwrap_or(code))
 }
 
+/// 检查脚本没跑成（`probe_failed`）的原因码。消息是「环境名: 原因」，原因以
+/// `wsl_exit_failed`、`wsl_deadline_exceeded`、`probe.protocol.malformed_record`
+/// 这类码开头；`wsl_exit_failed` 再带上退出码。后面的输出不要。
+fn probe_failure_reason(code: &str, response: &Value) -> Option<String> {
+    if code != "probe_failed" {
+        return None;
+    }
+    let message = response["message"].as_str()?.trim();
+    // 包在 desktop_request_failed 里时消息以 `probe_failed:` 开头。
+    let message = message
+        .strip_prefix("probe_failed:")
+        .map_or(message, str::trim_start);
+    let (_, reason) = message.split_once(": ")?;
+    let reason = reason.trim();
+    let token = reason
+        .split_once(':')
+        .map_or(reason, |(token, _)| token)
+        .trim();
+    let code_like = !token.is_empty()
+        && token.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_.".contains(&byte)
+        });
+    if !code_like {
+        return None;
+    }
+    if token == "wsl_exit_failed" {
+        // 「wsl_exit_failed: exit status: 1: 输出…」或「…: exit code: 0x…」：只取退出码。
+        let status = reason.split(':').nth(2).map(str::trim).filter(|status| {
+            !status.is_empty()
+                && status.len() <= 12
+                && status
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+        if let Some(status) = status {
+            return Some(format!("{token} {status}"));
+        }
+    }
+    Some(token.to_owned())
+}
+
 /// What failed, in the run log's words.
 fn failed_action(command: &str) -> &'static str {
     match command {
@@ -481,6 +522,12 @@ fn command_log(command: &str, response: &Value) -> (&'static str, String, String
             " "
         } else {
             ""
+        };
+        // 在目标里跑检查脚本出错时，只记原因的错误码（和 wsl.exe 的退出码），
+        // 不记 wsl.exe 或脚本的输出：光一个 probe_failed 看不出是哪一步出的错。
+        let code = match probe_failure_reason(code, response) {
+            Some(reason) => format!("{code}：{reason}"),
+            None => code.to_owned(),
         };
         return (
             "error",
@@ -1274,6 +1321,37 @@ mod tests {
             );
             assert_eq!(message, "删除环境失败（desktop_request_failed）", "{prose}");
         }
+    }
+
+    #[test]
+    fn a_probe_that_did_not_run_logs_its_reason_code_but_no_output() {
+        let (_, _, message) = command_log(
+            "preflight",
+            &json!({"code":"probe_failed","message":"Test-Alpha: wsl_exit_failed: exit status: 1: Traceback C:\\Users\\someone"}),
+        );
+        assert_eq!(message, "预检失败（probe_failed：wsl_exit_failed 1）");
+        let (_, _, message) = command_log(
+            "start",
+            &json!({"code":"desktop_request_failed","message":"probe_failed: Test-Alpha: wsl_deadline_exceeded"}),
+        );
+        assert_eq!(
+            message,
+            "启动接管失败（probe_failed：wsl_deadline_exceeded）"
+        );
+        let (_, _, message) = command_log(
+            "preflight",
+            &json!({"code":"probe_failed","message":"Test-Alpha: probe.protocol.malformed_record"}),
+        );
+        assert_eq!(
+            message,
+            "预检失败（probe_failed：probe.protocol.malformed_record）"
+        );
+        // 原因不是码（一段话）时不记。
+        let (_, _, message) = command_log(
+            "preflight",
+            &json!({"code":"probe_failed","message":"Test-Alpha: The system cannot find the file"}),
+        );
+        assert_eq!(message, "预检失败（probe_failed）");
     }
 
     #[test]

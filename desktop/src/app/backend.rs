@@ -255,7 +255,7 @@ fn humanize_code(code: &str, message: &str) -> String {
         "ambiguous_target" => "目标 WSL 名称不唯一，请刷新列表后重试。".into(),
         "not_wsl2" => "该发行版不是 WSL 2，无法执行此操作。".into(),
         "enumeration_failed" => "读取 WSL 环境列表失败，请检查 WSL 服务状态。".into(),
-        "probe_failed" => "检查目标 WSL 失败，请确认发行版可以正常启动。".into(),
+        "probe_failed" => probe_failure(message),
         "target_already_owned" => "当前已有接管任务，请先停止接管并恢复直连。".into(),
         "timezone_sync_failed" => timezone_sync_failure(message),
         "kernel_prepare_requires_idle" => "请先停止接管并恢复直连，再准备内核环境。".into(),
@@ -435,6 +435,42 @@ fn humanize_code(code: &str, message: &str) -> String {
             detail => detail,
         },
     }
+}
+
+/// 在目标里跑检查脚本出错（`probe_failed`）：写出是哪一步出的错，再附上原文的
+/// 开头，排查时用得上。消息是「环境名: 原因」。
+fn probe_failure(message: &str) -> String {
+    let reason = message
+        .split_once(": ")
+        .map_or(message, |(_, reason)| reason)
+        .trim();
+    let code = reason
+        .split_once(':')
+        .map_or(reason, |(code, _)| code)
+        .trim();
+    let step = match code {
+        "wsl_deadline_exceeded" => "wsl.exe 在限定时间内没有返回",
+        "wsl_exit_failed" => "wsl.exe 运行检查脚本时报错退出",
+        "wsl_start_failed" | "wsl_wait_failed" => "没能运行 wsl.exe",
+        "wsl_output_limit_exceeded" | "wsl_output_invalid_utf8" => "检查脚本的输出不合规",
+        "invalid_distribution_id" => "这个环境的注册 ID 不合规",
+        _ if code.starts_with("probe.protocol.") => "检查脚本的输出读不懂",
+        _ => "",
+    };
+    // 原文可能很长（wsl.exe 的输出），只留开头一段。
+    let mut detail: String = reason.chars().take(160).collect();
+    if reason.chars().count() > 160 {
+        detail.push('…');
+    }
+    let what = if step.is_empty() {
+        detail
+    } else {
+        format!("{step}；原文：{detail}")
+    };
+    if what.is_empty() {
+        return "检查目标 WSL 失败，请确认发行版可以正常启动。".into();
+    }
+    format!("检查目标 WSL 失败（{what}），请确认发行版可以正常启动后重试。")
 }
 
 /// 认不出原因时的兜底说法。
@@ -1273,6 +1309,26 @@ mod tests {
             humanize_error("transition_commit: os error 5"),
             "操作失败（错误码 transition_commit），请检查当前状态后重试；需要时可到连接页导出诊断。"
         );
+    }
+
+    #[test]
+    fn a_probe_that_did_not_run_says_which_step_failed() {
+        let message =
+            humanize_error("probe_failed: Test-Alpha: wsl_exit_failed: exit status: 1: boom");
+        assert!(
+            message.contains("wsl.exe 运行检查脚本时报错退出"),
+            "{message}"
+        );
+        assert!(message.contains("exit status: 1: boom"), "{message}");
+        let message = humanize_error(
+            "desktop_request_failed · probe_failed: Test-Alpha: wsl_deadline_exceeded",
+        );
+        assert!(message.contains("没有返回"), "{message}");
+        let long = format!(
+            "probe_failed: Test-Alpha: wsl_exit_failed: {}",
+            "x".repeat(400)
+        );
+        assert!(humanize_error(&long).contains('…'));
     }
 
     #[test]
