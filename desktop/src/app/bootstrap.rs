@@ -79,6 +79,9 @@ fn push_reminder(reminder: Reminder, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// 操作失败通知的编号：和保存结果、提醒、状态查询失败分开，互不顶替。
+struct ErrorNotice;
+
 /// 状态查询失败通知的编号：和保存结果、提醒分开，互不顶替。
 struct StatusNotice;
 
@@ -384,6 +387,8 @@ impl Desktop {
             residential_probe_at: None,
             residential_probe_checking: false,
             save_notice: None,
+            error_notice_shown: None,
+            error_notice_seq: 0,
             reminder: None,
             status_notice: None,
             island_enabled: super::island::enabled_preference(),
@@ -762,7 +767,7 @@ impl Desktop {
         }
     }
 
-    /// 平台检查是静默读取：结果只写进设置页卡片，不动页面提示和全局错误条。
+    /// 平台检查是静默读取：结果只写进设置页卡片，不动页面提示和错误通知。
     fn accept_wsl_platform(&mut self, result: Result<Value, String>) {
         self.wsl_platform_checking = false;
         match result {
@@ -777,7 +782,7 @@ impl Desktop {
         }
     }
 
-    /// 住宅代理检测同样是静默的：结果只写进环境页住宅代理卡片，不动页面提示和全局错误条。
+    /// 住宅代理检测同样是静默的：结果只写进环境页住宅代理卡片，不动页面提示和错误通知。
     /// 返回是否是一份新结果（换过环境被丢掉的不算），调用方据此弹出结果对话框。
     fn accept_residential_probe(&mut self, result: Result<Value, String>) -> bool {
         self.residential_probe_checking = false;
@@ -952,6 +957,7 @@ impl Desktop {
         if let Some(result) = self.save_notice.take() {
             push_save_notice(result, window, cx);
         }
+        self.sync_error_notice(window, cx);
         if let Some(reminder) = self.reminder.take() {
             super::island::notify(&reminder.message, reminder.warning, cx);
             push_reminder(reminder, window, cx);
@@ -962,6 +968,48 @@ impl Desktop {
         ) {
             cx.notify();
         }
+    }
+
+    /// 操作失败的原因用窗口右上角的通知弹出（gpui-kit Notification），每个页面都看得到。
+    /// 出现新的失败时弹出或顶替上一条；`error` 被清掉（开始下一次操作）时撤下；
+    /// 通知不自动消失，用户点 × 关掉等于清掉 `error`。同保存结果通知一样不设通知类型，
+    /// 图标颜色自己给。程序撤下或顶替通知时，旧通知退场后同样会调 `on_close`，
+    /// 所以回调先核对序号，只有关掉的还是当前那一条才清 `error`。
+    fn sync_error_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = (self.error && !self.notice.is_empty()).then(|| self.notice.clone());
+        let shown = self
+            .error_notice_shown
+            .as_ref()
+            .map(|(_, message)| message.clone());
+        if current == shown {
+            return;
+        }
+        window.remove_notification::<ErrorNotice>(cx);
+        self.error_notice_shown = current.map(|message| {
+            self.error_notice_seq += 1;
+            let seq = self.error_notice_seq;
+            let view = cx.entity().downgrade();
+            let notification = Notification::new()
+                .message(message.clone())
+                .icon(design_icon("info", 16., RUST))
+                .autohide(false)
+                .id::<ErrorNotice>()
+                .on_close(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this
+                            .error_notice_shown
+                            .as_ref()
+                            .is_some_and(|(shown, _)| *shown == seq)
+                        {
+                            this.error_notice_shown = None;
+                            this.error = false;
+                            cx.notify();
+                        }
+                    });
+                });
+            window.push_notification(notification, cx);
+            (seq, message)
+        });
     }
 
     /// 处理后台的一条回复。各类读取的结果先单独处理；其余按成功或失败更新页面，
@@ -1136,7 +1184,7 @@ impl Desktop {
         if matches!(kind, Kind::Status | Kind::Bootstrap) {
             self.status_valid = false;
         }
-        // 查状态（主要是 2 秒一次的轮询）失败不写全局错误条：错误条是用户操作的结果，
+        // 查状态（主要是 2 秒一次的轮询）失败不写错误通知：错误通知是用户操作的结果，
         // 例如后台被命令行发起的启动占着时，它会盖掉预检未通过这类原因，状态恢复后还挂着。
         // 改弹一条不自动消失的通知，状态重新读到时撤掉。
         if kind == Kind::Status {
@@ -1190,7 +1238,7 @@ impl Desktop {
                 kind.label()
             ),
         };
-        // 用户发起的保存用保存结果通知提示，不再弹全局错误条。
+        // 用户发起的保存用保存结果通知提示，不再弹错误通知。
         if failed_save.is_some() {
             self.save_notice = Some(Err(message.clone()));
             self.notice = message;
@@ -1198,7 +1246,7 @@ impl Desktop {
             cx.notify();
         } else {
             self.fail(message, cx);
-            // 停止可能是从托盘或状态岛原地发起的，主窗口藏着看不到错误条：
+            // 停止可能是从托盘或状态岛原地发起的，主窗口藏着看不到错误通知：
             // 再推一条警告提醒，岛和右上角都看得到。
             if kind == Kind::Stop {
                 self.reminder = Some(Reminder {
@@ -1844,7 +1892,7 @@ impl Desktop {
             Command::Autostart => {
                 let wanted = !self.autostart_enabled;
                 self.set_autostart(wanted, cx);
-                // 没改成：窗口还藏在托盘里，叫出来让用户看到错误条。
+                // 没改成：窗口还藏在托盘里，叫出来让用户看到错误通知。
                 if self.autostart_enabled != wanted {
                     super::tray::show_main_window();
                 }

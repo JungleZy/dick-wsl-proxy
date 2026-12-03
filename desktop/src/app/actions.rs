@@ -172,7 +172,7 @@ impl Desktop {
         cx.notify();
     }
 
-    /// 对话框里的校验错误：显示在对话框内。全局错误条在遮罩后面，用户看不到。
+    /// 对话框里的校验错误：显示在对话框内，紧挨着要改的输入。
     fn dialog_fail(&mut self, error: &str, cx: &mut Context<Self>) {
         self.dialog_error = Some(error.to_owned());
         cx.notify();

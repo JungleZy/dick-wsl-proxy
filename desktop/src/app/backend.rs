@@ -611,7 +611,7 @@ pub(crate) fn blocker_text(blocker: &str) -> String {
     }
 }
 
-/// 预检没通过时错误条里的话：逐项写出原因和下一步。`port` 是这次预检用的入口端口，
+/// 预检没通过时错误通知里的话：逐项写出原因和下一步。`port` 是这次预检用的入口端口，
 /// 知道时写进端口被占用那一项（决策 47）。
 pub(crate) fn preflight_failure(blockers: &[String], port: Option<u16>) -> String {
     if blockers.is_empty() {

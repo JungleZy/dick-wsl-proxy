@@ -21,8 +21,8 @@ use std::rc::Rc;
 
 use super::backend::Kind;
 use super::components::{
-    StatusTone, Tip, app_icon, badge, design_icon, icon, icon_size, status_chip, status_dot,
-    status_icon, text, text_tip, truncated,
+    AlertTone, StatusTone, Tip, alert, app_icon, badge, design_icon, icon, icon_size, status_chip,
+    status_dot, status_icon, text, text_tip, truncated,
 };
 use super::drafts::{RESIDENTIAL_PROTOCOLS, SaveScope};
 use super::environment_facts::{self, Component, ComponentState, Systemd};
@@ -671,52 +671,6 @@ impl Desktop {
             )
     }
 
-    /// 全局错误条：操作失败的原因在每个页面顶部都能看到，直到用户关掉或下一次操作开始。
-    /// 环境页、连接页、日志页本身没有显示页面提示的位置，没有它这些失败点了像没反应。
-    fn error_banner(&self, cx: &Context<Self>) -> Option<Div> {
-        if !self.error || self.notice.is_empty() {
-            return None;
-        }
-        let tooltip: SharedString = self.notice.clone().into();
-        Some(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .mx_3()
-                .mt_3()
-                .pl_3()
-                .pr_1()
-                .py_1()
-                .bg(rgb(super::theme::DANGER_BG))
-                .rounded(px(RADIUS_CONTROL))
-                .text_color(rgb(RUST))
-                .child(design_icon("info", 16., RUST))
-                .child(
-                    div()
-                        .id("global-error-text")
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(self.notice.clone())
-                        .tooltip(move |window, cx| text_tip(tooltip.clone(), window, cx)),
-                )
-                .child(
-                    Button::new("global-error-dismiss")
-                        .icon(design_icon("close", 15., RUST))
-                        .accessibility_label("关闭错误提示")
-                        .tooltip("关闭错误提示")
-                        .ghost()
-                        .compact()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.error = false;
-                            cx.notify();
-                        })),
-                ),
-        )
-    }
-
     fn environment_progress(&self) -> Option<Div> {
         let creating = self.busy == Some(Kind::EnvironmentCreate);
         let editing = self.busy == Some(Kind::EnvironmentEdit);
@@ -1017,7 +971,7 @@ impl Desktop {
                                 }),
                         )
                         .when_some(this.dialog_error.clone(), |body, error| {
-                            body.child(div().text_sm().text_color(rgb(RUST)).child(error))
+                            body.child(alert("dialog-error", AlertTone::Error, error))
                         }),
                 )
                 .footer(
@@ -1172,12 +1126,11 @@ impl Desktop {
                                 .text_color(rgb(MUTED))
                                 .child("按国家分组，可搜索城市或时区名称。"),
                         )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(AMBER))
-                                .child(EDIT_RESTART_WARNING),
-                        )
+                        .child(alert(
+                            "timezone-restart",
+                            AlertTone::Warning,
+                            EDIT_RESTART_WARNING,
+                        ))
                         .child(
                             Select::new(&this.timezone_select)
                                 .placeholder("选择时区")
@@ -1186,7 +1139,7 @@ impl Desktop {
                                 .menu_max_h(px(360.)),
                         )
                         .when_some(this.dialog_error.clone(), |body, error| {
-                            body.child(div().text_sm().text_color(rgb(RUST)).child(error))
+                            body.child(alert("dialog-error", AlertTone::Error, error))
                         }),
                 )
                 .footer(
@@ -1443,18 +1396,16 @@ impl Desktop {
         );
         if !creating {
             body = body
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(AMBER))
-                        .child(EDIT_RESTART_WARNING),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(AMBER))
-                        .child(EDIT_LANGUAGE_NOTE),
-                );
+                .child(alert(
+                    "environment-edit-restart",
+                    AlertTone::Warning,
+                    EDIT_RESTART_WARNING,
+                ))
+                .child(alert(
+                    "environment-edit-language",
+                    AlertTone::Warning,
+                    EDIT_LANGUAGE_NOTE,
+                ));
         }
         let action_bar = ButtonGroup::new("environment-editor-actions")
             .child(
@@ -1763,7 +1714,9 @@ impl Desktop {
             ));
         // 编辑时已装的组件默认勾选，保存会按当前版本的安装脚本重装，缺的东西随之补上。
         let repair_hint = incomplete.then(|| {
-            div().text_sm().text_color(rgb(AMBER)).child(
+            alert(
+                "environment-repair-hint",
+                AlertTone::Warning,
                 "有组件需要补齐：点右上角「编辑」后直接「保存设置」，会按当前版本重装勾选的组件（保存会重启该发行版；装了 Chrome 或中文输入法时，系统语言会改成 en_US）。",
             )
         });
@@ -1958,17 +1911,7 @@ impl Desktop {
                 self.session_for(&id)
                     .and_then(super::recovery::reason)
                     .map(|reason| {
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(RADIUS_CONTROL))
-                            .bg(rgb(super::theme::DANGER_BG))
-                            .text_sm()
-                            .text_color(rgb(RUST))
-                            .child(reason.full)
+                        alert("environment-recovery-reason", AlertTone::Error, reason.full)
                     }),
             )
             .child(
@@ -2412,12 +2355,13 @@ impl Desktop {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .p_2()
-                .bg(rgb(WARNING_BG))
-                .rounded(px(RADIUS_CONTROL))
-                .child(div().text_sm().text_color(rgb(INK)).child(format!(
-                    "有一份旧版本保存的住宅代理（服务器 {server}{target}）还没分给任何环境。分给这个环境后它就是这个环境的住宅代理；丢弃后无法找回。"
-                )))
+                .child(alert(
+                    "environment-unassigned",
+                    AlertTone::Warning,
+                    format!(
+                        "有一份旧版本保存的住宅代理（服务器 {server}{target}）还没分给任何环境。分给这个环境后它就是这个环境的住宅代理；丢弃后无法找回。"
+                    ),
+                ))
                 .child(
                     div()
                         .flex()
@@ -3078,7 +3022,7 @@ impl Desktop {
                 ))
             })
             .when_some(self.wsl_platform_error.clone(), |body, error| {
-                body.child(div().text_sm().text_color(rgb(RUST)).child(error))
+                body.child(alert("wsl-platform-error", AlertTone::Error, error))
             })
             .child(div().text_sm().text_color(rgb(MUTED)).child(hint))
     }
@@ -3171,7 +3115,11 @@ impl Desktop {
         let spec = MessageDialog::notice("residential-probe-result", "检测结果", "关闭", |_, _| {});
         window.open_dialog(cx, move |dialog, _, _| {
             let body = if let Some(error) = &error {
-                div().text_sm().text_color(rgb(RUST)).child(error.clone())
+                div().child(alert(
+                    "residential-probe-error",
+                    AlertTone::Error,
+                    error.clone(),
+                ))
             } else if let Some((summary, direct, chained)) = &report {
                 div()
                     .flex()
@@ -3637,7 +3585,6 @@ impl Render for Desktop {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .children(self.error_banner(cx))
                             .child(
                                 div()
                                     .id("page-scroll")

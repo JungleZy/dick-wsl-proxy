@@ -205,8 +205,12 @@ pub(crate) struct Desktop {
     /// `Err` 是可读的失败原因。推通知要用 `Window`，所以先记在这里，下一次界面刷新时用
     /// gpui-kit 的 Notification 弹出，弹出后清空。
     pub(crate) save_notice: Option<Result<String, String>>,
+    /// 正在显示的错误通知：序号和写的那句话。操作失败（`error` 和 `notice`）由 tick
+    /// 对照它弹出、顶替或撤下错误通知；序号让旧通知退场时的回调认得出自己已经过时。
+    pub(crate) error_notice_shown: Option<(u64, String)>,
+    pub(crate) error_notice_seq: u64,
     /// 不是错误、但用户需要看到的结果（UDP 已阻断、目标已自动清除等），由 tick 弹成通知。
-    /// 全局错误条只显示错误，没有它这些话只写进 `notice`，哪里都看不到。
+    /// 错误通知只显示错误，没有它这些话只写进 `notice`，哪里都看不到。
     pub(crate) reminder: Option<Reminder>,
     /// 右上角「刷新状态失败」通知里正在显示的那句话；没有这条通知时为 `None`。
     /// 连续失败、原因不变时不重推：重推会重播入场动画，后台不在时每 2 秒闪一次。

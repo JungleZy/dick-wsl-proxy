@@ -5,7 +5,7 @@ use gpui_kit::component::chart::AreaChart;
 use gpui_kit::{prelude::*, *};
 use serde_json::Value;
 
-use super::components::{Tip, bytes, status_dot, truncated};
+use super::components::{AlertTone, Tip, alert, bytes, status_dot, truncated};
 use super::model::TrafficSample;
 use super::state::Desktop;
 use super::theme::{
@@ -362,13 +362,11 @@ impl Desktop {
             .min_h_0()
             .overflow_y_scroll();
         if let Some(error) = &self.events_error {
-            list = list.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(RUST))
-                    .truncate()
-                    .child(format!("刷新失败，下面是上次读到的事件：{error}")),
-            );
+            list = list.child(alert(
+                "overview-events-error",
+                AlertTone::Error,
+                format!("刷新失败，下面是上次读到的事件：{error}"),
+            ));
         }
         for event in &self.events {
             let color = match event.level.as_str() {

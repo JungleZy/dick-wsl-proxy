@@ -1,13 +1,51 @@
 //! 无状态 UI 组件与展示格式化函数；不读取 Desktop 运行状态。
 
-use gpui_kit::component::{Sizable as _, tooltip::Tooltip};
+use gpui_kit::component::{
+    Sizable as _,
+    alert::{Alert, AlertVariant},
+    tooltip::Tooltip,
+};
 use gpui_kit::{prelude::*, *};
 use serde_json::Value;
 
 use super::theme::{
-    ACCENT, DANGER_BG, MONO_FONT, MUTED, RADIUS_CONTROL, RADIUS_SMALL, STATUS_ERROR, STATUS_OFF,
-    STATUS_OK, STATUS_WARN, SUCCESS_BG, SURFACE_SOFT, WARNING_BG, app_rgb as rgb,
+    ACCENT, AMBER, DANGER_BG, MONO_FONT, MUTED, RADIUS_CONTROL, RADIUS_SMALL, RUST, STATUS_ERROR,
+    STATUS_OFF, STATUS_OK, STATUS_WARN, SUCCESS_BG, SURFACE_SOFT, WARNING_BG, app_rgb as rgb,
 };
+
+/// 提示的种类，决定 [`alert`] 的颜色和图标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AlertTone {
+    /// 需要注意，但不是失败：浅琥珀底、琥珀色。
+    Warning,
+    /// 失败、错误：浅红底、红色。
+    Error,
+}
+
+/// 页面和对话框里的提示（错误、警告、提醒）一律用 gpui-kit 的 Alert，不再自己拼底色块或彩色文字。
+///
+/// 颜色按应用色板显式指定：Alert 默认拿主题的 success、warning 当文字色，而这个应用把它们设成了
+/// 浅底色，直接用会看不清。边框和底色同色，看起来是一块不带描边的提示条。
+/// 文字完整换行显示，不截断。
+pub(crate) fn alert(
+    id: impl Into<ElementId>,
+    tone: AlertTone,
+    message: impl Into<SharedString>,
+) -> Alert {
+    let (variant, color, background) = match tone {
+        AlertTone::Warning => (AlertVariant::Warning, AMBER, WARNING_BG),
+        AlertTone::Error => (AlertVariant::Error, RUST, DANGER_BG),
+    };
+    let message: SharedString = message.into();
+    Alert::new(id, message)
+        .with_variant(variant)
+        .icon(design_icon("info", 16., color))
+        .small()
+        .text_color(rgb(color))
+        .bg(rgb(background))
+        .border_color(rgb(background))
+        .rounded(px(RADIUS_CONTROL))
+}
 
 pub(crate) fn text(value: &Value, key: &str, fallback: &str) -> String {
     value[key].as_str().unwrap_or(fallback).to_owned()

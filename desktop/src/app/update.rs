@@ -26,7 +26,7 @@ use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 use wsl_proxyctl::update::{self, Downloaded, RELEASES_PAGE, Release, UpdateError, Version};
 
-use super::components::{badge, design_icon};
+use super::components::{AlertTone, alert, badge, design_icon};
 use super::state::{Desktop, Reminder};
 use super::theme::{
     ACCENT, AMBER, INK, MONO_FONT, MUTED, RUST, SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL,
@@ -640,7 +640,7 @@ impl Desktop {
                 body.child(div().text_sm().text_color(rgb(MUTED)).child(status))
             })
             .when_some(updater.error.clone(), |body, error| {
-                body.child(div().text_sm().text_color(rgb(RUST)).child(error))
+                body.child(alert("update-error", AlertTone::Error, error))
             })
             .child(div().text_sm().text_color(rgb(MUTED)).child(
                 "升级会下载安装包、核对 SHA-256，然后关闭窗口、运行新包里的安装器，装好后自动重新打开；只在所有环境都没有接管时可用。安装包没有签名：核对只能发现下载损坏，证明不了发布者是谁。",

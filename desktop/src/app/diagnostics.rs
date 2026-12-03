@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use super::backend::{self, Kind};
 use super::components::{
-    StatusTone, Tip, badge, bytes, design_icon, fact, rate, status_icon, text_tip, truncated,
+    AlertTone, StatusTone, Tip, alert, badge, bytes, design_icon, fact, rate, status_icon,
+    truncated,
 };
 use super::model::{ConnectionFilter, ConnectionRow, UiAction};
 use super::state::Desktop;
@@ -744,33 +745,30 @@ impl Desktop {
             } else {
                 String::new()
             };
-            banners.push(banner(
+            banners.push(alert(
                 ("connection-last-error", index),
+                AlertTone::Error,
                 format!(
                     "{place}最后一次转发错误（后台报告）：{}",
                     backend::humanize_error(error)
                 ),
-                RUST,
-                DANGER_BG,
             ));
         }
         if history.lost > 0 {
-            banners.push(banner(
+            banners.push(alert(
                 "connection-history-lost",
+                AlertTone::Warning,
                 format!(
                     "本次后台运行期间有 {} 条连接没能写入 SQLite（写入跟不上或写入失败），历史里不会有这些记录。",
                     history.lost
                 ),
-                AMBER,
-                WARNING_BG,
             ));
         }
         if let (Some(error), false) = (&history.error, history.rows.is_empty()) {
-            banners.push(banner(
+            banners.push(alert(
                 "connection-history-error",
+                AlertTone::Warning,
                 format!("刷新连接记录失败，下面是上次读到的结果：{error}"),
-                AMBER,
-                WARNING_BG,
             ));
         }
 
@@ -1004,23 +1002,6 @@ fn grouped(value: u64) -> String {
         grouped.push(digit);
     }
     grouped
-}
-
-/// 页面上的单行提示条；全文放在 tooltip，避免长错误把表格挤出首屏。
-fn banner(id: impl Into<ElementId>, text: String, color: u32, background: u32) -> Stateful<Div> {
-    let tooltip: SharedString = text.clone().into();
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap_2()
-        .p_3()
-        .bg(rgb(background))
-        .rounded(px(RADIUS_CONTROL))
-        .text_color(rgb(color))
-        .child(design_icon("info", 16., color))
-        .child(div().flex_1().min_w_0().truncate().child(text))
-        .tooltip(move |window, cx| text_tip(tooltip.clone(), window, cx))
 }
 
 /// 一个在接管或需要恢复的环境的系统 DNS：颜色档和说法。
