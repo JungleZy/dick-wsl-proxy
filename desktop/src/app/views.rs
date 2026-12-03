@@ -35,6 +35,8 @@ use super::theme::{
 };
 
 const LOG_ROW_HEIGHT: f32 = 54.;
+/// 首页环境卡片底条四周的留白：卡片的圆角和底条的圆角同心（12 − 6 = 6）。
+const HOME_STRIP_PADDING: f32 = 6.;
 
 /// Editing an environment enables systemd and then terminates the distribution.
 const EDIT_RESTART_WARNING: &str =
@@ -1484,19 +1486,16 @@ impl Desktop {
     /// 首页中间的环境卡片：每个发行版一张卡，两个状态标记和这个环境自己的
     /// 启停按钮；点卡片打开它的详情。卡片两列铺开，行多时这里自己滚。
     /// 首页的环境卡片：固定宽高、横向排列，超出时这一行自己横向滚动；点卡片打开详情。
-    pub(crate) fn home_environment_cards(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(crate) fn home_environment_cards(&self, cx: &Context<Self>) -> Div {
         let locked = self.locked();
+        // 可滚动的一层放在底条的留白里面：滚动只按矩形裁，卡片贴着底条边时会盖住
+        // 底条的圆角，留出 6px 后卡片怎么滚都碰不到它。
         let mut row = div()
             .id("home-environments")
             .flex()
             .flex_row()
             .gap_2()
-            .h(px(100.))
-            .flex_shrink_0()
-            // 卡片少时右边也是这条底色，不露出页面底色。
-            .px_2()
-            .bg(rgb(SURFACE))
-            .rounded(px(RADIUS_CONTROL))
+            .size_full()
             .overflow_x_scroll();
         for (index, distro) in self.distributions.iter().enumerate() {
             row = row.child(self.home_environment_tile(index, distro, locked, cx));
@@ -1517,10 +1516,18 @@ impl Desktop {
                     ),
             );
         }
-        row
+        // 底条和下面的流量卡、事件时间线卡一样用 12px；四周留 6px，里面的卡片
+        // 取 6px 同心圆角（12 − 6）。卡片少时右边也是这条底色，不露出页面底色。
+        div()
+            .h(px(HOME_STRIP_PADDING * 2. + 100.))
+            .flex_shrink_0()
+            .p(px(HOME_STRIP_PADDING))
+            .bg(rgb(SURFACE))
+            .rounded(px(RADIUS_CARD))
+            .child(row)
     }
 
-    /// 首页的一张环境卡：200 × 140，名称、住宅地址、两个标记和启停按钮。
+    /// 首页的一张环境卡：200 × 100，名称、住宅地址、接管标记和启停按钮。
     fn home_environment_tile(
         &self,
         index: usize,
