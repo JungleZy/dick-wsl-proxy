@@ -869,6 +869,11 @@ impl Desktop {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 开机自启后第一次叫出主窗口：要经过 gpui 激活，窗口才会摆成打开时给的
+        // 位置和大小；直接显示会停在 Windows 的默认大小（`tray::show_main_window`）。
+        if super::tray::take_first_show() {
+            window.activate_window();
+        }
         self.refresh_environment_progress(cx);
         self.update_tick(window, cx);
         while let Ok(reply) = self.replies.try_recv() {

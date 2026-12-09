@@ -79,10 +79,28 @@ static TRAY_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 /// window belong to the same process and gpui window class, so the main window
 /// cannot be told apart from them by enumeration.
 static MAIN_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// 主窗口已经按打开时给的位置和大小摆好，可以直接 `ShowWindow`。
+/// 隐藏打开（开机自启）时 gpui 先不摆，要等第一次激活窗口才摆。
+static MAIN_WINDOW_PLACED: AtomicBool = AtomicBool::new(false);
+/// 主窗口还没摆好时有人要显示它，等界面线程交给 gpui 显示（[`take_first_show`]）。
+static FIRST_SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Records the main window's handle; called once right after it is created.
-pub(crate) fn set_main_window(hwnd: HWND) {
+/// `shown`：窗口打开时就显示了，gpui 已经摆好位置和大小。
+pub(crate) fn set_main_window(hwnd: HWND, shown: bool) {
     MAIN_WINDOW.store(hwnd, Ordering::Release);
+    MAIN_WINDOW_PLACED.store(shown, Ordering::Release);
+}
+
+/// 主窗口还没摆好、又有人要显示它时返回 true，只返回一次。界面线程每次刷新时调用，
+/// 返回 true 就用 gpui 的 `activate_window` 显示主窗口：gpui 到这时才把隐藏打开的窗口
+/// 摆成打开时给的位置和大小。之后的显示都由 [`show_main_window`] 直接处理。
+pub(crate) fn take_first_show() -> bool {
+    if !FIRST_SHOW_REQUESTED.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    MAIN_WINDOW_PLACED.store(true, Ordering::Release);
+    true
 }
 /// What the interface last published.
 static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot::INITIAL);
@@ -419,7 +437,17 @@ fn sync_animation(hwnd: HWND) {
     }
 }
 
+/// 显示主窗口并放到前台。托盘线程和界面线程都会调用。
+///
+/// 开机自启时主窗口是隐藏打开的，gpui 只记下打开时给的位置和大小，要等它自己激活窗口
+/// 时才摆上去。这时直接 `ShowWindow`，窗口会停在 Windows 默认的位置和大小，主窗口又
+/// 不能拖动改大小。所以第一次只记下请求，由界面线程下一次刷新时交给 gpui 显示
+/// （[`take_first_show`]）。
 pub(crate) fn show_main_window() {
+    if !MAIN_WINDOW_PLACED.load(Ordering::Acquire) {
+        FIRST_SHOW_REQUESTED.store(true, Ordering::Release);
+        return;
+    }
     let hwnd = find_main_window(null_mut());
     if !hwnd.is_null() {
         // SAFETY: the handle is only a lookup key; a destroyed window makes the

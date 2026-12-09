@@ -60,13 +60,15 @@ pub fn run() {
             options.is_resizable = false;
             options.window_min_size = Some(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)));
             // 开机自启时先不显示主窗口，托盘图标出来后就一直藏着（决策 49）。
+            // 这样打开的窗口 gpui 还没摆上面的位置和大小，第一次显示要交给界面线程
+            // 用 gpui 激活（`tray::show_main_window`）。
             let to_tray = autostart::started_to_tray();
             options.show = !to_tray;
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title(TITLE);
                 // 托盘靠这个句柄找主窗口（显示、藏起、退出时关闭）；按枚举找会把
                 // 同进程的状态岛、应用窗口错认成主窗口。
-                tray::set_main_window(island::hwnd_of(window));
+                tray::set_main_window(island::hwnd_of(window), !to_tray);
                 window.on_window_should_close(cx, |_window, cx| {
                     let closing = if tray::consume_exit_request() {
                         true
