@@ -207,7 +207,7 @@ The first time the main window opens, a guided tour starts and walks through the
 1. **Settings**: under **Network and DNS**, check the host SOCKS5 address, adjust DNS if needed, and click **Save settings**. A fresh install must save once before any takeover can start.
 2. **Rules**: fill the direct rules one per line in three columns (IP / CIDR, exact domain, domain suffix), then click **Save rules**. A new configuration store comes pre-filled with suffixes of common services in mainland China.
 3. **Environments**: click the distribution to take over. The **Residential proxy** section of its details is read-only (protocol, server, username, password and ingress port; the app assigns the port). To change it, click **Edit** at the top right:
-   - in the **Residential proxy** section, pick the protocol (SOCKS5 or HTTP, whichever the provider gives for the address), then enter its server IPv4, port, username and password (the password is shown in plain text);
+   - in the **Residential proxy** section, pick the protocol (SOCKS5 or HTTP, whichever the provider gives for the address), then enter its server address, port, username and password (the password is shown in plain text). The server address is an IPv4 address or a domain name, without `http://` or a port; a domain name is resolved by the host SOCKS5, so a takeover never asks this machine's DNS for it;
    - click **Save** at the bottom of the form. When only the residential proxy changed, only it is saved, with no component reinstall and no restart; each environment is saved separately.
    - To check the residential proxy first, click **Test** at the bottom right of the **Residential proxy** section. It asks for confirmation, because the direct path sends the username and password in plain text without the first hop; the result opens in a dialog.
 4. Click **Start**: every row of the environment list has it on the right, and so do the environment cards on the home page; at the top right of the details it is **Takeover**, and the tray menu's **Start or stop takeover** can start each environment too. Without a saved residential proxy, or with unsaved changes on a page, a notification at the top right of the window says why instead of starting.
@@ -335,7 +335,7 @@ If the blockers include `capability.kernel.*` or `baseline.ip*tables*`, the shar
 
 ### Import the residential proxy settings
 
-Residential proxies are saved per environment, so the import names the distribution with `--target` (name or registry GUID). Prepare an `.env` file. These four keys are required, and `ip` must be IPv4; for an HTTP residential proxy add `protocol=http` (the default is `socks5`), and the username must then not contain a colon:
+Residential proxies are saved per environment, so the import names the distribution with `--target` (name or registry GUID). Prepare an `.env` file. These four keys are required, and `ip` is the server's IPv4 address or domain name (without `http://` or a port); for an HTTP residential proxy add `protocol=http` (the default is `socks5`), and the username must then not contain a colon:
 
 ```ini
 ip=203.0.113.10
@@ -604,7 +604,7 @@ Issues and pull requests are welcome. Contributions of code and documentation ar
 - Residential proxy credentials are stored in plain text in `desktop.sqlite` next to the EXE, protected only by the Windows account's file permissions.
 - The keyring the app gives the distribution's users has no password, so passwords that Chrome and similar programs store in it are kept in plain text in that user's home directory, readable by anyone who can read the directory.
 - The named pipe between the desktop app and the backend accepts only processes of the same Windows account whose integrity level is not lower than the backend's ([decision 21](docs/decisions.md)). When the backend runs as administrator, normal-privilege processes cannot reach it.
-- The direct path of the residential proxy test sends the residential username and password in plain text without the first hop, and the residential provider sees your real IP. The app therefore asks for confirmation before testing.
+- The direct path of the residential proxy test sends the residential username and password in plain text without the first hop, and the residential provider sees your real IP; when the server is a domain name, this path also looks it up with this machine's DNS. The app therefore asks for confirmation before testing.
 - "Export redacted diagnostics" keeps only states and numeric counters, with no destination addresses, domains or credentials; still treat the file as internal.
 - Release packages are unsigned and nobody has yet confirmed the third-party redistribution obligations; from v0.1.12 on they are still published as regular releases, and each release note lists both under its known limitations. Packages released after v0.1.11 carry a GitHub build provenance attestation; see [Installation](#installation).
 - This project does not defend against a local administrator or against root inside the target distribution.

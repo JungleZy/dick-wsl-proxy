@@ -2,7 +2,8 @@
 //! through the first hop, or neither. Takeover traffic always uses the chain;
 //! this probe only reports what each path can do.
 
-use std::net::{SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,8 +11,8 @@ use serde_json::{Value, json};
 
 use super::dialer::ChainTarget;
 use super::http_connect::{self, Refusal};
-use super::{AuthPacket, Policy, connect, expect, receive, remaining, send};
-use crate::credential::Protocol;
+use super::{AuthPacket, Policy, connect, connect_residential, expect, receive, remaining, send};
+use crate::credential::{Endpoint, Protocol};
 
 /// Each path gets its own deadline, handshakes included. Both run at once, so
 /// the request holds the controller for at most this long.
@@ -43,8 +44,16 @@ impl Policy {
 
     fn probe_direct(&self) -> Outcome {
         let deadline = Instant::now() + PROBE_TIMEOUT;
-        let mut stream =
-            open(self.residential.endpoint(), deadline).ok_or("residential_unreachable")?;
+        let addresses = match self.residential.endpoint() {
+            Endpoint::Address(address) => vec![*address],
+            Endpoint::Name(name, port) => {
+                resolve(name, *port, deadline).ok_or("residential_unresolved")?
+            }
+        };
+        let mut stream = addresses
+            .into_iter()
+            .find_map(|address| open(address, deadline))
+            .ok_or("residential_unreachable")?;
         self.residential_handshake(&mut stream, deadline)
     }
 
@@ -54,7 +63,7 @@ impl Policy {
         send(&mut stream, &[5, 1, 0], deadline)
             .and_then(|()| expect(&mut stream, &[5, 0], deadline, "rejected"))
             .map_err(|_| "first_hop_rejected")?;
-        connect(&mut stream, self.residential.endpoint(), deadline)
+        connect_residential(&mut stream, self.residential.endpoint(), deadline)
             .map_err(|_| "first_hop_connect_rejected")?;
         self.residential_handshake(&mut stream, deadline)
     }
@@ -101,6 +110,31 @@ impl Policy {
             Refusal::Malformed | Refusal::Broken(_) => "residential_not_http",
         })
     }
+}
+
+/// This machine's own DNS answer for the residential server's name. Only the
+/// direct path needs it: the chain leaves the name to the first hop. The
+/// system resolver takes no timeout, so it runs on a thread of its own, left
+/// behind when it outlasts the deadline.
+fn resolve(name: &str, port: u16, deadline: Instant) -> Option<Vec<SocketAddrV4>> {
+    let name = name.to_owned();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut found = Vec::new();
+        if let Ok(addresses) = (name.as_str(), port).to_socket_addrs() {
+            for address in addresses {
+                if let SocketAddr::V4(address) = address {
+                    found.push(address);
+                }
+            }
+        }
+        // The probe may have given up already.
+        let _ = sender.send(found);
+    });
+    receiver
+        .recv_timeout(remaining(deadline).ok()?)
+        .ok()
+        .filter(|found| !found.is_empty())
 }
 
 fn open(endpoint: SocketAddrV4, deadline: Instant) -> Option<TcpStream> {

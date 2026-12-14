@@ -120,7 +120,7 @@ impl Desktop {
         let fields = Fields {
             log_search: input(window, cx, "搜索消息、来源或目标", false),
             first_hop: input(window, cx, "宿主 SOCKS5：IPv4:端口", false),
-            residential_ip: input(window, cx, "住宅服务器 IPv4", false),
+            residential_ip: input(window, cx, "IPv4 或域名，例如 gate.example.com", false),
             residential_port: input(window, cx, "住宅服务器端口", false),
             residential_username: input(window, cx, "用户名", false),
             residential_password: input(window, cx, "密码", false),

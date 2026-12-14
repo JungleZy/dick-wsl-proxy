@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::credential::{self, Residential};
+use crate::credential::{self, Endpoint, Residential};
 
 mod dialer;
 pub(crate) mod domestic;
@@ -213,7 +213,8 @@ const MAX_UDP_DATAGRAM: usize = 65_535;
 /// UDP association remains behind the configured first hop.
 pub(crate) struct UdpChain {
     socket: UdpSocket,
-    residential_relay: SocketAddrV4,
+    /// The residential server's UDP relay, as the first hop is told it.
+    residential_relay: UdpTarget,
     target: UdpTarget,
     /// Kept alive as long as the association, e.g. a fake-ip lease.
     _held: Option<Box<dyn std::any::Any + Send + Sync>>,
@@ -223,9 +224,11 @@ pub(crate) struct UdpChain {
     _residential_control: TcpStream,
 }
 
-/// Where a chained UDP mapping sends. A name is resolved by the residential
-/// proxy; its replies then come from the address it chose, which the first
-/// reply on the target port pins for the rest of the mapping.
+/// Where one layer of a chained UDP mapping sends. A name is resolved by the
+/// proxy that forwards that layer: the residential proxy for a target, the
+/// first hop for a residential server given by name. Its replies then come
+/// from the address it chose, which the first reply on the target port pins
+/// for the rest of the mapping.
 enum UdpTarget {
     Address(SocketAddr),
     Name {
@@ -235,7 +238,7 @@ enum UdpTarget {
     },
 }
 
-/// Where a residential UDP reply says it came from. Some proxies echo the
+/// Where one layer of a UDP reply says it came from. Some proxies echo the
 /// name a datagram was sent to instead of the address they resolved.
 enum ReplySource<'a> {
     Address(SocketAddr),
@@ -243,6 +246,22 @@ enum ReplySource<'a> {
 }
 
 impl UdpTarget {
+    fn named(name: &str, port: u16) -> Self {
+        Self::Name {
+            name: name.to_owned(),
+            port,
+            pinned: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// `payload` in a SOCKS5 UDP layer addressed here.
+    fn wrap(&self, payload: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Address(address) => UdpChain::packet(*address, payload),
+            Self::Name { name, port, .. } => UdpChain::named_packet(name, *port, payload),
+        }
+    }
+
     fn accepts(&self, source: ReplySource<'_>) -> bool {
         let origin = match (self, source) {
             (Self::Name { name, port, .. }, ReplySource::Name(echoed, echoed_port)) => {
@@ -309,58 +328,48 @@ impl UdpChain {
         packet
     }
 
-    /// The residential reply inside a first-hop reply: where it came from,
-    /// and its payload.
-    fn split_packet(
-        bytes: &[u8],
-        expected_source: SocketAddr,
-    ) -> io::Result<(ReplySource<'_>, &[u8])> {
+    /// One SOCKS5 UDP layer of a reply: where it came from, and what it
+    /// carries.
+    fn split_layer(bytes: &[u8]) -> io::Result<(ReplySource<'_>, &[u8])> {
         if bytes.len() < 4 || bytes[..3] != [0, 0, 0] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid nested SOCKS5 UDP response",
             ));
         }
-        let (source, source_end) = decode_udp_address(bytes, 3)?;
-        if !same_endpoint(source, expected_source) {
+        if bytes[3] == 3 {
+            let length = usize::from(*bytes.get(4).unwrap_or(&0));
+            let end = 5 + length + 2;
+            if length == 0 || bytes.len() < end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated nested SOCKS5 UDP name",
+                ));
+            }
+            let port = u16::from_be_bytes([bytes[end - 2], bytes[end - 1]]);
+            return Ok((
+                ReplySource::Name(&bytes[5..5 + length], port),
+                &bytes[end..],
+            ));
+        }
+        let (origin, end) = decode_udp_address(bytes, 3)?;
+        Ok((ReplySource::Address(origin), &bytes[end..]))
+    }
+
+    fn parse_packet<'a>(
+        bytes: &'a [u8],
+        relay: &UdpTarget,
+        target: &UdpTarget,
+    ) -> io::Result<&'a [u8]> {
+        let (source, inner) = Self::split_layer(bytes)?;
+        if !relay.accepts(source) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected nested SOCKS5 UDP source",
             ));
         }
         // The outer relay's payload is itself an inner SOCKS5 UDP response.
-        let inner = &bytes[source_end..];
-        if inner.len() < 4 || inner[..3] != [0, 0, 0] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid residential SOCKS5 UDP response",
-            ));
-        }
-        if inner[3] == 3 {
-            let length = usize::from(*inner.get(4).unwrap_or(&0));
-            let end = 5 + length + 2;
-            if length == 0 || inner.len() < end {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated residential SOCKS5 UDP name",
-                ));
-            }
-            let port = u16::from_be_bytes([inner[end - 2], inner[end - 1]]);
-            return Ok((
-                ReplySource::Name(&inner[5..5 + length], port),
-                &inner[end..],
-            ));
-        }
-        let (origin, origin_end) = decode_udp_address(inner, 3)?;
-        Ok((ReplySource::Address(origin), &inner[origin_end..]))
-    }
-
-    fn parse_packet<'a>(
-        bytes: &'a [u8],
-        expected_source: impl Into<SocketAddr>,
-        target: &UdpTarget,
-    ) -> io::Result<&'a [u8]> {
-        let (source, payload) = Self::split_packet(bytes, expected_source.into())?;
+        let (source, payload) = Self::split_layer(inner)?;
         if !target.accepts(source) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -377,11 +386,7 @@ impl UdpChain {
                 "nested SOCKS5 UDP payload is too large",
             ));
         }
-        let inner = match &self.target {
-            UdpTarget::Address(address) => Self::packet(*address, payload),
-            UdpTarget::Name { name, port, .. } => Self::named_packet(name, *port, payload),
-        };
-        let outer = Self::packet(SocketAddr::V4(self.residential_relay), &inner);
+        let outer = self.residential_relay.wrap(&self.target.wrap(payload));
         let sent = self.socket.send(&outer)?;
         if sent == outer.len() {
             Ok(payload.len())
@@ -410,12 +415,8 @@ impl UdpChain {
             return Ok(size);
         }
         let size = self.socket.recv(buffer)?;
-        let payload = Self::parse_packet(
-            &buffer[..size],
-            SocketAddr::V4(self.residential_relay),
-            &self.target,
-        )?
-        .len();
+        let payload =
+            Self::parse_packet(&buffer[..size], &self.residential_relay, &self.target)?.len();
         // The payload is always the tail of the datagram, after both headers.
         buffer.copy_within(size - payload..size, 0);
         Ok(payload)
@@ -545,14 +546,19 @@ impl Policy {
         config: Validated,
         residential: Residential,
     ) -> Result<Self, String> {
-        if residential.endpoint().ip().is_loopback() && !config.allow_loopback_residential {
+        // `None` for a host name: only the first hop learns its address, so
+        // there is nothing to compare here.
+        let server = residential.endpoint().address();
+        if server.is_some_and(|server| server.ip().is_loopback())
+            && !config.allow_loopback_residential
+        {
             return Err("loopback residential endpoint requires explicit laboratory opt-in".into());
         }
-        if config.first_hop == residential.endpoint()
+        if server == Some(config.first_hop)
             || config.dns_upstream == config.first_hop
-            || config.dns_upstream == residential.endpoint()
+            || server == Some(config.dns_upstream)
             || config.direct_dns.as_ref().is_some_and(|(upstream, _)| {
-                *upstream == config.first_hop || *upstream == residential.endpoint()
+                *upstream == config.first_hop || server == Some(*upstream)
             })
         {
             return Err("policy contains an endpoint loop".into());
@@ -588,11 +594,22 @@ impl Policy {
     /// to the next one: the desktop shows the address the exit check is
     /// against, not the one saved since. Never the username or password.
     pub(crate) fn public_summary(&self) -> serde_json::Value {
-        serde_json::json!({"first_hop":self.first_hop,"residential":self.residential.endpoint(),"residential_protocol":self.residential.protocol().as_str(),"credential":self.credential_ref,"dns_upstream":self.dns_upstream,"dns_tls_name":self.dns_tls_name,"health_domain":self.health_domain,"tunnels":self.dialer.report()})
+        serde_json::json!({"first_hop":self.first_hop,"residential":self.residential.endpoint().to_string(),"residential_protocol":self.residential.protocol().as_str(),"credential":self.credential_ref,"dns_upstream":self.dns_upstream,"dns_tls_name":self.dns_tls_name,"health_domain":self.health_domain,"tunnels":self.dialer.report()})
     }
 
-    pub(crate) fn matches_residence(&self, ip: Ipv4Addr) -> bool {
-        self.residential.endpoint().ip() == &ip
+    /// Whether `ip` is the residential server's own address; `None` when the
+    /// server is given by name, which leaves nothing to compare with.
+    pub(crate) fn matches_residence(&self, ip: Ipv4Addr) -> Option<bool> {
+        self.residential
+            .endpoint()
+            .address()
+            .map(|server| *server.ip() == ip)
+    }
+
+    /// Whether `dest` is the residential server itself. Never true for a
+    /// server given by name: its address is not known here.
+    fn is_residential_server(&self, dest: SocketAddrV4) -> bool {
+        self.residential.endpoint().address() == Some(dest)
     }
 
     /// Establishes first-hop SOCKS5 -> authenticated residential proxy (SOCKS5
@@ -600,7 +617,7 @@ impl Policy {
     /// The single deadline covers both handshakes, including partial reads and writes.
     pub fn chain(&self, dest: SocketAddrV4) -> Result<TcpStream, String> {
         if dest == self.first_hop
-            || dest == self.residential.endpoint()
+            || self.is_residential_server(dest)
             || (dest != self.dns_upstream && !valid_endpoint(dest, cfg!(test)))
         {
             return Err("chain destination is reserved or unsupported".into());
@@ -624,7 +641,7 @@ impl Policy {
     pub(crate) fn probe_connect(&self, target: &ChainTarget) -> Result<Duration, String> {
         if let ChainTarget::Address(SocketAddr::V4(dest)) = target
             && (*dest == self.first_hop
-                || *dest == self.residential.endpoint()
+                || self.is_residential_server(*dest)
                 || !valid_endpoint(*dest, false))
         {
             return Err("probe destination is reserved or unsupported".into());
@@ -652,11 +669,7 @@ impl Policy {
         if !valid_chain_name(name) || port == 0 {
             return Err("UDP chain name is not a valid host name".into());
         }
-        self.associate(UdpTarget::Name {
-            name: name.to_owned(),
-            port,
-            pinned: std::sync::Mutex::new(None),
-        })
+        self.associate(UdpTarget::named(name, port))
     }
 
     pub(crate) fn chain_udp(&self, dest: impl Into<SocketAddr>) -> Result<UdpChain, String> {
@@ -664,7 +677,7 @@ impl Policy {
         let valid = match dest {
             SocketAddr::V4(dest) => {
                 dest != self.first_hop
-                    && dest != self.residential.endpoint()
+                    && !self.is_residential_server(dest)
                     && dest != self.dns_upstream
                     && valid_endpoint(dest, cfg!(test))
             }
@@ -690,7 +703,13 @@ impl Policy {
             .set_nodelay(true)
             .map_err(|_| "cannot configure first-hop UDP control socket".to_string())?;
         negotiate_no_auth(&mut first_control, deadline)?;
-        let first_relay = udp_associate(&mut first_control, self.first_hop, deadline, "first-hop")?;
+        let first_relay = udp_associate(&mut first_control, deadline, "first-hop")?;
+        // An unspecified relay address means the proxy that was asked.
+        let first_relay = if first_relay.ip().is_unspecified() {
+            SocketAddrV4::new(*self.first_hop.ip(), first_relay.port())
+        } else {
+            first_relay
+        };
 
         let mut residential_control =
             TcpStream::connect_timeout(&SocketAddr::V4(self.first_hop), remaining(deadline)?)
@@ -699,7 +718,7 @@ impl Policy {
             .set_nodelay(true)
             .map_err(|_| "cannot configure residential UDP control socket".to_string())?;
         negotiate_no_auth(&mut residential_control, deadline)?;
-        connect(
+        connect_residential(
             &mut residential_control,
             self.residential.endpoint(),
             deadline,
@@ -720,12 +739,8 @@ impl Policy {
             deadline,
             "residential UDP authentication rejected",
         )?;
-        let residential_relay = udp_associate(
-            &mut residential_control,
-            self.residential.endpoint(),
-            deadline,
-            "residential",
-        )?;
+        let bound = udp_associate(&mut residential_control, deadline, "residential")?;
+        let residential_relay = residential_relay(self.residential.endpoint(), bound);
 
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .map_err(|error| format!("bind nested UDP socket: {error}"))?;
@@ -784,7 +799,7 @@ impl Policy {
     /// Only the DNS owner is permitted to pass dns_upstream directly to chain().
     pub fn is_reserved_endpoint(&self, dest: SocketAddrV4) -> bool {
         dest == self.first_hop
-            || dest == self.residential.endpoint()
+            || self.is_residential_server(dest)
             || dest == self.dns_upstream
             || !valid_endpoint(dest, cfg!(test))
     }
@@ -1100,9 +1115,21 @@ fn negotiate_no_auth(stream: &mut TcpStream, deadline: Instant) -> Result<(), St
     )
 }
 
+/// Where the residential server's UDP relay is, from its UDP ASSOCIATE reply.
+/// An unspecified address means the server itself; one given by name is then
+/// named to the first hop's relay as well, as it was for the TCP connection.
+fn residential_relay(server: &Endpoint, bound: SocketAddrV4) -> UdpTarget {
+    let address = match server {
+        _ if !bound.ip().is_unspecified() => bound,
+        Endpoint::Address(server) => SocketAddrV4::new(*server.ip(), bound.port()),
+        Endpoint::Name(name, _) => return UdpTarget::named(name, bound.port()),
+    };
+    UdpTarget::Address(SocketAddr::V4(address))
+}
+
+/// The relay address a UDP ASSOCIATE reply names, which may be unspecified.
 fn udp_associate(
     stream: &mut TcpStream,
-    fallback_ip: SocketAddrV4,
     deadline: Instant,
     label: &str,
 ) -> Result<SocketAddrV4, String> {
@@ -1152,14 +1179,22 @@ fn udp_associate(
     if port == 0 {
         return Err("SOCKS5 UDP relay returned zero port".into());
     }
-    Ok(SocketAddrV4::new(
-        if address.is_unspecified() {
-            *fallback_ip.ip()
-        } else {
-            address
-        },
-        port,
-    ))
+    Ok(SocketAddrV4::new(address, port))
+}
+
+/// The first hop's CONNECT to the residential server. A server given by name
+/// goes out as that name (address type 3), so the first hop resolves it.
+fn connect_residential(
+    stream: &mut TcpStream,
+    server: &Endpoint,
+    deadline: Instant,
+) -> Result<(), String> {
+    let target = match server {
+        Endpoint::Address(address) => ChainTarget::Address(SocketAddr::V4(*address)),
+        Endpoint::Name(name, port) => ChainTarget::Name(name.clone(), *port),
+    };
+    send(stream, &dialer::target_request(&target)?, deadline)?;
+    connect_reply(stream, deadline)
 }
 
 fn connect(stream: &mut TcpStream, dest: SocketAddrV4, deadline: Instant) -> Result<(), String> {
@@ -1410,43 +1445,76 @@ mod tests {
         let inner = UdpChain::packet(target, payload);
         let outer = UdpChain::packet(relay, &inner);
         let expected = UdpTarget::Address(SocketAddr::V4(target));
+        let relay = UdpTarget::Address(SocketAddr::V4(relay));
         assert_eq!(
-            UdpChain::parse_packet(&outer, relay, &expected).unwrap(),
+            UdpChain::parse_packet(&outer, &relay, &expected).unwrap(),
             payload
         );
-        let wrong: SocketAddrV4 = "198.51.100.8:53000".parse().unwrap();
-        assert!(UdpChain::parse_packet(&outer, wrong, &expected).is_err());
+        let wrong = UdpTarget::Address("198.51.100.8:53000".parse().unwrap());
+        assert!(UdpChain::parse_packet(&outer, &wrong, &expected).is_err());
     }
 
     #[test]
     fn named_udp_target_pins_the_first_reply_source_on_its_port() {
         let relay: SocketAddrV4 = "198.51.100.7:53000".parse().unwrap();
-        let target = UdpTarget::Name {
-            name: "media.example.com".into(),
-            port: 443,
-            pinned: std::sync::Mutex::new(None),
-        };
+        let from = UdpTarget::Address(SocketAddr::V4(relay));
+        let target = UdpTarget::named("media.example.com", 443);
         let reply = |source: &str| {
             let source: SocketAddrV4 = source.parse().unwrap();
             UdpChain::packet(relay, &UdpChain::packet(source, b"reply"))
         };
         // Another port never pins.
-        assert!(UdpChain::parse_packet(&reply("203.0.113.9:444"), relay, &target).is_err());
+        assert!(UdpChain::parse_packet(&reply("203.0.113.9:444"), &from, &target).is_err());
         assert_eq!(
-            UdpChain::parse_packet(&reply("203.0.113.9:443"), relay, &target).unwrap(),
+            UdpChain::parse_packet(&reply("203.0.113.9:443"), &from, &target).unwrap(),
             b"reply"
         );
-        assert!(UdpChain::parse_packet(&reply("203.0.113.10:443"), relay, &target).is_err());
-        assert!(UdpChain::parse_packet(&reply("203.0.113.9:443"), relay, &target).is_ok());
+        assert!(UdpChain::parse_packet(&reply("203.0.113.10:443"), &from, &target).is_err());
+        assert!(UdpChain::parse_packet(&reply("203.0.113.9:443"), &from, &target).is_ok());
         // A proxy that echoes the name is accepted on the name and port.
         let echoed = UdpChain::named_packet("Media.Example.com", 443, b"named");
         let outer = UdpChain::packet(relay, &echoed);
         assert_eq!(
-            UdpChain::parse_packet(&outer, relay, &target).unwrap(),
+            UdpChain::parse_packet(&outer, &from, &target).unwrap(),
             b"named"
         );
         let other = UdpChain::packet(relay, &UdpChain::named_packet("other.example", 443, b"x"));
-        assert!(UdpChain::parse_packet(&other, relay, &target).is_err());
+        assert!(UdpChain::parse_packet(&other, &from, &target).is_err());
+    }
+
+    #[test]
+    fn a_residential_server_given_by_name_relays_udp_by_that_name() {
+        let server = Endpoint::Name("gate.example".into(), 1080);
+        // An unspecified relay address means the server: the first hop gets
+        // its name, and the address it picked is pinned by the first reply.
+        let relay = residential_relay(&server, "0.0.0.0:53000".parse().unwrap());
+        let target = UdpTarget::Address("203.0.113.9:443".parse().unwrap());
+        let inner = target.wrap(b"query");
+        assert_eq!(
+            relay.wrap(&inner),
+            [
+                &[0, 0, 0, 3, 12][..],
+                b"gate.example",
+                &53000u16.to_be_bytes(),
+                &inner
+            ]
+            .concat()
+        );
+        let reply = |from: &str| UdpChain::packet(from.parse::<SocketAddr>().unwrap(), &inner);
+        let first = reply("198.51.100.7:53000");
+        assert_eq!(
+            UdpChain::parse_packet(&first, &relay, &target).unwrap(),
+            b"query"
+        );
+        let other = reply("198.51.100.8:53000");
+        assert!(UdpChain::parse_packet(&other, &relay, &target).is_err());
+        // A relay that names its own address is used as it is.
+        let relay = residential_relay(&server, "198.51.100.7:53000".parse().unwrap());
+        assert_eq!(relay.wrap(&inner), first);
+        // A literal server keeps standing in with its own address.
+        let server = Endpoint::Address("198.51.100.7:1080".parse().unwrap());
+        let relay = residential_relay(&server, "0.0.0.0:53000".parse().unwrap());
+        assert_eq!(relay.wrap(&inner), first);
     }
 
     #[test]
@@ -1467,7 +1535,7 @@ mod tests {
         assert_eq!(
             UdpChain::parse_packet(
                 &outer,
-                SocketAddr::V4(relay),
+                &UdpTarget::Address(SocketAddr::V4(relay)),
                 &UdpTarget::Address(SocketAddr::V6(target))
             )
             .unwrap(),
@@ -2055,7 +2123,9 @@ mod tests {
         assert!(policy.has_domain_allowlist());
         assert!(policy.is_reserved_endpoint(policy.dns_upstream()));
         assert!(policy.chain(policy.first_hop).is_err());
-        assert!(policy.chain(policy.residential.endpoint()).is_err());
+        let server = policy.residential.endpoint().address().unwrap();
+        assert!(policy.chain(server).is_err());
+        assert_eq!(policy.matches_residence(*server.ip()), Some(true));
     }
 
     #[test]
@@ -2197,6 +2267,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_residential_server_given_by_name_is_resolved_by_the_first_hop() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let settings = crate::desktop_store::ResidentialSettings {
+            protocol: credential::Protocol::Socks5,
+            ip: "gate.example".into(),
+            port: 7777,
+            username: "fixture-user".into(),
+            password: "fixture-password".into(),
+        };
+        let policy = Policy::assemble(
+            Validated::new(config(endpoint(&first))).unwrap(),
+            credential::from_settings(&settings).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(policy.public_summary()["residential"], "gate.example:7777");
+        let exit = Ipv4Addr::new(198, 51, 100, 9);
+        assert_eq!(policy.matches_residence(exit), None);
+        let hop = thread::spawn(move || {
+            let mut stream = accept(&first);
+            assert_eq!(read::<3>(&mut stream), [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            // The name goes out as it is (address type 3), never an address.
+            assert_eq!(read::<5>(&mut stream), [5, 1, 0, 3, 12]);
+            assert_eq!(&read::<12>(&mut stream), b"gate.example");
+            assert_eq!(read::<2>(&mut stream), 7777u16.to_be_bytes());
+            success(&mut stream);
+            assert_eq!(read::<3>(&mut stream), [5, 1, 2]);
+            stream.write_all(&[5, 2]).unwrap();
+            read_credentials(&mut stream);
+            stream.write_all(&[1, 0]).unwrap();
+            request(&mut stream, "192.0.2.1:443".parse().unwrap());
+            success(&mut stream);
+        });
+        drop(policy.chain("192.0.2.1:443".parse().unwrap()).unwrap());
+        hop.join().unwrap();
     }
 
     #[test]

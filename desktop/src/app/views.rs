@@ -2126,7 +2126,7 @@ impl Desktop {
                             .child(div().text_sm().child("住宅代理"))
                             .child(info_tip(
                                 "environment-residential-tip",
-                                "这个环境接管时用的住宅代理。协议按服务商给的地址选；HTTP 代理只能转发 TCP。",
+                                "这个环境接管时用的住宅代理。协议按服务商给的地址选；HTTP 代理只能转发 TCP。服务器地址填 IPv4 或域名，不带 http:// 和端口；域名由宿主 SOCKS5 解析。",
                             )),
                     )
                     .child(
@@ -2150,7 +2150,7 @@ impl Desktop {
                 div()
                     .flex()
                     .gap_3()
-                    .child(self.field("服务器 IPv4", "", &self.fields.residential_ip, false).flex_1())
+                    .child(self.field("服务器地址", "", &self.fields.residential_ip, false).flex_1())
                     .child(
                         self.field("服务器端口", "", &self.fields.residential_port, false)
                             .w(px(128.)),

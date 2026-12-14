@@ -1080,8 +1080,17 @@ impl Desktop {
         } else {
             "SOCKS5 的用户名和密码是明文"
         };
+        // 经宿主 SOCKS5 的那一路把域名交给它解析，只有直连这一路要问本机 DNS。
+        let lookup = if residential["ip"]
+            .as_str()
+            .is_some_and(|ip| ip.trim().parse::<std::net::Ipv4Addr>().is_err())
+        {
+            "服务器填的是域名，直连那一条还会用本机 DNS 查它的地址。"
+        } else {
+            ""
+        };
         let message = format!(
-            "将用这个环境已保存的住宅代理检测两条路：一条从 Windows 直接连住宅服务器，一条经宿主 SOCKS5 连过去。两条都会登录，并让住宅代理连一次 DNS 上游，各自最多 8 秒。直连那一条不经前置代理：{credentials}，会经本地网络直接发出，住宅服务商也会看到你的真实 IP。检测不改变接管状态和规则。"
+            "将用这个环境已保存的住宅代理检测两条路：一条从 Windows 直接连住宅服务器，一条经宿主 SOCKS5 连过去。两条都会登录，并让住宅代理连一次 DNS 上游，各自最多 8 秒。直连那一条不经前置代理：{credentials}，会经本地网络直接发出，住宅服务商也会看到你的真实 IP。{lookup}检测不改变接管状态和规则。"
         );
         let ok_view = cx.entity().clone();
         let cancel_view = ok_view.clone();

@@ -136,7 +136,7 @@ fn check_port(connection: &Connection, id: &str, port: u16) -> Result<(), String
 /// Empty means not configured yet; anything partly filled must parse.
 fn check_residential(residential: &ResidentialSettings) -> Result<(), String> {
     if !residential.is_blank() {
-        let _ = credential::from_settings(residential)?.endpoint();
+        credential::from_settings(residential)?;
     }
     if residential.ip.len() + residential.username.len() + residential.password.len() > MAX_TEXT {
         return Err("desktop_store_too_large".into());
@@ -513,7 +513,8 @@ mod tests {
         super::super::save(&path, record.profile, Some("0".into())).unwrap();
         save_environment(&path, "{1111}", proxy("198.51.100.1"), None, None).unwrap();
         let (_, residential, port) = load_runtime(&path, "{1111}").unwrap();
-        assert_eq!(residential.endpoint().ip().to_string(), "198.51.100.1");
+        let server = residential.endpoint().address().unwrap();
+        assert_eq!(server.ip().to_string(), "198.51.100.1");
         assert_eq!(port, 43531);
         assert_eq!(
             load_runtime(&path, "{2222}").err().unwrap(),

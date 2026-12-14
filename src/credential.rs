@@ -1,8 +1,8 @@
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::sync::atomic::{Ordering, compiler_fence};
 
-const MAGIC: &[u8; 5] = b"WSPC1";
 const MAX_ENV: usize = 16 * 1024;
 
 // Volatile stores prevent dead-store removal; all owned secret buffers use this on drop.
@@ -48,10 +48,72 @@ impl Protocol {
     }
 }
 
+/// Where the residential proxy listens. A host name stays a name: the first
+/// hop resolves it on every connection, so a takeover never asks this
+/// machine's own DNS for it. Deliberately not Debug, like `Residential`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    Address(SocketAddrV4),
+    Name(String, u16),
+}
+
+impl Endpoint {
+    fn parse(host: &str, port: u16) -> Result<Self, String> {
+        let endpoint = match host.parse::<Ipv4Addr>() {
+            Ok(ip) => Self::Address(SocketAddrV4::new(ip, port)),
+            Err(_) if valid_host_name(host) => Self::Name(host.to_owned(), port),
+            Err(_) => return Err("credential ip must be an IPv4 address or a host name".into()),
+        };
+        let valid = match &endpoint {
+            Self::Address(address) => valid_address(*address),
+            Self::Name(_, port) => *port != 0,
+        };
+        if !valid {
+            return Err(
+                "credential endpoint must be a unicast IPv4 address or a host name, with a port"
+                    .into(),
+            );
+        }
+        Ok(endpoint)
+    }
+
+    /// The literal address, or `None` for a host name.
+    pub(crate) fn address(&self) -> Option<SocketAddrV4> {
+        match self {
+            Self::Address(address) => Some(*address),
+            Self::Name(..) => None,
+        }
+    }
+
+    fn host(&self) -> String {
+        match self {
+            Self::Address(address) => address.ip().to_string(),
+            Self::Name(name, _) => name.clone(),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        match self {
+            Self::Address(address) => address.port(),
+            Self::Name(_, port) => *port,
+        }
+    }
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Address(address) => write!(f, "{address}"),
+            Self::Name(name, port) => write!(f, "{name}:{port}"),
+        }
+    }
+}
+
 // Deliberately neither Debug nor Serialize: the endpoint is also credential material.
 pub(crate) struct Residential {
-    endpoint: SocketAddrV4,
+    endpoint: Endpoint,
     protocol: Protocol,
+    /// The username's and the password's length, one byte each, then both.
     blob: Secret,
 }
 
@@ -60,7 +122,7 @@ pub(crate) struct Residential {
 impl Clone for Residential {
     fn clone(&self) -> Self {
         Self {
-            endpoint: self.endpoint,
+            endpoint: self.endpoint.clone(),
             protocol: self.protocol,
             blob: Secret(self.blob.0.clone()),
         }
@@ -74,15 +136,9 @@ impl Clone for Residential {
 pub(crate) fn from_settings(
     settings: &crate::desktop_store::ResidentialSettings,
 ) -> Result<Residential, String> {
-    let ip: Ipv4Addr = settings
-        .ip
-        .trim()
-        .parse()
-        .map_err(|_| "credential ip must be literal IPv4")?;
     build(
         settings.protocol,
-        ip,
-        settings.port,
+        Endpoint::parse(settings.ip.trim(), settings.port)?,
         settings.username.as_bytes(),
         settings.password.as_bytes(),
     )
@@ -90,8 +146,7 @@ pub(crate) fn from_settings(
 
 fn build(
     protocol: Protocol,
-    ip: Ipv4Addr,
-    port: u16,
+    endpoint: Endpoint,
     user: &[u8],
     password: &[u8],
 ) -> Result<Residential, String> {
@@ -103,55 +158,32 @@ fn build(
     if protocol == Protocol::Http && user.contains(&b':') {
         return Err("HTTP proxy username must not contain a colon".into());
     }
-    let mut blob = Secret(Vec::with_capacity(13 + user.len() + password.len()));
-    blob.0.extend_from_slice(MAGIC);
-    blob.0.extend_from_slice(&ip.octets());
-    blob.0.extend_from_slice(&port.to_be_bytes());
+    let mut blob = Secret(Vec::with_capacity(2 + user.len() + password.len()));
     blob.0.extend_from_slice(&[user_len, pass_len]);
     blob.0.extend_from_slice(user);
     blob.0.extend_from_slice(password);
-    Residential::decode(protocol, blob)
+    Ok(Residential {
+        endpoint,
+        protocol,
+        blob,
+    })
 }
 
 pub(crate) fn settings(residential: &Residential) -> crate::desktop_store::ResidentialSettings {
     let bytes = &residential.blob.0;
-    let user_len = bytes[11] as usize;
-    let pass_len = bytes[12] as usize;
+    let (user, password) = bytes[2..].split_at(bytes[0] as usize);
     crate::desktop_store::ResidentialSettings {
         protocol: residential.protocol,
-        ip: residential.endpoint.ip().to_string(),
+        ip: residential.endpoint.host(),
         port: residential.endpoint.port(),
-        username: String::from_utf8_lossy(&bytes[13..13 + user_len]).into_owned(),
-        password: String::from_utf8_lossy(&bytes[13 + user_len..13 + user_len + pass_len])
-            .into_owned(),
+        username: String::from_utf8_lossy(user).into_owned(),
+        password: String::from_utf8_lossy(password).into_owned(),
     }
 }
 
 impl Residential {
-    fn decode(protocol: Protocol, blob: Secret) -> Result<Self, String> {
-        let b = &blob.0;
-        if b.len() < 13 || &b[..5] != MAGIC {
-            return Err("credential has an unsupported format".into());
-        }
-        let endpoint = SocketAddrV4::new(
-            Ipv4Addr::new(b[5], b[6], b[7], b[8]),
-            u16::from_be_bytes([b[9], b[10]]),
-        );
-        if b[11] == 0 || b[12] == 0 || b.len() != 13 + b[11] as usize + b[12] as usize {
-            return Err("credential has an invalid authentication payload".into());
-        }
-        if !valid_endpoint(endpoint) {
-            return Err("credential endpoint must be a unicast literal IPv4 endpoint".into());
-        }
-        Ok(Self {
-            endpoint,
-            protocol,
-            blob,
-        })
-    }
-
-    pub(crate) fn endpoint(&self) -> SocketAddrV4 {
-        self.endpoint
+    pub(crate) fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
     }
 
     pub(crate) fn protocol(&self) -> Protocol {
@@ -162,31 +194,33 @@ impl Residential {
     /// `Proxy-Authorization` header. The caller wipes `out`.
     pub(crate) fn append_basic_authorization(&self, out: &mut Vec<u8>) {
         let b = &self.blob.0;
-        let user_len = b[11] as usize;
-        let mut plain = Secret(Vec::with_capacity(b.len() - 12));
-        plain.0.extend_from_slice(&b[13..13 + user_len]);
+        let (user, password) = b[2..].split_at(b[0] as usize);
+        let mut plain = Secret(Vec::with_capacity(b.len() - 1));
+        plain.0.extend_from_slice(user);
         plain.0.push(b':');
-        plain.0.extend_from_slice(&b[13 + user_len..]);
+        plain.0.extend_from_slice(password);
         out.extend_from_slice(b"Basic ");
         base64(&plain.0, out);
     }
 
     /// Length of what `append_basic_authorization` appends.
     pub(crate) fn basic_authorization_len(&self) -> usize {
-        let plain = self.blob.0.len() - 12;
+        // The two length bytes are not sent; the colon is.
+        let plain = self.blob.0.len() - 1;
         b"Basic ".len() + plain.div_ceil(3) * 4
     }
 
     /// The SOCKS5 username/password packet (RFC 1929). SOCKS5 only.
     pub(crate) fn auth_packet(&self, packet: &mut [u8; 513]) -> usize {
         let b = &self.blob.0;
-        let user_len = b[11] as usize;
-        let pass_len = b[12] as usize;
+        let user_len = b[0] as usize;
+        let pass_len = b[1] as usize;
+        let (user, password) = b[2..].split_at(user_len);
         packet[0] = 1;
-        packet[1] = b[11];
-        packet[2..2 + user_len].copy_from_slice(&b[13..13 + user_len]);
-        packet[2 + user_len] = b[12];
-        packet[3 + user_len..3 + user_len + pass_len].copy_from_slice(&b[13 + user_len..]);
+        packet[1] = b[0];
+        packet[2..2 + user_len].copy_from_slice(user);
+        packet[2 + user_len] = b[1];
+        packet[3 + user_len..3 + user_len + pass_len].copy_from_slice(password);
         3 + user_len + pass_len
     }
 }
@@ -213,9 +247,20 @@ fn base64(input: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn valid_endpoint(endpoint: SocketAddrV4) -> bool {
-    let ip = endpoint.ip();
-    endpoint.port() != 0
+/// A host name the first hop can be asked to connect to. A numeric last label
+/// is a mistyped address (`192.168.1.300`), not a name; a scheme, a port or a
+/// path is refused because `:` and `/` belong to no label.
+fn valid_host_name(name: &str) -> bool {
+    crate::policy::valid_chain_name(name)
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| !label.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn valid_address(address: SocketAddrV4) -> bool {
+    let ip = address.ip();
+    address.port() != 0
         && !ip.is_unspecified()
         && !ip.is_multicast()
         && !ip.is_broadcast()
@@ -305,14 +350,11 @@ fn parse_env(bytes: &[u8]) -> Result<Residential, String> {
     }
     let [ip, port, user, password] = values
         .map(|value| value.ok_or("credential file must define ip, port, username and password"));
-    let ip: Ipv4Addr = ip?
-        .parse()
-        .map_err(|_| "credential ip must be literal IPv4")?;
+    let ip = ip?;
     let port: u16 = port?.parse().map_err(|_| "credential port is invalid")?;
     build(
         protocol.unwrap_or_default(),
-        ip,
-        port,
+        Endpoint::parse(ip, port)?,
         user?.as_bytes(),
         password?.as_bytes(),
     )
@@ -399,7 +441,7 @@ mod tests {
                 ..base.clone()
             },
             crate::desktop_store::ResidentialSettings {
-                ip: "proxy.example".into(),
+                ip: "http://proxy.example".into(),
                 ..base.clone()
             },
             crate::desktop_store::ResidentialSettings {
@@ -410,6 +452,57 @@ mod tests {
             assert!(from_settings(&broken).is_err());
         }
         assert!(from_settings(&base).is_ok());
+    }
+
+    #[test]
+    fn the_server_may_be_a_host_name_and_is_kept_as_typed() {
+        let settings = crate::desktop_store::ResidentialSettings {
+            protocol: Protocol::Socks5,
+            ip: "Gate-1.proxy.example".into(),
+            port: 7777,
+            username: "user".into(),
+            password: "secret".into(),
+        };
+        let credential = from_settings(&settings).unwrap();
+        assert_eq!(credential.endpoint().address(), None);
+        assert_eq!(
+            credential.endpoint().to_string(),
+            "Gate-1.proxy.example:7777"
+        );
+        assert!(super::settings(&credential) == settings);
+        assert!(super::settings(&credential.clone()) == settings);
+        let imported = parse_env(b"ip=gate.example\nport=7777\nusername=u\npassword=p\n").unwrap();
+        assert_eq!(imported.endpoint().to_string(), "gate.example:7777");
+        let literal = parse_env(b"ip=192.0.2.10\nport=1080\nusername=u\npassword=p\n").unwrap();
+        assert_eq!(
+            literal.endpoint().address(),
+            Some("192.0.2.10:1080".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_server_that_is_neither_an_address_nor_a_plain_host_name_is_refused() {
+        for host in [
+            "",
+            "localhost",
+            "192.168.1.300",
+            "1.2.3",
+            "::1",
+            "gate.example:7777",
+            "http://gate.example",
+            "gate.example/path",
+            "gate .example",
+            "gate..example",
+            "gate.example.",
+            "\u{4ee3}\u{7406}.example",
+        ] {
+            assert!(Endpoint::parse(host, 1080).is_err(), "{host}");
+        }
+        for host in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "169.254.1.1"] {
+            assert!(Endpoint::parse(host, 1080).is_err(), "{host}");
+        }
+        assert!(Endpoint::parse("gate.example", 0).is_err());
+        assert!(Endpoint::parse("gate.example", 1080).is_ok());
     }
 
     #[test]

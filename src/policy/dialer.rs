@@ -6,8 +6,8 @@
 //! CONNECT, so a pooled HTTP tunnel only saves the first-hop CONNECT.
 use super::http_connect;
 use super::{
-    AuthPacket, SETUP_TIMEOUT, WipedBytes, connect, connect_reply, connect_request, expect,
-    receive, remaining, send,
+    AuthPacket, SETUP_TIMEOUT, WipedBytes, connect_reply, connect_request, connect_residential,
+    expect, receive, remaining, send,
 };
 use crate::credential::{Protocol, Residential};
 use std::collections::VecDeque;
@@ -653,7 +653,7 @@ impl Dialer {
             deadline,
             "first-hop SOCKS5 method rejected",
         )?;
-        connect(&mut stream, self.residential.endpoint(), deadline)?;
+        connect_residential(&mut stream, self.residential.endpoint(), deadline)?;
         Ok(stream)
     }
 

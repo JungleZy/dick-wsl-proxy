@@ -264,12 +264,13 @@ fn classify(result: Result<(kernel::Ownership, Option<String>), String>) -> Obse
 
 /// A session's last seen public exit, as status reports it: from the
 /// target's own check (`target`) or from the start's timezone lookup
-/// (`takeover_start`).
+/// (`takeover_start`). `matches_residential` is null when the residential
+/// server is given by name and has no address to compare with.
 fn exit_view(
     ip: Ipv4Addr,
     country: &str,
     checked: u64,
-    matches_residential: bool,
+    matches_residential: Option<bool>,
     source: &str,
 ) -> serde_json::Value {
     serde_json::json!({

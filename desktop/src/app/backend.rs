@@ -217,10 +217,14 @@ fn policy_field_error(error: &str) -> Option<String> {
             "设置页「半关闭等待」",
             "范围 5–3600 秒。",
         ),
-        ("credential ip", "环境页住宅代理的「服务器 IPv4」", ""),
+        (
+            "credential ip",
+            "环境页住宅代理的「服务器地址」",
+            "填 IPv4 或域名，不带 http:// 和端口。",
+        ),
         (
             "credential endpoint",
-            "环境页住宅代理的「服务器 IPv4」或「服务器端口」",
+            "环境页住宅代理的「服务器地址」或「服务器端口」",
             "",
         ),
         ("credential port", "环境页住宅代理的「服务器端口」", ""),
@@ -804,6 +808,7 @@ pub(crate) fn residential_stage_text(path: &Value) -> String {
         Some("first_hop_unreachable") => "连不上宿主 SOCKS5".into(),
         Some("first_hop_rejected") => "宿主 SOCKS5 拒绝了握手（它需要免认证的 SOCKS5）".into(),
         Some("first_hop_connect_rejected") => "宿主 SOCKS5 没能连到住宅服务器".into(),
+        Some("residential_unresolved") => "本机 DNS 没查到住宅服务器域名的 IPv4 地址".into(),
         Some("residential_unreachable") => "连不上住宅服务器".into(),
         Some("residential_method_rejected") => {
             "住宅服务器没有按 SOCKS5 用户名密码方式应答；如果服务商给的是 HTTP 代理端口，把协议改成 HTTP".into()
@@ -1284,8 +1289,8 @@ mod tests {
             "设置页「DoH 上游 IPv4:端口」填写有误。"
         );
         assert_eq!(
-            humanize_error("credential ip must be literal IPv4"),
-            "环境页住宅代理的「服务器 IPv4」填写有误。"
+            humanize_error("credential ip must be an IPv4 address or a host name"),
+            "环境页住宅代理的「服务器地址」填写有误。填 IPv4 或域名，不带 http:// 和端口。"
         );
         // A code that merely starts with a field name is not a field error.
         assert!(!humanize_error("first_hop_unreachable").contains("填写有误"));

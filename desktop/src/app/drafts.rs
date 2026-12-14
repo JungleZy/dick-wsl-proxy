@@ -267,7 +267,7 @@ pub(crate) fn saved_residential_protocol(residential: &Value) -> &'static str {
 
 /// 环境页住宅代理要保存的值，参数是协议和输入框里去掉首尾空白的文字。四项都空表示
 /// 还没配置，按后台的空记录发（端口为 0）；填了任何一项，端口就必须是 1–65535 的
-/// 整数，其余由后台校验。
+/// 整数。服务器地址里连着协议或端口一起粘贴的，在这里就拦下；其余由后台校验。
 pub(crate) fn residential_value(
     protocol: &str,
     ip: &str,
@@ -279,6 +279,9 @@ pub(crate) fn residential_value(
         return Ok(
             json!({"protocol": protocol, "ip": "", "port": 0, "username": "", "password": ""}),
         );
+    }
+    if ip.contains([':', '/']) {
+        return Err("住宅服务器地址只填 IPv4 或域名，不带 http:// 和端口。");
     }
     let port = port
         .parse::<u16>()
@@ -769,6 +772,26 @@ mod tests {
         assert!(residential_value("socks5", "203.0.113.9", "", "", "").is_err());
         assert!(residential_value("socks5", "", "0", "user", "").is_err());
         assert!(residential_value("socks5", "203.0.113.9", "70000", "user", "secret").is_err());
+    }
+
+    #[test]
+    fn a_residential_server_may_be_a_domain_but_not_a_whole_url() {
+        assert_eq!(
+            residential_value("http", "gate.example.com", "7777", "user", "secret"),
+            Ok(
+                json!({"protocol": "http", "ip": "gate.example.com", "port": 7777, "username": "user", "password": "secret"})
+            )
+        );
+        for pasted in [
+            "http://gate.example.com",
+            "gate.example.com:7777",
+            "gate.example.com/",
+        ] {
+            assert!(
+                residential_value("http", pasted, "7777", "user", "secret").is_err(),
+                "{pasted}"
+            );
+        }
     }
 
     #[test]
