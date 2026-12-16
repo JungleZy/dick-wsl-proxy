@@ -91,6 +91,11 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
         }
     }
 
+    /// Failed setups also need a turn to retire their backoff records.
+    pub(super) fn idle(&self) -> bool {
+        self.pending.is_empty() && self.ready.is_empty() && self.backoff.is_empty()
+    }
+
     /// Incoming datagrams wake WSAPoll. Only a setup completion arrives on a
     /// channel, so the short poll interval is needed only while one can finish.
     pub(super) fn poll_timeout(&self) -> Duration {
@@ -253,6 +258,7 @@ mod tests {
         let mut setups: ChainSetups<u16, u8> = ChainSetups::new();
         let (release, gate) = mpsc::channel::<()>();
         let idle_wait = setups.poll_timeout();
+        assert!(setups.idle());
         let started = Instant::now();
         setups
             .start(1, address(443), b"first", stats.begin("udp"), move || {
@@ -263,6 +269,7 @@ mod tests {
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(setups.poll_timeout() < idle_wait);
+        assert!(!setups.idle());
         let now = Instant::now();
         assert_eq!(setups.hold(1, address(443), now), Hold::Pending);
         assert_eq!(setups.hold(1, address(444), now), Hold::No);
@@ -277,6 +284,7 @@ mod tests {
         release.send(()).unwrap();
         let ready = wait_ready(&mut setups, now);
         assert_eq!(setups.poll_timeout(), idle_wait);
+        assert!(setups.idle());
         assert_eq!(ready.peer, 1);
         assert_eq!(ready.datagram, b"first");
         assert_eq!(ready.result, Ok(7));
@@ -298,6 +306,7 @@ mod tests {
         let ready = wait_ready(&mut setups, now);
         assert!(ready.result.is_err());
         ready.stats.failed();
+        assert!(!setups.idle());
         assert_eq!(setups.hold(1, address(443), now), Hold::BackedOff);
         // A different destination from the same socket is a different mapping.
         assert_eq!(setups.hold(1, address(53), now), Hold::No);

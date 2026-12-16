@@ -2,6 +2,7 @@
 //! IPv4 worker and keeps the transport-specific state local to this module.
 
 use super::udp_chain_setup::{ChainSetups, Hold, Ready};
+use super::udp_pump::UdpBuffers;
 use super::{
     Flow, Plan, Shared, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpChain, UdpSocket, lock,
 };
@@ -136,8 +137,12 @@ pub(super) fn run(
                     runtime.as_deref(),
                     &mut flows,
                 );
-                if !progressed && !stopping() {
-                    wait(&ingress, &mut flows, &shared, setups.poll_timeout())?;
+                while !progressed && !stopping() {
+                    if wait(&ingress, &mut flows, &shared, setups.poll_timeout())? || !setups.idle()
+                    {
+                        break;
+                    }
+                    retire_expired(&mut flows, &shared, Instant::now());
                 }
             }
             for flow in flows.into_values() {
@@ -300,10 +305,10 @@ fn forward_tcp(
     }
 }
 
-/// One fixed pool for both directions. Every slot gets its own result,
+/// One pool for both directions. Every slot gets its own result,
 /// including repeated source ports. Never keep observations for the next turn.
 struct UdpBatch {
-    buffers: [Vec<u8>; super::UDP_BATCH],
+    buffers: UdpBuffers,
     pending: Vec<(SocketAddrV6, usize)>,
     keys: Vec<Lookup>,
     queries: super::UdpQueries,
@@ -313,7 +318,7 @@ struct UdpBatch {
 impl UdpBatch {
     fn new() -> Self {
         Self {
-            buffers: std::array::from_fn(|_| vec![0; 65_535]),
+            buffers: UdpBuffers::new(),
             pending: Vec::with_capacity(super::UDP_BATCH),
             keys: Vec::with_capacity(super::UDP_BATCH),
             queries: super::UdpQueries::default(),
@@ -357,7 +362,8 @@ fn receive_udp(
     for ready in setups.finished(Instant::now(), super::UDP_BATCH) {
         progressed = true;
         if let Some((peer, datagram)) = install_chain(ready, flows, shared) {
-            batch.buffers[batch.pending.len()][..datagram.len()].copy_from_slice(&datagram);
+            batch.buffers.writable(batch.pending.len())[..datagram.len()]
+                .copy_from_slice(&datagram);
             batch.pending.push((peer, datagram.len()));
         }
     }
@@ -365,7 +371,7 @@ fn receive_udp(
         if shared.is_stopping() {
             break;
         }
-        match ingress.recv_from(&mut batch.buffers[batch.pending.len()]) {
+        match ingress.recv_from(batch.buffers.writable(batch.pending.len())) {
             Ok((size, SocketAddr::V6(peer))) if peer.ip() == &ipv6.guest && peer.port() != 0 => {
                 batch.pending.push((peer, size));
             }
@@ -388,7 +394,7 @@ fn receive_udp(
                     flows,
                     setups,
                     peer,
-                    &batch.buffers[slot][..size],
+                    batch.buffers.payload(slot, size),
                 ),
                 Err(error) => {
                     if let Some(flow) = flows.remove(&peer) {
@@ -614,7 +620,10 @@ fn collect_udp(
             break;
         }
         batch.cursor = *peer;
-        match flow.socket.recv(&mut batch.buffers[batch.pending.len()]) {
+        match flow
+            .socket
+            .recv(batch.buffers.writable(batch.pending.len()))
+        {
             Ok(size) => {
                 flow.stats.stage("metadata");
                 batch.pending.push((*peer, size));
@@ -666,7 +675,7 @@ fn collect_udp(
                 continue;
             }
             flow.stats.stage("relay");
-            match ingress.send_to(&batch.buffers[slot][..size], flow.peer) {
+            match ingress.send_to(batch.buffers.payload(slot, size), flow.peer) {
                 Ok(sent) if sent == size => {
                     flow.stats.rx(sent);
                     flow.touched = Instant::now();
@@ -680,6 +689,11 @@ fn collect_udp(
             }
         }
     }
+    retire_expired(flows, shared, now);
+    progressed
+}
+
+fn retire_expired(flows: &mut BTreeMap<SocketAddrV6, UdpFlow>, shared: &Shared, now: Instant) {
     // An idle mapping ended normally: count it like an IPv4 one and let the
     // dropped flow record itself as completed.
     flows.retain(|_, flow| {
@@ -690,7 +704,6 @@ fn collect_udp(
         }
         live
     });
-    progressed
 }
 
 #[cfg(windows)]
@@ -699,14 +712,17 @@ fn wait(
     flows: &mut BTreeMap<SocketAddrV6, UdpFlow>,
     shared: &Shared,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut failed = [false; super::MAX_UDP];
-    super::udp_pump::wait_ready(
+    let ready = super::udp_pump::wait_ready(
         ingress,
         timeout,
         flows.values().map(|flow| flow.socket.as_raw_socket()),
         |index| failed[index] = true,
     )?;
+    if !ready {
+        return Ok(false);
+    }
     // A connected origin socket can report an ICMP error here. Retire just that
     // mapping so a persistent error cannot turn the wait into a busy loop.
     let retired: Vec<SocketAddrV6> = flows
@@ -720,7 +736,7 @@ fn wait(
             shared.record_error("udp", "IPv6 origin socket readiness failed".into());
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(not(windows))]
@@ -729,9 +745,9 @@ fn wait(
     _flows: &mut BTreeMap<SocketAddrV6, UdpFlow>,
     _shared: &Shared,
     _timeout: Duration,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     thread::sleep(super::POLL_INTERVAL);
-    Ok(())
+    Ok(true)
 }
 
 fn destination_v6(

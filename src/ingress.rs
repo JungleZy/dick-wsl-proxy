@@ -1243,7 +1243,7 @@ fn relay_udp(
         for ready in chain_setups.finished(Instant::now(), UDP_BATCH) {
             made_progress = true;
             if let Some((peer, size)) =
-                install_chain_v4(ready, &mut flows, &shared, &mut pump.buffers[held])
+                install_chain_v4(ready, &mut flows, &shared, pump.buffers.writable(held))
             {
                 pending.push((held, size, peer));
                 keys.push(Lookup {
@@ -1253,11 +1253,11 @@ fn relay_udp(
                 held += 1;
             }
         }
-        for (slot, buffer) in pump.buffers.iter_mut().enumerate().skip(held) {
+        for slot in held..UDP_BATCH {
             if shared.is_stopping() {
                 break;
             }
-            let (size, peer) = match udp.recv_from(buffer) {
+            let (size, peer) = match udp.recv_from(pump.buffers.writable(slot)) {
                 Ok((size, SocketAddr::V4(peer)))
                     if peer.ip() == &plan.guest && peer.port() != 0 =>
                 {
@@ -1286,7 +1286,7 @@ fn relay_udp(
         }
         let mut observations = (!pending.is_empty()).then(|| queries.lookup(&plan, &keys, &shared));
         for (slot, size, peer) in pending.drain(..) {
-            let datagram = &pump.buffers[slot];
+            let datagram = pump.buffers.payload(slot, size);
             let origin = match observations
                 .as_mut()
                 .expect("received UDP group")
@@ -1338,7 +1338,7 @@ fn relay_udp(
                         // upstream: give them here, ahead of the workers, so
                         // a stalled upstream holding every worker cannot hold
                         // them up too (decision 36).
-                        if let Some(answer) = runtime.dns.answer_now(&datagram[..size]) {
+                        if let Some(answer) = runtime.dns.answer_now(datagram) {
                             stats.tx(size);
                             match udp.send_to(&answer, peer) {
                                 Ok(sent) if sent == answer.len() => stats.rx(sent),
@@ -1353,7 +1353,7 @@ fn relay_udp(
                         // A query no worker can take gets SERVFAIL at once
                         // rather than nothing (decision 36).
                         let servfail = || {
-                            if let Some(reply) = runtime.dns.servfail(&datagram[..size]) {
+                            if let Some(reply) = runtime.dns.servfail(datagram) {
                                 let _ = udp.send_to(&reply, peer);
                             }
                         };
@@ -1372,7 +1372,7 @@ fn relay_udp(
                             runtime,
                             &udp,
                             (origin, peer),
-                            &datagram[..size],
+                            datagram,
                             new_stats.expect("DNS is never a retained direct UDP flow"),
                             &mut dns_workers,
                         ) {
@@ -1417,7 +1417,7 @@ fn relay_udp(
                     peer,
                     SocketAddr::V4(origin),
                     destination,
-                    &datagram[..size],
+                    datagram,
                     stats,
                     runtime,
                     &shared,
@@ -1455,7 +1455,7 @@ fn relay_udp(
             }
             let flow = flows.get_mut(&peer).expect("UDP flow was just selected");
             flow.stats.stage("relay");
-            match flow.socket.send(&datagram[..size]) {
+            match flow.socket.send(datagram) {
                 Ok(sent) if sent == size => {
                     flow.stats.tx(sent);
                     flow.activity.sent(Instant::now());
@@ -1482,8 +1482,16 @@ fn relay_udp(
                 &shared,
             );
         }
-        if !made_progress && !shared.is_stopping() {
-            udp_pump::wait(&udp, &mut flows, &shared, chain_setups.poll_timeout())?;
+        // A timeout with no setup to finish needs housekeeping only. Poll
+        // again without issuing a would-block recv on every quiet mapping.
+        while !made_progress && !shared.is_stopping() {
+            if udp_pump::wait(&udp, &mut flows, &shared, chain_setups.poll_timeout())?
+                || !chain_setups.idle()
+            {
+                break;
+            }
+            dns_workers.reap()?;
+            udp_pump::retire_expired(&mut flows, &shared);
         }
     }
     for flow in flows.values() {

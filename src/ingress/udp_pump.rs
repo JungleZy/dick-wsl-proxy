@@ -14,9 +14,37 @@ struct PendingReply {
     size: usize,
 }
 
+/// Both directions reuse the same slots. Keep the first packet and the
+/// following nonblocking read ready even when the worker only sees DNS.
+/// Larger bursts grow the pool once, up to the existing batch limit.
+pub(super) struct UdpBuffers([Vec<u8>; UDP_BATCH]);
+
+impl UdpBuffers {
+    pub(super) fn new() -> Self {
+        Self(std::array::from_fn(|slot| {
+            if slot < 2 {
+                vec![0; u16::MAX as usize]
+            } else {
+                Vec::new()
+            }
+        }))
+    }
+
+    pub(super) fn writable(&mut self, slot: usize) -> &mut [u8] {
+        let buffer = &mut self.0[slot];
+        if buffer.is_empty() {
+            *buffer = vec![0; u16::MAX as usize];
+        }
+        buffer
+    }
+
+    pub(super) fn payload(&self, slot: usize, size: usize) -> &[u8] {
+        &self.0[slot][..size]
+    }
+}
+
 pub(super) struct UdpPump {
-    // Ingress and reply groups never overlap: both reuse this fixed 1 MiB pool.
-    pub(super) buffers: [Vec<u8>; UDP_BATCH],
+    pub(super) buffers: UdpBuffers,
     pending: Vec<PendingReply>,
     cursor: SocketAddrV4,
 }
@@ -24,7 +52,7 @@ pub(super) struct UdpPump {
 impl UdpPump {
     pub(super) fn new() -> Self {
         Self {
-            buffers: std::array::from_fn(|_| vec![0; 65_535]),
+            buffers: UdpBuffers::new(),
             pending: Vec::with_capacity(UDP_BATCH),
             cursor: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
         }
@@ -48,19 +76,7 @@ impl UdpPump {
     ) -> bool {
         debug_assert!(self.pending.is_empty());
         debug_assert!(flows.len() <= MAX_UDP);
-        let mut progressed = false;
-        let now = Instant::now();
-        flows.retain(|_, flow| {
-            if shared.is_stopping() {
-                flow.stats.stopped();
-            } else if let Some(reason) = flow.activity.expired(now) {
-                record_udp_retirement(flow, reason, shared);
-            } else {
-                return true;
-            }
-            progressed = true;
-            false
-        });
+        let mut progressed = retire_expired(flows, shared);
         let start = self.cursor;
         let mut retired = [None; MAX_UDP];
         let mut retired_count = 0;
@@ -75,7 +91,7 @@ impl UdpPump {
                 break;
             }
             self.cursor = *peer;
-            let size = match flow.socket.recv(&mut self.buffers[self.pending.len()]) {
+            let size = match flow.socket.recv(self.buffers.writable(self.pending.len())) {
                 Ok(size) => size,
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -154,7 +170,7 @@ impl UdpPump {
                 continue;
             }
             flow.stats.stage("relay");
-            match ingress.send_to(&self.buffers[slot][..pending.size], pending.peer) {
+            match ingress.send_to(self.buffers.payload(slot, pending.size), pending.peer) {
                 Ok(sent) if sent == pending.size => {
                     flow.stats.rx(sent);
                     flow.activity.replied(Instant::now());
@@ -170,20 +186,39 @@ impl UdpPump {
     }
 }
 
+pub(super) fn retire_expired(flows: &mut BTreeMap<SocketAddrV4, UdpFlow>, shared: &Shared) -> bool {
+    let before = flows.len();
+    let now = Instant::now();
+    flows.retain(|_, flow| {
+        if shared.is_stopping() {
+            flow.stats.stopped();
+        } else if let Some(reason) = flow.activity.expired(now) {
+            record_udp_retirement(flow, reason, shared);
+        } else {
+            return true;
+        }
+        false
+    });
+    before != flows.len()
+}
+
 #[cfg(windows)]
 pub(super) fn wait(
     ingress: &UdpSocket,
     flows: &mut BTreeMap<SocketAddrV4, UdpFlow>,
     shared: &Shared,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut failed = [false; MAX_UDP];
-    wait_ready(
+    let ready = wait_ready(
         ingress,
         timeout,
         flows.values().map(|flow| flow.socket.as_raw_socket()),
         |index| failed[index] = true,
     )?;
+    if !ready {
+        return Ok(false);
+    }
     // Connected UDP can report an origin ICMP error here. Retire just that
     // flow so a persistent error cannot turn the idle poll into a busy loop.
     let retired: Vec<SocketAddrV4> = flows
@@ -197,10 +232,10 @@ pub(super) fn wait(
             shared.record_error("udp", "origin socket readiness failed".into());
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Waits for UDP only. Both TCP listeners have dedicated accept loops.
+/// Only a clean poll timeout returns false. On interruption retry I/O as usual.
 /// A failed origin retires that mapping, a failed ingress stops the worker.
 #[cfg(windows)]
 pub(super) fn wait_ready(
@@ -208,7 +243,7 @@ pub(super) fn wait_ready(
     timeout: Duration,
     origins: impl ExactSizeIterator<Item = std::os::windows::io::RawSocket>,
     mut failed: impl FnMut(usize),
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
         POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll,
@@ -239,9 +274,12 @@ pub(super) fn wait_ready(
     if result == SOCKET_ERROR {
         let error = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
         if error.kind() == io::ErrorKind::Interrupted {
-            return Ok(());
+            return Ok(true);
         }
         return Err(format!("ingress readiness wait failed: {error}"));
+    }
+    if result == 0 {
+        return Ok(false);
     }
     for (index, descriptor) in descriptors[..count].iter().enumerate() {
         if descriptor.revents & POLLNVAL != 0 {
@@ -255,7 +293,7 @@ pub(super) fn wait_ready(
         }
         failed(index - 1);
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(not(windows))]
@@ -264,9 +302,9 @@ pub(super) fn wait(
     _flows: &mut BTreeMap<SocketAddrV4, UdpFlow>,
     _shared: &Shared,
     _timeout: Duration,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     std::thread::sleep(super::POLL_INTERVAL);
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -288,6 +326,58 @@ mod tests {
             unreachable!()
         };
         address
+    }
+
+    #[test]
+    fn single_packet_reads_leave_room_for_bursts_without_allocating_every_slot() {
+        let mut buffers = UdpBuffers::new();
+        let allocated = |buffers: &UdpBuffers| buffers.0.iter().map(Vec::capacity).sum::<usize>();
+        let size = usize::from(u16::MAX);
+        assert_eq!(allocated(&buffers), 2 * size);
+        for slot in 0..UDP_BATCH {
+            let buffer = buffers.writable(slot);
+            assert_eq!(buffer.len(), size);
+            buffer[size - 1] = slot as u8;
+            assert_eq!(allocated(&buffers), (slot + 1).max(2) * size);
+        }
+        for slot in 0..UDP_BATCH {
+            let address = buffers.payload(slot, size).as_ptr();
+            assert_eq!(buffers.writable(slot).as_ptr(), address);
+            assert_eq!(buffers.payload(slot, size)[size - 1], slot as u8);
+            assert!(buffers.payload(slot, 0).is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quiet_poll_expires_old_mappings_and_wakes_for_either_direction() {
+        let shared = Shared::new();
+        let ingress = socket();
+        let guest = socket();
+        let origin = socket();
+        let peer = address(&guest);
+        let target = address(&origin);
+        let mut flows = BTreeMap::from([(peer, flow(&shared, target, target))]);
+        assert!(!wait(&ingress, &mut flows, &shared, Duration::ZERO).unwrap());
+        guest.send_to(b"new", address(&ingress)).unwrap();
+        let timeout = Duration::from_secs(2);
+        assert!(wait(&ingress, &mut flows, &shared, timeout).unwrap());
+        assert_eq!(ingress.recv_from(&mut [0; 16]).unwrap().0, 3);
+        queue_reply(flows.get_mut(&peer).unwrap(), &origin, b"reply");
+        assert!(wait(&ingress, &mut flows, &shared, timeout).unwrap());
+        let mut pump = UdpPump::new();
+        assert!(pump.collect(&mut flows, &shared));
+        assert_eq!(pump.buffers.payload(0, 5), b"reply");
+        pump.pending.clear();
+        assert!(!wait(&ingress, &mut flows, &shared, Duration::ZERO).unwrap());
+        flows
+            .get_mut(&peer)
+            .unwrap()
+            .activity
+            .replied(Instant::now() - Duration::from_secs(31));
+        assert!(retire_expired(&mut flows, &shared));
+        assert!(flows.is_empty());
+        assert_eq!(lock(&shared.counters).udp_idle_expirations, 1);
     }
 
     fn plan(origins: Vec<SocketAddrV4>) -> Plan {
@@ -386,7 +476,10 @@ mod tests {
                 for (slot, pending) in pump.pending.iter().enumerate() {
                     let index = usize::from(pending.peer.port() - 20_000);
                     assert_eq!(seen[index], packet);
-                    assert_eq!(&pump.buffers[slot][..pending.size], &[index as u8, packet]);
+                    assert_eq!(
+                        pump.buffers.payload(slot, pending.size),
+                        &[index as u8, packet]
+                    );
                     seen[index] += 1;
                 }
                 // Inspect collection without sending to synthetic guest peers.
