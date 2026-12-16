@@ -423,10 +423,8 @@ pub(crate) struct PendingPrepare {
     pub(crate) port: u16,
 }
 pub(crate) struct EnvironmentResult {
-    pub(crate) kind: Kind,
     pub(crate) success: bool,
     pub(crate) message: String,
-    pub(crate) timezone_only: bool,
 }
 #[derive(Clone)]
 pub(crate) enum UiAction {

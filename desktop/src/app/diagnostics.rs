@@ -293,7 +293,8 @@ fn probe_candidates(sessions: &[Value]) -> Vec<&Value> {
 impl Desktop {
     /// 检测某一个接管中环境的公网出口，请求带它的 scope 和它自己的操作代数。
     pub(crate) fn probe_session(&mut self, scope: &str, cx: &mut Context<Self>) {
-        if self.locked() {
+        if self.locked() || self.environment_task.is_some() || self.target_progress(scope).is_some()
+        {
             self.fail(
                 "当前有操作在进行或等待确认，完成或取消后再检测公网出口。",
                 cx,
@@ -631,12 +632,22 @@ impl Desktop {
         };
         let several = candidates.len() > 1;
         let current = candidates.len() == 1 && candidates[0]["scope"] == self.status["scope"];
+        let probe_locked = locked || self.environment_task.is_some();
         let probe_buttons = if current {
             // 只有一个、且就是当前那个接管：走原来的检测（托盘也用它）。
             vec![
-                self.button("probe-exit", "检测公网出口", UiAction::Probe, locked, cx)
-                    .tooltip("检测目标发行版实际的公网出口；只有接管中可用，结果只代表该次观测。")
-                    .small(),
+                self.button(
+                    "probe-exit",
+                    "检测公网出口",
+                    UiAction::Probe,
+                    probe_locked
+                        || self
+                            .target_progress(candidates[0]["scope"].as_str().unwrap_or_default())
+                            .is_some(),
+                    cx,
+                )
+                .tooltip("检测目标发行版实际的公网出口；只有接管中可用，结果只代表该次观测。")
+                .small(),
             ]
         } else if candidates.is_empty() {
             vec![
@@ -668,7 +679,7 @@ impl Desktop {
                     };
                     Button::new(("probe-exit", index))
                         .label(label)
-                        .disabled(locked)
+                        .disabled(probe_locked || self.target_progress(&scope).is_some())
                         .tooltip(tooltip)
                         .small()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -735,6 +746,45 @@ impl Desktop {
         } else {
             Vec::new()
         };
+        let summaries: Vec<_> = forwarding
+            .iter()
+            .filter(|session| {
+                environment
+                    .as_ref()
+                    .is_none_or(|name| name == &Self::session_name(session))
+            })
+            .filter_map(|session| {
+                performance_lines(session).map(|lines| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_1()
+                        .child(
+                            div()
+                                .text_color(rgb(INK))
+                                .child(Self::session_name(session)),
+                        )
+                        .children(lines.into_iter().map(|line| div().child(line)))
+                })
+            })
+            .collect();
+        let performance = self.show_performance.then(|| {
+            div()
+                .id("forwarding-performance")
+                .overflow_y_scroll()
+                .max_h(px(144.))
+                .flex_shrink_0()
+                .rounded(px(RADIUS_CONTROL))
+                .bg(rgb(SURFACE_SOFT))
+                .px_3()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .when(summaries.is_empty(), |el| {
+                    el.child(div().py_1().child("当前筛选下暂无转发性能数据。"))
+                })
+                .children(summaries)
+        });
         let named = forwarding.len() > 1;
         for (index, session) in forwarding.iter().enumerate() {
             let Some(error) = session["forwarding"]["last_error"].as_str() else {
@@ -886,6 +936,18 @@ impl Desktop {
                             .truncate()
                             .child(retention),
                     )
+                    .child(
+                        Button::new("show-performance")
+                            .label("转发性能")
+                            .small()
+                            .outline()
+                            .selected(self.show_performance)
+                            .tooltip("按环境查看本次接管的查址和建链耗时、排队情况与 DNS 统计")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_performance = !this.show_performance;
+                                cx.notify();
+                            })),
+                    )
                     .child(filter_button(
                         "connection-filter-all",
                         "全部",
@@ -924,6 +986,7 @@ impl Desktop {
                     )
                     .children(environment_filter_buttons),
             )
+            .when_some(performance, |el, summary| el.child(summary))
             .child(table_header())
             .child(body);
         if load_more {
@@ -953,6 +1016,87 @@ impl Desktop {
             .children(banners)
             .child(records)
     }
+}
+
+/// Show bounded histogram percentiles as upper bounds, never as exact
+/// samples. Older daemons may omit these fields.
+fn performance_lines(session: &Value) -> Option<Vec<String>> {
+    let f = &session["forwarding"];
+    if !f["metadata_lanes"].is_object() {
+        return None;
+    }
+    let number = |value: &Value| value.as_u64().map_or_else(|| "—".into(), |n| n.to_string());
+    let percent = |value: &Value| {
+        value
+            .as_f64()
+            .map_or_else(|| "—".into(), |n| format!("{:.1}%", n * 100.))
+    };
+    let p95 = |series: &Value| match series["p95_upper_us"].as_u64() {
+        None => "—".into(),
+        Some(us) if us < 1000 => format!("≤{us} μs"),
+        Some(us) => format!("≤{} ms", us.div_ceil(1000)),
+    };
+    let mut lines = Vec::new();
+    for (key, label) in [("tcp", "TCP"), ("udp", "UDP")] {
+        let timing = &f["metadata_latency"][key];
+        let lane = &f["metadata_lanes"][key];
+        let setup = &f["chain_setup"][key];
+        lines.push(format!(
+            "{label}  查址 P95 {}   队列 {}   超时 {}   重启 {}   建链 P95 {}   失败 {} / {}（{}）",
+            p95(&timing["total"]),
+            number(&lane["queue_depth"]),
+            number(&timing["timeouts"]),
+            number(&lane["helper_restarts"]),
+            p95(&setup["latency"]),
+            number(&setup["failures"]),
+            number(&setup["attempts"]),
+            percent(&setup["failure_rate"])
+        ));
+    }
+    let dns = &session["dns_stats"];
+    if dns.is_object() {
+        lines.push(format!(
+            "DNS  缓存命中 {}   直连并发 {} / {}   双跳并发 {} / {}   等待超时 {}",
+            percent(&dns["cache_hit_rate"]),
+            number(&dns["active_direct"]),
+            number(&dns["limit_per_route"]),
+            number(&dns["active_chain"]),
+            number(&dns["limit_per_route"]),
+            number(&dns["slot_timeouts"])
+        ));
+        if let (Some(used), Some(limit)) = (
+            dns["cache_bytes"].as_u64(),
+            dns["cache_limit_bytes"].as_u64(),
+        ) {
+            lines.push(format!(
+                "DNS 缓存  {} / {}   条目 {} / {}   容量淘汰 {} 次",
+                bytes(used),
+                bytes(limit),
+                number(&dns["cache_entries"]),
+                number(&dns["cache_limit_entries"]),
+                number(&dns["cache_evictions"]),
+            ));
+        }
+        let circuit = &dns["direct_circuit"];
+        if circuit.is_object() {
+            let retry = circuit["retry_after_ms"].as_u64().unwrap_or_default();
+            let state = if circuit["probing"] == true {
+                "正在试探恢复".to_owned()
+            } else if retry > 0 {
+                format!("暂停直连，{} 秒后可重试", retry.div_ceil(1000))
+            } else if circuit["open"] == true {
+                "等待下一次查询试探恢复".to_owned()
+            } else {
+                "按白名单尝试".to_owned()
+            };
+            lines.push(format!(
+                "直连 DoH  {state}   连续失败 {}   已跳过 {} 次",
+                number(&circuit["consecutive_failures"]),
+                number(&circuit["skipped"])
+            ));
+        }
+    }
+    Some(lines)
 }
 
 /// 各环境最近一次的出口检测结果，按检测时间从新到旧。
@@ -1028,6 +1172,37 @@ mod tests {
     };
     use crate::app::components::{bytes, rate};
     use crate::app::model::{ConnectionFilter, ConnectionHistory, ConnectionRow};
+
+    #[test]
+    fn performance_shows_bounds_and_distinguishes_no_samples_from_zero() {
+        assert!(super::performance_lines(&json!({})).is_none());
+        let lines = super::performance_lines(&json!({
+            "forwarding":{
+                "metadata_lanes":{"tcp":{"queue_depth":3, "helper_restarts":0}},
+                "metadata_latency":{"tcp":{"total":{"p95_upper_us":1024},"timeouts":2}},
+                "chain_setup":{"tcp":{"latency":{"p95_upper_us":512},"failures":1,"attempts":4,"failure_rate":0.25}}
+            },
+            "dns_stats":{"cache_hit_rate":0.625,"limit_per_route":8,"active_direct":0,"active_chain":4,
+                "direct_circuit":{"retry_after_ms":12_200,"consecutive_failures":2,"skipped":7}}
+        })).unwrap();
+        assert!(lines[0].contains("≤2 ms") && lines[0].contains("≤512 μs"));
+        assert!(lines[0].contains("队列 3") && lines[0].contains("25.0%"));
+        assert!(lines[1].contains("P95 —"));
+        assert!(lines[2].contains("62.5%") && lines[2].contains("0 / 8"));
+        assert!(lines[3].contains("13 秒后可重试") && lines[3].contains("已跳过 7 次"));
+    }
+
+    #[test]
+    fn dns_cache_usage_shows_both_limits_and_pressure_evictions() {
+        let lines = super::performance_lines(&json!({
+            "forwarding":{"metadata_lanes":{}},
+            "dns_stats":{"cache_bytes":32768, "cache_limit_bytes":8388608,
+                "cache_entries":16, "cache_limit_entries":4096, "cache_evictions":3}
+        }))
+        .unwrap();
+        assert!(lines[3].contains("32.0 KiB / 8.0 MiB"));
+        assert!(lines[3].contains("16 / 4096") && lines[3].contains("淘汰 3 次"));
+    }
 
     #[test]
     fn live_rows_show_active_newest_first_and_recent_only_without_persistence() {

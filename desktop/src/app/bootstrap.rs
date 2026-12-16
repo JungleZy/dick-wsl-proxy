@@ -294,6 +294,9 @@ impl Desktop {
             replies,
             epoch: 0,
             busy: None,
+            target_ops: Default::default(),
+            stopping_all: false,
+            show_performance: false,
             reading: false,
             reading_kind: None,
             refreshing: false,
@@ -315,7 +318,6 @@ impl Desktop {
             operation_seconds_shown: 0,
             distro_icons: Default::default(),
             shortcut_pending: None,
-            upgrade_target: None,
             hidden_apps: super::launcher::load_hidden_apps(),
             profile: Value::Null,
             environments: Vec::new(),
@@ -361,18 +363,17 @@ impl Desktop {
             island_apps_loading: false,
             island_apps_requested: None,
             island_launching: None,
-            environment_started: None,
+            environment_task: None,
+            detail_requests: Default::default(),
+            deferred_preflight: None,
             environment_progress_snapshot: None,
             environment_progress_reading: false,
-            environment_timezone_only: false,
             loading_dialog_open: false,
             environment_result_dialog_open: false,
             environment_result_pending: None,
             backup_dialog_open: false,
             environment_backup_target: None,
-            backup_result_dialog_open: false,
             backup_result_path: None,
-            backup_result_pending: false,
             timezone_dialog_open: false,
             environment_zsh: true,
             environment_chrome: true,
@@ -424,20 +425,69 @@ impl Desktop {
     }
 
     pub(crate) fn send(&mut self, kind: Kind, request: Value, cx: &mut Context<Self>) {
+        let mut detail_epoch = None;
+        if kind.environment_job()
+            && (self.environment_task.is_some() || self.target_ops.preflighting())
+        {
+            self.fail("请等待当前环境操作或启动前检查完成。", cx);
+            return;
+        }
         if kind.mutation() {
             if self.busy.is_some() || self.reading {
                 return;
             }
+            if kind.background_environment() {
+                let task = super::backend::EnvironmentTask::new(kind, self.epoch + 1, &request);
+                if self
+                    .environment_selected
+                    .as_deref()
+                    .is_some_and(|name| task.matches(name))
+                {
+                    self.detail_requests.cancel();
+                }
+                self.environment_task = Some(task);
+            } else if kind.per_target() && !self.stopping_all {
+                let Some(target) = request["target"].as_str() else {
+                    return;
+                };
+                if !self.target_ops.begin(target, kind, self.epoch + 1) {
+                    self.fail("这个环境已有操作正在进行。", cx);
+                    return;
+                }
+            } else {
+                self.busy = Some(kind);
+                self.operation_started = Some(Instant::now());
+            }
             self.epoch += 1;
-            self.busy = Some(kind);
-            self.operation_started = Some(Instant::now());
-            self.operation_target = request["target"]
-                .as_str()
-                .map(|target| self.environment_display_name(target));
+            if !kind.background_environment() {
+                self.operation_target = request["target"]
+                    .as_str()
+                    .map(|target| self.environment_display_name(target));
+            }
             self.confirmation = None;
             self.confirmation_pending = false;
+        } else if kind == Kind::EnvironmentView {
+            let Some(name) = request["name"].as_str() else {
+                return;
+            };
+            detail_epoch = Some(self.detail_requests.begin(name));
+        } else if kind == Kind::Preflight {
+            let Some(target) = request["target"].as_str() else {
+                return;
+            };
+            if self.target_ops.preflighting()
+                || !self.target_ops.begin(target, kind, self.epoch + 1)
+            {
+                self.fail("已有启动前检查或目标操作正在进行。", cx);
+                return;
+            }
+            self.epoch += 1;
+            self.operation_target = Some(self.environment_display_name(target));
         } else if kind == Kind::Status {
-            if self.refreshing || self.reading || self.busy.is_some() {
+            if self.refreshing
+                || self.exiting
+                || matches!(self.reading_kind, Some(Kind::Bootstrap | Kind::Shutdown))
+            {
                 return;
             }
             self.refreshing = true;
@@ -482,18 +532,35 @@ impl Desktop {
             .sender
             .send(Job {
                 kind,
-                epoch: self.epoch,
+                epoch: detail_epoch.unwrap_or(self.epoch),
+                create_residential: if kind == Kind::EnvironmentCreate {
+                    self.create_residential.take()
+                } else {
+                    None
+                },
                 request,
             })
             .is_err()
         {
-            self.busy = None;
-            self.reading = false;
-            self.reading_kind = None;
-            self.refreshing = false;
-            self.pending_prepare = None;
-            if kind == Kind::EnvironmentEdit {
-                self.environment_timezone_only = false;
+            if kind == Kind::Status {
+                self.refreshing = false;
+            } else if kind == Kind::EnvironmentView {
+                self.detail_requests.cancel();
+            } else if kind.background_environment() {
+                self.environment_task = None;
+            } else if self.reading_kind == Some(kind) {
+                self.reading = false;
+                self.reading_kind = None;
+                self.pending_prepare = None;
+            } else if self.busy == Some(kind) {
+                self.busy = None;
+                self.stopping_all = false;
+                self.pending_prepare = None;
+            } else {
+                self.target_ops.finish(kind, self.epoch);
+                if kind == Kind::Preflight {
+                    self.pending_prepare = None;
+                }
             }
             self.status_valid = false;
             if kind == Kind::Save
@@ -520,10 +587,6 @@ impl Desktop {
             }
             if kind == Kind::EnvironmentAppCommand {
                 self.shortcut_pending = None;
-            }
-            if kind == Kind::EnvironmentUpgrade {
-                self.upgrade_target = None;
-                self.environment_started = None;
             }
             if kind == Kind::IslandApps {
                 self.island_apps_loading = false;
@@ -552,14 +615,15 @@ impl Desktop {
             ) {
                 self.notice = match kind {
                     Kind::EnvironmentCreate => "正在创建环境并安装组件…".into(),
-                    Kind::EnvironmentEdit if self.environment_timezone_only => {
+                    Kind::EnvironmentEdit if self.environment_timezone_only() => {
                         "正在更新时区并刷新环境详情…".into()
                     }
                     Kind::EnvironmentEdit => "正在安装组件并刷新环境能力…".into(),
                     Kind::EnvironmentUpgrade => format!(
                         "正在升级 {} 的软件包…",
-                        self.upgrade_target.as_deref().unwrap_or("环境")
+                        self.environment_task.as_ref().map_or("环境", |task| task.name.as_str())
                     ),
+                    Kind::EnvironmentDelete | Kind::EnvironmentBackup => format!("{}中…",kind.label()),
                     Kind::WslUpdate => {
                         "正在运行 wsl --update 升级 WSL；期间 WSL 会重启，所有发行版中的程序都会停止。"
                             .into()
@@ -633,6 +697,7 @@ impl Desktop {
         }
         let job = Job {
             kind: Kind::Events,
+            create_residential: None,
             epoch: self.epoch,
             request: json!({"command": "runtime_logs", "limit": EVENT_LIMIT}),
         };
@@ -812,35 +877,25 @@ impl Desktop {
     /// 环境操作进行中时，在后台线程读进度文件和安装目录，结果写进 `environment_progress_snapshot`。
     /// 字段值和路径在 UI 线程上取好，后台只做文件系统调用。
     fn refresh_environment_progress(&mut self, cx: &mut Context<Self>) {
-        let creating = self.busy == Some(Kind::EnvironmentCreate);
-        let upgrading = self.busy == Some(Kind::EnvironmentUpgrade);
-        if !creating && !upgrading && self.busy != Some(Kind::EnvironmentEdit)
-            || self.environment_timezone_only && !upgrading
+        let Some(task) = &self.environment_task else {
+            return;
+        };
+        if !matches!(
+            task.kind,
+            Kind::EnvironmentCreate | Kind::EnvironmentEdit | Kind::EnvironmentUpgrade
+        ) || self.environment_timezone_only()
             || self.environment_progress_reading
+            || task.name.is_empty()
         {
             return;
         }
-        let name = if creating {
-            Self::field_value(&self.fields.environment_name, cx)
-        } else if upgrading {
-            self.upgrade_target.clone().unwrap_or_default()
-        } else {
-            self.environment_edit_target.clone().unwrap_or_default()
-        };
-        if name.is_empty() {
-            return;
-        }
-        let install = if creating {
-            let base = Self::field_value(&self.fields.environment_install, cx);
-            (!base.is_empty()).then(|| Self::environment_install_path(&base, &name))
-        } else {
-            None
-        };
+        let name = &task.name;
+        let install = task.install.clone();
         // The controller writes this file beside its EXE, which is this EXE's sibling.
         let progress_file = wsl_proxyctl::paths::data_dir()
             .ok()
             .map(|directory| directory.join(format!("environment-progress-{name}.json")));
-        let epoch = self.epoch;
+        let epoch = task.epoch;
         self.environment_progress_reading = true;
         cx.spawn(async move |view, cx| {
             let progress = cx
@@ -859,7 +914,11 @@ impl Desktop {
             let _ = view.update(cx, |this, cx| {
                 this.environment_progress_reading = false;
                 // 读的期间这次操作已经结束或换了一次，结果作废。
-                if progress.epoch == this.epoch && this.busy.is_some() {
+                if this
+                    .environment_task
+                    .as_ref()
+                    .is_some_and(|task| task.epoch == progress.epoch)
+                {
                     this.environment_progress_snapshot = Some(progress);
                     cx.notify();
                 }
@@ -877,6 +936,11 @@ impl Desktop {
         self.refresh_environment_progress(cx);
         self.update_tick(window, cx);
         while let Ok(reply) = self.replies.try_recv() {
+            self.handle_reply(reply, window, cx);
+        }
+        if !self.locked()
+            && let Some(reply) = self.deferred_preflight.take()
+        {
             self.handle_reply(reply, window, cx);
         }
         let operation_active = self.busy.is_some() || self.reading;
@@ -946,14 +1010,8 @@ impl Desktop {
             self.residential_probe_dialog_pending = false;
             self.show_residential_probe_dialog(window, cx);
         }
-        if self.backup_result_pending
-            && !self.loading_dialog_open
-            && !self.backup_result_dialog_open
-        {
-            self.backup_result_pending = false;
-            self.open_backup_result_dialog(window, cx);
-        }
         if self.environment_result_pending.is_some()
+            && !self.locked()
             && !self.loading_dialog_open
             && !self.environment_result_dialog_open
         {
@@ -967,10 +1025,7 @@ impl Desktop {
             super::island::notify(&reminder.message, reminder.warning, cx);
             push_reminder(reminder, window, cx);
         }
-        if matches!(
-            self.busy,
-            Some(Kind::EnvironmentCreate | Kind::EnvironmentEdit | Kind::EnvironmentUpgrade)
-        ) {
+        if self.environment_task.is_some() {
             cx.notify();
         }
     }
@@ -1073,20 +1128,69 @@ impl Desktop {
             cx.notify();
             return;
         }
+        if reply.kind == Kind::EnvironmentView {
+            if self
+                .detail_requests
+                .finish(reply.epoch, self.environment_selected.as_deref())
+            {
+                match reply.result {
+                    Ok(value) => self.accept_environment_detail(value, window, cx),
+                    Err(error) => {
+                        self.environment_editor = None;
+                        self.environment_edit_target = None;
+                        self.fail(
+                            format!(
+                                "读取环境详情失败：{}",
+                                super::backend::humanize_error(&error)
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            }
+            return;
+        }
+        // 预检不能用启动确认框覆盖用户刚打开的停止确认框。
+        if reply.kind == Kind::Preflight && self.locked() {
+            self.deferred_preflight = Some(reply);
+            return;
+        }
+        let scope = self.target_ops.finish(reply.kind, reply.epoch);
+        if reply.kind == Kind::Preflight && (scope.is_none() || self.pending_prepare.is_none()) {
+            cx.notify();
+            return;
+        }
+        let background = reply.kind.background_environment();
+        let current_epoch = reply.epoch == self.epoch;
+        let mut previous_target = None;
         if reply.kind == Kind::Status {
             self.refreshing = false;
-            if reply.epoch != self.epoch || self.busy.is_some() {
+            if !current_epoch || self.exiting || self.reading_kind == Some(Kind::Bootstrap) {
                 return;
             }
-        } else if reply.kind.mutation() {
-            self.busy = None;
-            if matches!(
-                reply.kind,
-                Kind::EnvironmentCreate | Kind::EnvironmentEdit | Kind::EnvironmentUpgrade
-            ) {
-                self.environment_started = None;
-                self.environment_progress_snapshot = None;
+        } else if let Some(scope) = &scope {
+            // Invalidate polls sent before completion, including those
+            // issued after the operation was started.
+            self.epoch += 1;
+            previous_target = self
+                .operation_target
+                .replace(self.environment_display_name(scope));
+        } else if background {
+            if !self
+                .environment_task
+                .as_ref()
+                .is_some_and(|task| task.kind == reply.kind && task.epoch == reply.epoch)
+            {
+                return;
             }
+            self.epoch += 1;
+            self.environment_progress_snapshot = None;
+            previous_target = self.operation_target.take();
+            self.operation_target = self.environment_task.as_ref().map(|task| task.name.clone());
+        } else if reply.kind.mutation() {
+            self.epoch += 1;
+            self.busy = None;
         } else {
             self.reading = false;
             self.reading_kind = None;
@@ -1097,7 +1201,13 @@ impl Desktop {
             return;
         }
         let mut status_error = None;
-        if let Some(status) = reply.status {
+        if let Some(status) = reply.status.filter(|_| scope.is_some() || current_epoch) {
+            // A concurrent mutation's snapshot can predate another target's
+            // completion. Merge only the environment that actually changed.
+            let status = match &scope {
+                Some(scope) => status.and_then(|value| super::backend::target_status(value, scope)),
+                None => status,
+            };
             match status {
                 Ok(status) => self.accept_status(status),
                 Err(error) => {
@@ -1109,17 +1219,43 @@ impl Desktop {
                 }
             }
         }
-        let environment_operation = matches!(
-            reply.kind,
-            Kind::EnvironmentCreate
-                | Kind::EnvironmentEdit
-                | Kind::EnvironmentDelete
-                | Kind::WslUpdate
-        );
+        let previous_notice = (background && (self.locked() || self.error))
+            .then(|| (self.notice.clone(), self.error));
         let result_succeeded = reply.result.is_ok();
         match reply.result {
             Err(error) => self.on_reply_error(reply.kind, error, window, cx),
             Ok(value) => self.on_reply_value(reply.kind, value, window, cx),
+        }
+        if background {
+            // 完成时用独立的通知，不打断另一个环境的操作或正在显示的错误。
+            let message = if reply.kind == Kind::EnvironmentUpgrade
+                || self.notice.starts_with(&self.target_prefix())
+            {
+                self.notice.clone()
+            } else {
+                format!("{}{}", self.target_prefix(), self.notice)
+            };
+            let notification = Notification::new().message(message);
+            window.push_notification(
+                if self.error {
+                    notification
+                        .icon(design_icon("info", 16., RUST))
+                        .autohide(false)
+                } else {
+                    notification.icon(design_icon("check", 16., TEAL))
+                },
+                cx,
+            );
+            if let Some((notice, error)) = previous_notice {
+                self.notice = notice;
+                self.error = error;
+            } else {
+                self.error = false;
+            }
+            self.environment_task = None;
+        }
+        if scope.is_some() || background {
+            self.operation_target = previous_target;
         }
         // 操作本身的结果先记下：之后读不到状态时只在后面补一句，不盖掉它。
         let operation_failed = self.error;
@@ -1133,25 +1269,24 @@ impl Desktop {
         }
         // 停止全部：上一个停下来了就接着停下一个；有一个失败就不再往下停。
         let queued_next = reply.kind == Kind::Stop
+            && self.stopping_all
             && if result_succeeded {
                 self.continue_stop_queue(cx)
             } else {
                 self.stop_queue.clear();
                 false
             };
+        if reply.kind == Kind::Stop && !queued_next {
+            self.stopping_all = false;
+        }
         if self.exiting && reply.kind == Kind::Stop && !queued_next {
             self.continue_exit_after_stop(result_succeeded, cx);
         }
-        if environment_operation {
+        if reply.kind == Kind::WslUpdate {
             self.environment_result_pending = Some(EnvironmentResult {
-                kind: reply.kind,
                 success: result_succeeded && !operation_failed,
                 message: self.notice.clone(),
-                timezone_only: self.environment_timezone_only,
             });
-            if reply.kind == Kind::EnvironmentEdit {
-                self.environment_timezone_only = false;
-            }
         }
         if self.page == Page::Logs
             && matches!(
@@ -1216,9 +1351,9 @@ impl Desktop {
         let message = match kind {
             Kind::EnvironmentCreate => {
                 self.create_residential = None;
-                format!("环境创建失败，组件安装未完成：{readable_error}")
+                format!("无法确认环境创建成功：{readable_error}")
             }
-            Kind::EnvironmentEdit if self.environment_timezone_only => {
+            Kind::EnvironmentEdit if self.environment_timezone_only() => {
                 format!("时区更新失败，环境设置未更新：{readable_error}")
             }
             Kind::EnvironmentEdit => {
@@ -1226,7 +1361,7 @@ impl Desktop {
             }
             Kind::EnvironmentDelete => format!("环境删除失败：{readable_error}"),
             Kind::EnvironmentUpgrade => {
-                let name = self.upgrade_target.take().unwrap_or_else(|| "环境".into());
+                let name = self.operation_target.as_deref().unwrap_or("环境");
                 let message = format!("升级 {name} 的软件包失败：{readable_error}");
                 // 升级是在应用窗口里点的，主窗口可能藏在托盘里：结果也写到那边。
                 self.environment_launch_result = Some(Err(message.clone()));
@@ -1412,7 +1547,6 @@ impl Desktop {
                     self.save_notice = Some(Ok(self.notice.clone()));
                     match follow_up {
                         Some(Some(request)) => {
-                            self.environment_started = Some(std::time::Instant::now());
                             self.send(Kind::EnvironmentEdit, request, cx);
                         }
                         Some(None) => {
@@ -1525,7 +1659,7 @@ impl Desktop {
                             json!({"command":"preflight","target":target,"port":port}),
                             cx,
                         );
-                        if self.reading {
+                        if self.target_ops.preflighting() {
                             self.notice = "已完成内核准备，正在重新预检…".into();
                         }
                     }
@@ -1558,7 +1692,7 @@ impl Desktop {
                         json!({"command":"preflight","target":target,"port":port}),
                         cx,
                     );
-                    if self.reading {
+                    if self.target_ops.preflighting() {
                         self.notice = format!("{}正在重新预检…", self.notice);
                     }
                 }
@@ -1593,22 +1727,18 @@ impl Desktop {
             // 已在循环开头单独处理，不会走到这里。
             Kind::Shutdown => {}
             Kind::Probe => {
-                self.accept_status(value);
+                // The follow-up status already includes the probe result.
                 self.notice = format!("{}出口检测完成；仅代表本次结果。", self.target_prefix());
             }
             // 读详情是切页面、点列表时自动发出的，不改页面提示，保留之前操作的结果。
-            Kind::EnvironmentView => self.accept_environment_detail(value, window, cx),
+            Kind::EnvironmentView => unreachable!("handled above"),
             Kind::EnvironmentCreate => {
-                self.environment_detail = value.get("environment").cloned();
-                self.environment_selected =
-                    value["environment"]["name"].as_str().map(str::to_owned);
-                let selected = self.environment_selected.clone();
+                let environment = &value["environment"];
                 if let Some(distributions) = value["distributions"].as_array() {
                     self.distributions = distributions.clone();
                 } else {
                     // Listing failed after a successful create: add the new
                     // environment from the reply (it carries the list fields).
-                    let environment = &value["environment"];
                     let id = environment["id"].as_str();
                     if id.is_some()
                         && !self
@@ -1624,56 +1754,46 @@ impl Desktop {
                         }));
                     }
                 }
-                self.environment_editor = None;
-                self.environment_edit_target = None;
-                self.environment_apps = None;
-                if super::launcher::is_open() {
-                    self.refresh_environment_apps(cx);
+                // 后台只返回新环境的保存行，不用另一时刻的全量配置覆盖当前页面。
+                if let Some(row) = value.get("saved_environment") {
+                    self.environments
+                        .retain(|item| item["distro_id"] != row["distro_id"]);
+                    self.environments.push(row.clone());
+                    self.notice = "环境创建成功，组件已安装，住宅代理已保存。".into();
+                    self.error = false;
+                } else {
+                    self.notice =
+                        "环境已创建，但住宅代理没能保存，请在环境详情里重新填写并保存。".into();
+                    self.error = true;
                 }
-                // 列表已经含新环境，才能按名称找到它的 ID。
-                self.select_environment(selected.as_deref(), window, cx);
-                self.error = false;
-                self.notice = "环境创建成功，组件安装已完成。".into();
-                // 新建表单里填的住宅代理，现在有了 ID，保存给它。
-                if let (Some(residential), Some(id)) = (
-                    self.create_residential.take(),
-                    value["environment"]["id"].as_str(),
-                ) {
-                    let request = super::drafts::environment_save_request(
-                        id,
-                        residential,
-                        None,
-                        &Value::Null,
-                    );
-                    // 发出保存会把页面提示改成「保存修改中…」，结果框读的正是它，
-                    // 所以发出后再写一遍结论；保存的结果另由右上角通知说明。
-                    self.notice = if self.send_save(SaveScope::Environment, request, cx) {
-                        "环境创建成功，组件安装已完成。住宅代理正在保存，结果见右上角通知。".into()
-                    } else {
-                        "环境创建成功，但住宅代理没能保存，请在环境详情里重新填写并保存。".into()
-                    };
+                if self.environment_editor == Some(super::model::EnvironmentEditor::Create) {
+                    self.environment_editor = None;
+                    self.environment_edit_target = None;
+                    self.environment_selected = environment["name"].as_str().map(str::to_owned);
+                    self.select_environment(environment["name"].as_str(), window, cx);
+                    self.accept_environment_detail(environment.clone(), window, cx);
                 }
             }
             Kind::EnvironmentEdit => {
-                if let Some(environment) = value.get("environment").cloned() {
-                    self.accept_environment_detail(environment, window, cx);
+                if let Some(environment) = value.get("environment")
+                    && self
+                        .environment_selected
+                        .as_deref()
+                        .is_some_and(|selected| names_target(environment, selected))
+                {
+                    self.accept_environment_detail(environment.clone(), window, cx);
+                    self.environment_editor = None;
+                    self.environment_edit_target = None;
                 }
-                self.environment_detail = value.get("environment").cloned();
-                self.environment_selected =
-                    value["environment"]["name"].as_str().map(str::to_owned);
-                let selected = self.environment_selected.clone();
-                self.select_environment(selected.as_deref(), window, cx);
-                self.environment_editor = None;
-                self.environment_edit_target = None;
                 self.error = false;
-                self.notice = if self.environment_timezone_only {
+                self.notice = if self.environment_timezone_only() {
                     "时区已更新，环境能力已刷新。".into()
                 } else {
                     "组件安装成功，环境能力已刷新。".into()
                 };
             }
             Kind::EnvironmentUpgrade => {
-                let name = self.upgrade_target.take().unwrap_or_else(|| "环境".into());
+                let name = self.operation_target.as_deref().unwrap_or("环境");
                 let message = match value["upgraded"].as_u64().unwrap_or(0) {
                     0 => format!("{name} 的软件包已是最新"),
                     count => format!("已升级 {name} 的 {count} 个软件包"),
@@ -1687,9 +1807,7 @@ impl Desktop {
                 }
             }
             Kind::EnvironmentBackup => {
-                self.export_path = value["backup"]["path"].as_str().map(str::to_owned);
-                self.backup_result_path = self.export_path.clone();
-                self.backup_result_pending = true;
+                self.backup_result_path = value["backup"]["path"].as_str().map(str::to_owned);
                 self.error = false;
                 self.notice = "环境备份已完成。".into();
             }
@@ -1712,14 +1830,7 @@ impl Desktop {
                     });
                 }
                 self.preflight = None;
-                self.pending_prepare = None;
-                self.environment_selected = None;
-                self.select_environment(None, window, cx);
-                self.environment_detail = None;
-                self.environment_editor = None;
-                self.environment_edit_target = None;
-                self.environment_backup_target = None;
-                self.backup_result_path = None;
+                self.forget_missing_environment(window, cx);
                 self.notice = "环境已删除。".into();
                 self.error = false;
             }
@@ -2032,6 +2143,9 @@ impl Desktop {
                     .any(|distro| names_target(distro, selected))
             });
         if gone {
+            self.detail_requests.cancel();
+            self.environment_editor = None;
+            self.environment_edit_target = None;
             self.environment_selected = None;
             self.environment_detail = None;
             self.environment_backup_target = None;

@@ -344,7 +344,11 @@ impl Desktop {
 
     /// 现在不能升级的原因。安装器自己也会拒绝这些情况，这里先说清楚，免得关了窗口才失败。
     fn upgrade_blocker(&self) -> Option<&'static str> {
-        upgrade_blocker(self.status_valid, &self.sessions, self.locked())
+        upgrade_blocker(
+            self.status_valid,
+            &self.sessions,
+            self.management_locked() || self.target_ops.active(),
+        )
     }
 
     fn open_upgrade_dialog(

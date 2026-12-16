@@ -1,13 +1,13 @@
 //! 持有 GPUI 视图的运行时状态；字段只服务于桌面控制台内部模块。
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use gpui_kit::base::VirtualListScrollHandle;
 use gpui_kit::{FocusHandle, Subscription};
 use serde_json::Value;
 
-use super::backend::{Job, Kind, Reply};
+use super::backend::{Jobs, Kind, Reply, TargetOperations};
 use super::drafts::{FailedSaves, SaveScope, Unsaved};
 use super::model::{
     Confirmation, ConnectionFilter, ConnectionHistory, ConnectionRow,
@@ -50,7 +50,10 @@ pub(crate) struct Desktop {
     pub(crate) environment_distribution_select:
         gpui_kit::Entity<EnvironmentDistributionSelectState>,
     pub(crate) _subscriptions: Vec<Subscription>,
-    pub(crate) sender: Sender<Job>,
+    pub(crate) sender: Jobs,
+    pub(crate) target_ops: TargetOperations,
+    pub(crate) stopping_all: bool,
+    pub(crate) show_performance: bool,
     pub(crate) replies: Receiver<Reply>,
     pub(crate) epoch: u64,
     pub(crate) busy: Option<Kind>,
@@ -92,8 +95,6 @@ pub(crate) struct Desktop {
     /// 不在每次重画时都去查磁盘。
     /// 正在放到桌面的应用（桌面文件 ID）：后台查启动命令、本机写快捷方式期间不为空。
     pub(crate) shortcut_pending: Option<String>,
-    /// 正在升级软件包的环境：应用窗口顶部的升级按钮发起，结束时清掉。
-    pub(crate) upgrade_target: Option<String>,
     /// 应用窗口里隐藏的应用：发行版 ID → 桌面文件 ID（决策 52），记在注册表的偏好里。
     pub(crate) hidden_apps: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub(crate) distro_icons:
@@ -169,21 +170,20 @@ pub(crate) struct Desktop {
     pub(crate) island_apps_requested: Option<String>,
     /// 正在从岛上启动的应用（桌面文件 ID）。
     pub(crate) island_launching: Option<String>,
-    pub(crate) environment_started: Option<Instant>,
+    pub(crate) environment_task: Option<super::backend::EnvironmentTask>,
+    pub(crate) detail_requests: super::backend::DetailRequests,
+    pub(crate) deferred_preflight: Option<Reply>,
     /// 最近一次在后台读到的环境操作进度，见 [`EnvironmentProgress`]。
     pub(crate) environment_progress_snapshot: Option<EnvironmentProgress>,
     /// 正在后台读进度。同一时间只读一次：路径不可达时一次读取会卡到 SMB 超时，
     /// 不能每 200 毫秒再叠一个。
     pub(crate) environment_progress_reading: bool,
-    pub(crate) environment_timezone_only: bool,
     pub(crate) loading_dialog_open: bool,
     pub(crate) environment_result_dialog_open: bool,
     pub(crate) environment_result_pending: Option<EnvironmentResult>,
     pub(crate) backup_dialog_open: bool,
     pub(crate) environment_backup_target: Option<String>,
-    pub(crate) backup_result_dialog_open: bool,
     pub(crate) backup_result_path: Option<String>,
-    pub(crate) backup_result_pending: bool,
     pub(crate) timezone_dialog_open: bool,
     pub(crate) environment_zsh: bool,
     pub(crate) environment_chrome: bool,

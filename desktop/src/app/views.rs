@@ -686,24 +686,32 @@ impl Desktop {
     }
 
     fn environment_progress(&self) -> Option<Div> {
-        let creating = self.busy == Some(Kind::EnvironmentCreate);
-        let editing = self.busy == Some(Kind::EnvironmentEdit);
-        let upgrading = self.busy == Some(Kind::EnvironmentUpgrade);
-        if !creating && !editing && !upgrading {
-            return None;
+        let task = self.environment_task.as_ref()?;
+        let creating = task.kind == Kind::EnvironmentCreate;
+        let upgrading = task.kind == Kind::EnvironmentUpgrade;
+        let elapsed = task.started.elapsed();
+        let action = if task.timezone_only {
+            "更新时区"
+        } else {
+            task.kind.label()
+        };
+        let heading = format!("{} · {} · 已用 {} 秒", task.name, action, elapsed.as_secs());
+        if task.timezone_only
+            || matches!(task.kind, Kind::EnvironmentBackup | Kind::EnvironmentDelete)
+        {
+            return Some(
+                div().flex().flex_col().gap_2().child(heading).child(
+                    Progress::new("environment-task")
+                        .loading(true)
+                        .accessibility_label(action),
+                ),
+            );
         }
-        if self.environment_timezone_only && !upgrading {
-            return None;
-        }
-        let elapsed = self
-            .environment_started
-            .map(|started| started.elapsed())
-            .unwrap_or_default();
         // 文件在后台线程读，这里只用这次操作最近一次读到的结果。
         let progress = self
             .environment_progress_snapshot
             .as_ref()
-            .filter(|progress| progress.epoch == self.epoch);
+            .filter(|progress| progress.epoch == task.epoch);
         let target_ready = creating && progress.is_some_and(|progress| progress.target_ready);
         let elapsed_seconds = elapsed.as_secs();
         // 只有后台写出的进度文件是真实进度。还没写出来时如实说在等，不按已用时间猜阶段和百分比；
@@ -743,17 +751,17 @@ impl Desktop {
             steps.extend([
                 (
                     "安装 zsh",
-                    self.environment_zsh,
+                    task.zsh,
                     reached(if creating { 90 } else { 38 }),
                 ),
                 (
                     "安装 Chrome",
-                    self.environment_chrome,
+                    task.chrome,
                     reached(if creating { 90 } else { 60 }),
                 ),
                 (
                     "中文输入法",
-                    self.environment_chinese,
+                    task.chinese,
                     reached(if creating { 90 } else { 80 }),
                 ),
             ]);
@@ -805,6 +813,7 @@ impl Desktop {
                 .flex()
                 .flex_col()
                 .gap_2()
+                .child(heading)
                 .child(
                     div()
                         .flex()
@@ -826,15 +835,7 @@ impl Desktop {
     }
 
     fn loading_dialog_body(&self) -> Div {
-        if let Some(progress) = self.environment_progress() {
-            return progress;
-        }
-        // 读环境详情不改页面提示，这里显示固定文字，免得把上一条结果当成进展。
-        let message = if self.busy.is_none() && self.reading_kind == Some(Kind::EnvironmentView) {
-            "正在读取环境详情…".to_owned()
-        } else {
-            self.notice.clone()
-        };
+        let message = self.notice.clone();
         div()
             .flex()
             .flex_col()
@@ -870,16 +871,10 @@ impl Desktop {
         window.open_dialog(cx, move |dialog, _, cx| {
             let this = view.read(cx);
             let title = match this.busy {
-                Some(Kind::EnvironmentCreate) => "创建环境",
-                Some(Kind::EnvironmentEdit) if this.environment_timezone_only => "更新时区",
-                Some(Kind::EnvironmentEdit) => "安装组件",
-                Some(Kind::EnvironmentUpgrade) => "升级软件包",
-                Some(Kind::EnvironmentDelete) => "删除环境",
                 Some(Kind::WslUpdate) => "升级 WSL 平台",
                 // 标题写在做什么，例如「启动接管」「停止并恢复」；哪个环境写在正文开头。
                 Some(kind) => kind.label(),
                 None if this.pending_prepare.is_some() => "启动前检查",
-                None if this.reading_kind == Some(Kind::EnvironmentView) => "读取环境详情",
                 None if this.reading => "正在加载",
                 _ => "正在处理",
             };
@@ -907,28 +902,10 @@ impl Desktop {
             return;
         };
         self.environment_result_dialog_open = true;
-        let title = if result.timezone_only {
-            if result.success {
-                "时区已更新"
-            } else {
-                "时区更新失败"
-            }
-        } else if result.success {
-            match result.kind {
-                Kind::EnvironmentCreate => "环境创建成功",
-                Kind::EnvironmentEdit => "环境设置已更新",
-                Kind::EnvironmentDelete => "环境删除成功",
-                Kind::WslUpdate => "WSL 升级完成",
-                _ => "环境操作完成",
-            }
+        let title = if result.success {
+            "WSL 升级完成"
         } else {
-            match result.kind {
-                Kind::EnvironmentCreate => "环境创建失败",
-                Kind::EnvironmentEdit => "环境设置失败",
-                Kind::EnvironmentDelete => "环境删除失败",
-                Kind::WslUpdate => "WSL 升级失败",
-                _ => "环境操作失败",
-            }
+            "WSL 升级失败"
         };
         let icon_color = if result.success { TEAL } else { RUST };
         let icon_name = if result.success { "check" } else { "info" };
@@ -1023,86 +1000,42 @@ impl Desktop {
         });
     }
 
-    pub(crate) fn open_backup_result_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.backup_result_dialog_open {
-            return;
-        }
-        self.backup_result_dialog_open = true;
-        let view = cx.entity().clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let this = view.read(cx);
-            let path = this
-                .backup_result_path
-                .clone()
-                .unwrap_or_else(|| "未读取备份路径".into());
-            let reveal_path = path.clone();
-            let close_view = view.clone();
-            let reveal_view = view.clone();
-            let dismiss_view = view.clone();
-            dialog
-                .w(px(520.))
-                .title(dialog_title("备份完成"))
-                .overlay(true)
-                .overlay_closable(true)
-                .keyboard(true)
-                // Esc、点遮罩和右上角关闭都走这里；不复位的话之后的备份不会再弹结果框。
-                .on_close(move |_, _, cx| {
-                    dismiss_view.update(cx, |this, cx| {
-                        this.backup_result_dialog_open = false;
-                        cx.notify();
-                    });
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(div().text_sm().child("环境备份已完成。"))
-                        .child(
-                            div()
-                                .p_2()
-                                .bg(rgb(SURFACE_SOFT))
-                                .rounded(px(RADIUS_CONTROL))
-                                .font_family(MONO_FONT)
-                                .text_sm()
-                                .truncate()
-                                .child(path),
-                        ),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("environment-backup-result-close")
-                                .icon(design_icon("close", 15., MUTED))
-                                .label("关闭")
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    close_view.update(cx, |this, cx| {
-                                        this.backup_result_dialog_open = false;
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("environment-backup-result-reveal")
-                                .icon(design_icon("folder", 15., SURFACE))
-                                .label("打开备份位置")
-                                .primary()
-                                .on_click(move |_, window, cx| {
-                                    cx.reveal_path(Path::new(&reveal_path));
-                                    window.close_dialog(cx);
-                                    reveal_view.update(cx, |this, cx| {
-                                        this.backup_result_dialog_open = false;
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                )
-        });
+    fn backup_result(&self, cx: &Context<Self>) -> Option<Div> {
+        let path = self.backup_result_path.clone()?;
+        Some(
+            card(
+                "备份完成",
+                "",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(truncated("backup-result-path", path.clone()).text_sm()),
+                    )
+                    .child(
+                        Button::new("environment-backup-result-reveal")
+                            .icon(design_icon("folder", 15., MUTED))
+                            .small()
+                            .label("打开备份位置")
+                            .on_click(move |_, _, cx| cx.reveal_path(Path::new(&path))),
+                    )
+                    .child(
+                        Button::new("environment-backup-result-close")
+                            .icon(design_icon("close", 15., MUTED))
+                            .small()
+                            .accessibility_label("关闭备份结果")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.backup_result_path = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .flex_shrink_0(),
+        )
     }
 
     pub(crate) fn open_timezone_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1683,9 +1616,10 @@ impl Desktop {
         let version = detail["version"].as_u64().unwrap_or_default();
         let refresh_name = name.clone();
         // 这个环境在接管或需要恢复时，会被后台拒绝的操作提前置灰并说明原因（决策 48）。
-        let blocked = environment_change_blocked(self.phase_for(&id));
-        let change_tip = |action: &'static str| disabled_reason(locked, blocked).unwrap_or(action);
-        let change_disabled = locked || blocked.is_some();
+        let change_blocked = disabled_reason(
+            self.management_locked(),
+            environment_change_blocked(self.phase_for(&id)),
+        );
         let components = [
             environment_facts::zsh(features),
             environment_facts::chrome(features),
@@ -1784,10 +1718,10 @@ impl Desktop {
                         Button::new("environment-timezone-edit")
                             .icon(design_icon("edit", 15., MUTED))
                             .accessibility_label("修改时区")
-                            .tooltip(change_tip("修改时区"))
+                            .tooltip(change_blocked.unwrap_or("修改时区"))
                             .ghost()
                             .xsmall()
-                            .disabled(change_disabled)
+                            .disabled(change_blocked.is_some())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_timezone_dialog(window, cx);
                             })),
@@ -1885,10 +1819,10 @@ impl Desktop {
                                 Button::new("environment-detail-edit")
                                     .label("编辑")
                                     .accessibility_label("编辑环境")
-                                    .tooltip(change_tip("编辑环境"))
+                                    .tooltip(change_blocked.unwrap_or("编辑环境"))
                                     .small()
                                     .ghost()
-                                    .disabled(change_disabled)
+                                    .disabled(change_blocked.is_some())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.environment_edit(edit_name.clone(), window, cx)
                                     })),
@@ -1897,10 +1831,10 @@ impl Desktop {
                                 Button::new("environment-detail-backup")
                                     .label("备份")
                                     .accessibility_label("备份环境")
-                                    .tooltip(change_tip("备份环境"))
+                                    .tooltip(change_blocked.unwrap_or("备份环境"))
                                     .small()
                                     .ghost()
-                                    .disabled(change_disabled)
+                                    .disabled(change_blocked.is_some())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.environment_backup(backup_name.clone(), window, cx)
                                     })),
@@ -1909,10 +1843,10 @@ impl Desktop {
                                 Button::new("environment-detail-delete")
                                     .label("删除")
                                     .accessibility_label("删除环境")
-                                    .tooltip(change_tip("删除环境"))
+                                    .tooltip(change_blocked.unwrap_or("删除环境"))
                                     .small()
                                     .ghost()
-                                    .disabled(change_disabled)
+                                    .disabled(change_blocked.is_some())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.environment_delete(delete_name.clone(), window, cx)
                                     })),
@@ -2006,6 +1940,12 @@ impl Desktop {
         locked: bool,
         cx: &Context<Self>,
     ) -> Button {
+        if let Some(label) = self.target_progress(id) {
+            return Button::new(("environment-row-action", index))
+                .label(label)
+                .small()
+                .disabled(true);
+        }
         let phase = self.phase_for(id);
         let gone = self
             .session_for(id)
@@ -2186,6 +2126,11 @@ impl Desktop {
     /// 详情页右上角的接管主按钮（文字）：按这个环境的状态显示启动 / 停止 / 恢复 / 放弃，
     /// 和刷新、编辑等文字按钮排在一起，用主色突出。
     fn environment_takeover_button(&self, id: &str, cx: &Context<Self>) -> Button {
+        if let Some(label) = self.target_progress(id) {
+            return Button::new("environment-takeover-busy")
+                .label(label)
+                .disabled(true);
+        }
         let locked = self.locked();
         let phase = self.phase_for(id);
         let active = phase != "idle" && phase != "unknown";
@@ -2405,7 +2350,7 @@ impl Desktop {
 
     fn environment_page(&self, cx: &Context<Self>) -> Div {
         let locked = self.locked();
-        let controls_locked = locked || self.environment_editor.is_some();
+        let controls_locked = self.management_locked() || self.environment_editor.is_some();
         let selected = self.environment_selected.as_deref();
         let mut rows = div().flex().flex_col().gap_2();
         for (index, distro) in self.ordered_distributions() {
@@ -2435,8 +2380,13 @@ impl Desktop {
             let target_control = if version != 2 {
                 badge("WSL 1 不支持", RUST, super::theme::DANGER_BG).into_any_element()
             } else {
-                self.environment_row_action(index, &id, controls_locked, cx)
-                    .into_any_element()
+                self.environment_row_action(
+                    index,
+                    &id,
+                    locked || (!target && self.environment_editor.is_some()),
+                    cx,
+                )
+                .into_any_element()
             };
             let state_line = (version == 2).then(|| self.environment_state_line(&id));
             rows = rows.child(
@@ -2570,7 +2520,21 @@ impl Desktop {
                     .child(top_actions),
             )
             .child(rows);
-        let right_main = if let Some(editor) = self.environment_editor {
+        let submitting = self.environment_editor.is_some()
+            && self.environment_task.as_ref().is_some_and(|task| {
+                matches!(task.kind, Kind::EnvironmentCreate | Kind::EnvironmentEdit)
+            });
+        let right_main = if self.detail_requests.loading() {
+            card(
+                "环境详情",
+                "正在读取环境详情…",
+                Progress::new("environment-view")
+                    .loading(true)
+                    .accessibility_label("正在读取环境详情"),
+            )
+        } else if submitting {
+            div()
+        } else if let Some(editor) = self.environment_editor {
             self.environment_editor_card(matches!(editor, EnvironmentEditor::Create), locked, cx)
         } else if let Some(detail) = self.environment_detail.as_ref() {
             self.environment_detail_card(detail, locked, cx)
@@ -2602,6 +2566,11 @@ impl Desktop {
             .gap_3()
             .flex_1()
             .min_w_0()
+            .children(
+                self.environment_progress()
+                    .map(|progress| card("后台任务", "", progress).flex_shrink_0()),
+            )
+            .children(self.backup_result(cx))
             .child(
                 right_main
                     .rounded_none()
@@ -3640,7 +3609,7 @@ pub(crate) fn disabled_reason(locked: bool, blocked: Option<&'static str>) -> Op
 impl Desktop {
     /// 环境页的按钮置灰的原因：有操作在进行，或右侧的表单还开着（决策 48）。
     fn controls_locked_reason(&self) -> &'static str {
-        disabled_reason(self.locked(), None).unwrap_or("先保存或取消右侧的表单")
+        disabled_reason(self.management_locked(), None).unwrap_or("先保存或取消右侧的表单")
     }
 }
 

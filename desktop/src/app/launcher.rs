@@ -166,7 +166,9 @@ impl Desktop {
             apps,
             loading: self.environment_apps_loading,
             error: self.environment_apps_error.clone(),
-            busy: self.busy.is_some(),
+            busy: self.management_locked()
+                || self.detail_requests.loading()
+                || self.environment_editor.is_some(),
             graphics: self.environment_apps_graphics(),
             launching: self.environment_launching.clone(),
             result: self.environment_launch_result.clone(),
@@ -180,16 +182,15 @@ impl Desktop {
     }
 
     fn upgrade_progress(&self) -> Option<Upgrade> {
-        if self.busy != Some(super::backend::Kind::EnvironmentUpgrade) {
-            return None;
-        }
-        let seconds = self
-            .environment_started
-            .map_or(0, |started| started.elapsed().as_secs());
+        let task = self
+            .environment_task
+            .as_ref()
+            .filter(|task| task.kind == super::backend::Kind::EnvironmentUpgrade)?;
+        let seconds = task.started.elapsed().as_secs();
         let marker = self
             .environment_progress_snapshot
             .as_ref()
-            .filter(|progress| progress.epoch == self.epoch)
+            .filter(|progress| progress.epoch == task.epoch)
             .and_then(|progress| progress.marker.clone());
         Some(match marker {
             Some((percent, stage, detail)) => Upgrade {

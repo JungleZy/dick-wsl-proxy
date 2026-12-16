@@ -224,6 +224,39 @@ impl Desktop {
             None => self.generation(),
         }
     }
+    pub(crate) fn target_progress(&self, target: &str) -> Option<&'static str> {
+        if self
+            .environment_task
+            .as_ref()
+            .is_some_and(|task| task.matches(&self.environment_display_name(target)))
+        {
+            return Some("处理中");
+        }
+        match self.target_ops.kind(target) {
+            Some(Kind::Preflight) => Some("预检中"),
+            Some(Kind::Start) => Some("启动中"),
+            Some(Kind::Stop) => Some("停止中"),
+            Some(Kind::Probe) => Some("检测中"),
+            _ if self
+                .session_for(target)
+                .is_some_and(|s| s["operation_in_progress"] == true) =>
+            {
+                Some("处理中")
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn environment_timezone_only(&self) -> bool {
+        self.environment_task
+            .as_ref()
+            .is_some_and(|task| task.timezone_only)
+    }
+
+    pub(crate) fn management_locked(&self) -> bool {
+        self.locked() || self.environment_task.is_some() || self.target_ops.preflighting()
+    }
+
     pub(crate) fn locked(&self) -> bool {
         self.busy.is_some() || self.reading || self.confirmation.is_some()
     }
@@ -382,10 +415,13 @@ impl Desktop {
     /// 编辑了某一页的输入框：重算各页的未保存状态；改的是保存失败那一页时，
     /// 标签从「保存失败」回到「有未保存修改」。
     pub(crate) fn input_edited(&mut self, scope: Option<SaveScope>, cx: &App) {
-        self.preflight = None;
-        self.pending_prepare = None;
         self.unsaved = self.draft_unsaved(cx);
         if let Some(scope) = scope {
+            // 切换详情也会写入表单，只有实际改变待保存配置时才取消正在进行的预检。
+            if self.unsaved.contains(scope) {
+                self.preflight = None;
+                self.pending_prepare = None;
+            }
             self.failed_saves.remove(scope);
         }
     }
@@ -440,9 +476,19 @@ impl Desktop {
     }
 
     pub(crate) fn environment_display_name(&self, target: &str) -> String {
+        let scope = record_scope(target);
         self.distributions
             .iter()
-            .find(|distro| names_target(distro, target))
+            .find(|distro| {
+                distro["id"]
+                    .as_str()
+                    .is_some_and(|id| record_scope(id) == scope)
+            })
+            .or_else(|| {
+                self.distributions
+                    .iter()
+                    .find(|distro| names_target(distro, target))
+            })
             .and_then(|distro| distro["name"].as_str())
             .unwrap_or(target)
             .to_owned()
@@ -592,7 +638,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locked() {
+        if self.locked() || self.target_progress(&target).is_some() {
             return;
         }
         match self.single_confirmation(kind, &target) {
@@ -649,7 +695,7 @@ impl Desktop {
     /// 托盘里原地确认过的停止某一个环境：不弹确认框，直接停（决策 51）。
     /// 主窗口这时多半藏着，停不了的原因用警告提醒说。
     pub(crate) fn stop_one_now(&mut self, distro_id: String, cx: &mut Context<Self>) {
-        let message = if self.locked() {
+        let message = if self.locked() || self.target_progress(&distro_id).is_some() {
             "有操作在进行或等待确认，没有停止接管；完成后再试。"
         } else if self.phase_for(&distro_id) == "idle" {
             "这个环境已经没有在接管。"
@@ -671,7 +717,7 @@ impl Desktop {
         cx.notify();
     }
 
-    /// 停止全部接管：一次确认，然后按顺序逐个停止（后台同一时间只做一个）。
+    /// 停止全部接管：一次确认，然后按确认的顺序逐个停止。
     /// 没有在接管的环境时为 `None`；`exit` 表示是托盘「退出」发起的。
     pub(crate) fn stop_all_confirmation(&self, exit: bool) -> Option<Confirmation> {
         // An unregistered environment has nothing left to stop: a stop of it
@@ -736,7 +782,7 @@ impl Desktop {
 
     /// 托盘、首页的「停止全部接管」。
     pub(crate) fn prompt_stop_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locked() {
+        if self.locked() || self.target_ops.active() {
             return;
         }
         match self.stop_all_confirmation(false) {
@@ -759,7 +805,7 @@ impl Desktop {
     /// 托盘或状态岛上原地确认过的停止全部：不弹确认框，直接按顺序停（决策 48）。
     /// 主窗口这时多半藏着，停不了的原因用警告提醒说，状态岛和右上角都看得到。
     pub(crate) fn stop_all_now(&mut self, cx: &mut Context<Self>) {
-        let message = if self.locked() {
+        let message = if self.locked() || self.target_ops.active() {
             "有操作在进行或等待确认，没有停止接管；完成后再试。"
         } else if let Some(confirmation) = self.stop_all_confirmation(false) {
             self.confirmation = Some(confirmation);
@@ -799,7 +845,11 @@ impl Desktop {
     /// 启动某个环境的接管（环境列表的按钮、详情的按钮都走这里）：按钮不置灰，
     /// 不能启动时直接说明原因。
     pub(crate) fn start_environment(&mut self, distro_id: String, cx: &mut Context<Self>) {
-        if self.locked() {
+        if self.locked() || self.target_progress(&distro_id).is_some() {
+            return;
+        }
+        if self.environment_task.is_some() || self.target_ops.preflighting() {
+            self.fail("请等待当前环境操作或启动前检查完成后再启动接管。", cx);
             return;
         }
         let name = self.environment_display_name(&distro_id);
@@ -972,9 +1022,13 @@ impl Desktop {
             self.fail("确认期间后台状态已变化，请刷新后重试。", cx);
             return;
         }
+        self.stopping_all = confirmation.kind == Kind::Stop
+            && (confirmation.exit || !confirmation.queue.is_empty());
+        let epoch = self.epoch;
         self.send(confirmation.kind, confirmation.request, cx);
-        // 只有停止真的发出去了才进入退出流程、排上后面要停的环境。
-        let sent = self.busy == Some(confirmation.kind);
+        // Only an accepted stop can start the exit or stop-all sequence.
+        let sent = self.epoch != epoch && (self.busy.is_some() || self.target_ops.active());
+        self.stopping_all &= sent;
         self.stop_queue = if sent { confirmation.queue } else { Vec::new() };
         self.exiting = confirmation.exit && sent;
     }
@@ -996,7 +1050,7 @@ impl Desktop {
 
     /// 升级 WSL 会替换 WSL 包并可能重启 WSL，先说明影响再交给后台任务。
     pub(crate) fn prompt_wsl_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locked() {
+        if self.management_locked() {
             return;
         }
         if !self.idle() {
@@ -1128,7 +1182,7 @@ impl Desktop {
     /// 关闭后台，由后台自己核对是否空闲；接管中或需要恢复时确认框说明会先停止并恢复
     /// 直连，停止成功、后台回到空闲后再关闭后台。任何一步没成功，程序都不退出，并提示原因。
     pub(crate) fn request_exit(&mut self, cx: &mut Context<Self>) {
-        if self.locked() {
+        if self.management_locked() || self.target_ops.active() {
             self.fail("当前操作还没完成，程序没有退出；完成后再从托盘退出。", cx);
             return;
         }
@@ -1161,7 +1215,7 @@ impl Desktop {
     /// 用户在退出确认框里点了「退出」。确认框开着的时候状态可能变了（例如别处启动了
     /// 接管），所以按现在的状态再判断一次；已经不空闲就改走停止并退出的确认。
     fn exit_confirmed(&mut self, cx: &mut Context<Self>) {
-        if self.locked() {
+        if self.management_locked() || self.target_ops.active() {
             self.fail("当前操作还没完成，程序没有退出；完成后再从托盘退出。", cx);
             return;
         }
@@ -1417,7 +1471,7 @@ impl Desktop {
     }
 
     pub(crate) fn environment_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locked() {
+        if self.management_locked() {
             return;
         }
         self.environment_editor = Some(EnvironmentEditor::Create);
@@ -1425,7 +1479,7 @@ impl Desktop {
         self.environment_selected = None;
         self.select_environment(None, window, cx);
         self.environment_detail = None;
-        self.environment_started = None;
+        self.detail_requests.cancel();
         self.environment_backup_target = None;
         self.backup_result_path = None;
         self.environment_zsh = true;
@@ -1459,9 +1513,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locked() {
+        if self.management_locked() {
             return;
         }
+        self.environment_detail = None;
         self.environment_editor = Some(EnvironmentEditor::Edit);
         self.environment_edit_target = Some(name.clone());
         self.environment_selected = Some(name.clone());
@@ -1492,6 +1547,13 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if self.locked() {
+            return;
+        }
+        if self
+            .environment_task
+            .as_ref()
+            .is_some_and(|task| task.matches(&name))
+        {
             return;
         }
         if self.environment_editor.is_some() {
@@ -1691,7 +1753,11 @@ impl Desktop {
     /// `apt-get update` 和 `apt-get -y upgrade`（决策 53）。不弹确认框；接管中也能升级，
     /// 下载走这个环境的接管。进度和结果显示在应用窗口里。
     pub(crate) fn environment_upgrade(&mut self, cx: &mut Context<Self>) {
-        if self.locked() || self.environment_launching.is_some() || self.shortcut_pending.is_some()
+        if self.management_locked()
+            || self.detail_requests.loading()
+            || self.environment_editor.is_some()
+            || self.environment_launching.is_some()
+            || self.shortcut_pending.is_some()
         {
             return;
         }
@@ -1708,9 +1774,7 @@ impl Desktop {
         else {
             return;
         };
-        self.upgrade_target = Some(name.clone());
         self.environment_launch_result = None;
-        self.environment_started = Some(std::time::Instant::now());
         self.send(
             Kind::EnvironmentUpgrade,
             json!({"command":"environment_upgrade","name":name}),
@@ -1922,7 +1986,7 @@ impl Desktop {
     }
 
     pub(crate) fn environment_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.locked() {
+        if self.management_locked() {
             return;
         }
         let name = Self::field_value(&self.fields.environment_name, cx);
@@ -1960,7 +2024,7 @@ impl Desktop {
                     self.fail(missing, cx);
                     return;
                 }
-                // 创建成功后保存给新环境（见 EnvironmentCreate 的回复处理）。
+                // 后台线程取得新环境的 ID 后再保存给它。
                 match self.residential_draft(cx) {
                     Ok(residential) => self.create_residential = Some(residential),
                     Err(error) => {
@@ -1993,15 +2057,11 @@ impl Desktop {
                 return;
             }
         };
-        self.environment_timezone_only = false;
-        if matches!(kind, Kind::EnvironmentCreate | Kind::EnvironmentEdit) {
-            self.environment_started = Some(std::time::Instant::now());
-        }
         self.send(kind, request, cx);
     }
 
     pub(crate) fn environment_timezone_save(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.locked() {
+        if self.management_locked() {
             return false;
         }
         let Some(name) = self.environment_selected.clone().or_else(|| {
@@ -2019,8 +2079,6 @@ impl Desktop {
             self.dialog_fail("请选择时区。", cx);
             return false;
         }
-        self.environment_timezone_only = true;
-        self.environment_started = Some(std::time::Instant::now());
         self.send(
             Kind::EnvironmentEdit,
             json!({
@@ -2042,7 +2100,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locked() {
+        if self.management_locked() {
             return;
         }
         self.environment_backup_target = Some(name);
@@ -2052,7 +2110,7 @@ impl Desktop {
     }
 
     pub(crate) fn environment_backup_submit(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.locked() {
+        if self.management_locked() {
             return false;
         }
         let Some(name) = self.environment_backup_target.clone() else {
@@ -2078,7 +2136,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.locked() {
+        if self.management_locked() {
             return;
         }
         let ok_view = cx.entity().clone();
@@ -2114,6 +2172,7 @@ impl Desktop {
 
     /// 取消编辑：住宅代理输入框还原成已保存的值，免得没保存的修改留着挡住启动（决策 47）。
     pub(crate) fn environment_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail_requests.cancel();
         self.environment_editor = None;
         self.environment_edit_target = None;
         self.pending_edit = None;
@@ -2176,8 +2235,6 @@ impl Desktop {
                         this.pending_edit = Some(Some(request));
                         this.save(SaveScope::Environment, cx);
                     } else {
-                        this.environment_timezone_only = false;
-                        this.environment_started = Some(std::time::Instant::now());
                         this.send(Kind::EnvironmentEdit, request, cx);
                     }
                 });

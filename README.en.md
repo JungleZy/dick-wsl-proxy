@@ -218,6 +218,7 @@ The first time the main window opens, a guided tour starts and walks through the
    - If the distribution has no `nftables`, the app asks whether to install it with apt; once installed it runs the preflight again.
    - If kernel modules are missing, the app asks whether to load the ones already in the distribution.
    - A confirmation dialog then states that the timezone will change and the target will restart. The takeover starts once you confirm.
+   - While one environment starts, stops or checks its exit, you can work with another. The button for each environment shows its progress. Actions on the same environment run in sequence. **Stop all takeovers** still follows the order you confirmed.
    - Several environments can be taken over at once, each started and stopped on its own. At most one of them may run Docker: starting an environment whose Docker is running is refused while another takeover already covers container networks.
 5. **Stop**: click **Stop** on the environment list, a home card or the top right of the details, or use that environment's **Stop takeover** under **Start or stop takeover** in the tray menu, or **Stop all takeovers**. Once the stop succeeds, the distribution is shut down (see item 2 of [Read this first](#read-this-first)).
 
@@ -236,9 +237,11 @@ The desktop UI is in Chinese; the labels above are translations.
 | Home | One fixed-size card per environment, laid out horizontally and scrolled sideways when they overflow; each card starts, stops or restores its takeover, and clicking it opens the environment. Below is the traffic chart summed over all environments (a zero baseline and time axis while idle) and the event timeline |
 | Environments | Distribution list on the left (each row shows proxy/takeover state, with its start/stop button) and a read-only detail on the right: system information, residential proxy and ingress port (test result in a dialog), capabilities and takeover basics. Changes go through **Edit WSL environment**. Create, edit components, change timezone, back up and delete (the last four require that this environment is not taken over); **Apps** opens the installed apps window |
 | Rules | Direct rules in three columns: IP / CIDR, exact domain, domain suffix |
-| Connections | Connection records (the newest 50,000 finished connections are kept), check public exit, export redacted diagnostics, reset DNS aliases |
+| Connections | Connection records (the newest 50,000 finished connections are kept), forwarding performance, check public exit, export redacted diagnostics, reset DNS aliases |
 | Logs | Run log with search and All / Errors / Warnings filters |
 | Settings | Network and DNS, forwarding limits, desktop (start at login, status island, system notifications, opacity of the island and the apps window), WSL platform, about (update check and upgrade, rerun the guided tour) |
+
+On **Connections**, click **Forwarding performance** (转发性能) to see measurements for each environment's current takeover. TCP and UDP each report lookup latency, queue depth, timeouts, helper restarts, proxy setup latency and failure rate. DNS shows the fresh cache hit rate, cache usage, capacity evictions and occupied slots on each route. When direct DoH is configured, it also shows consecutive failures, skipped attempts and recovery status. P95 shows an upper bound covering at least 95% of samples. A dash means there are no samples yet or the metric is unavailable.
 
 ### Tray and closing the window
 
@@ -293,6 +296,8 @@ The package is unsigned: the SHA-256 check catches a broken download but does no
 ### Environment management
 
 The Environments page can create a distribution (Ubuntu-24.04 by default, optionally with zsh, Chrome, and a Chinese input method), edit its components, change its timezone, back it up to a file, or delete it.
+
+These tasks and package upgrades run one at a time in the background. The Environments page shows progress, and the details pane indicates when it is loading. During a task, a details lookup or a preflight check, you can still stop another environment, restore its direct connection or abandon the record of an unregistered environment.
 
 - The create form has a **hostname** field; it is written to `[network] hostname` in `/etc/wsl.conf`, and that is the device name desktop apps such as Claude show. Left empty, the environment name is used (an underscore in it becomes a hyphen and the name is capped at 63 bytes). Only letters, digits, dots and hyphens are allowed, and case is kept as typed. Only new environments get it, and editing never renames an existing distribution;
 - A new distribution with `apt-get` (such as Ubuntu or Debian) gets the system language `LANG=en_US.UTF-8` and `LANGUAGE=en_US:en` with no `LC_ALL`; Chrome in it reports en-US for both its language (`navigator.language`) and the Intl locale (not yet tested by creating a distribution from the desktop app). The Chinese input method only adds fcitx5 Pinyin and the zh_CN locale without making it the default language, and Pinyin stays the default input method;

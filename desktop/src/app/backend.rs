@@ -53,6 +53,10 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    pub(crate) fn per_target(self) -> bool {
+        matches!(self, Self::Start | Self::Stop | Self::Probe)
+    }
+
     pub(crate) fn mutation(self) -> bool {
         matches!(
             self,
@@ -83,6 +87,10 @@ impl Kind {
                 | Self::EnvironmentDelete
                 | Self::WslUpdate
         )
+    }
+
+    pub(crate) fn background_environment(self) -> bool {
+        self.environment_job() && self != Self::WslUpdate
     }
 
     pub(crate) fn label(self) -> &'static str {
@@ -121,10 +129,77 @@ impl Kind {
         }
     }
 }
+/// 只保留进度显示所需的提交参数，切换环境后不再读表单，也不复制密码。
+pub(crate) struct EnvironmentTask {
+    pub(crate) kind: Kind,
+    pub(crate) epoch: u64,
+    pub(crate) name: String,
+    pub(crate) started: std::time::Instant,
+    pub(crate) install: Option<String>,
+    pub(crate) timezone_only: bool,
+    pub(crate) zsh: bool,
+    pub(crate) chrome: bool,
+    pub(crate) chinese: bool,
+}
+
+impl EnvironmentTask {
+    pub(crate) fn new(kind: Kind, epoch: u64, request: &Value) -> Self {
+        Self {
+            kind,
+            epoch,
+            name: request["name"].as_str().unwrap_or_default().to_owned(),
+            started: std::time::Instant::now(),
+            install: request["install_path"].as_str().map(str::to_owned),
+            timezone_only: kind == Kind::EnvironmentEdit && request["timezone"].is_string(),
+            zsh: request["install_zsh"] == true,
+            chrome: request["install_chrome"] == true,
+            chinese: request["install_chinese"] == true,
+        }
+    }
+
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+}
+
+/// 详情和状态轮询各自编号。即使连续选择 A、B、A，也只收最后一次 A。
+#[derive(Default)]
+pub(crate) struct DetailRequests {
+    next: u64,
+    pending: Option<(u64, String)>,
+}
+
+impl DetailRequests {
+    pub(crate) fn begin(&mut self, name: &str) -> u64 {
+        self.next += 1;
+        self.pending = Some((self.next, name.to_owned()));
+        self.next
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn finish(&mut self, epoch: u64, selected: Option<&str>) -> bool {
+        if !self.pending.as_ref().is_some_and(|(id, _)| *id == epoch) {
+            return false;
+        }
+        self.pending
+            .take()
+            .is_some_and(|(_, name)| selected == Some(name.as_str()))
+    }
+}
+
 pub(crate) struct Job {
     pub(crate) kind: Kind,
     pub(crate) epoch: u64,
     pub(crate) request: Value,
+    // 不传给创建命令。只有创建成功且取得 ID 后才发出单独的保存请求。
+    pub(crate) create_residential: Option<Value>,
 }
 pub(crate) struct Reply {
     pub(crate) kind: Kind,
@@ -942,68 +1017,217 @@ fn wait_environment_job(started: Value) -> Result<Value, String> {
     }
 }
 
-pub(crate) fn worker() -> (Sender<Job>, Receiver<Reply>) {
-    let (send, jobs) = mpsc::channel::<Job>();
+/// A status refresh has a dedicated worker. The small target pool leaves
+/// room on the pipe server for status and ordinary desktop requests.
+pub(crate) struct Jobs {
+    ordinary: Sender<Job>,
+    environment: Sender<Job>,
+    latest_detail: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    targets: Sender<Job>,
+    status: Sender<Job>,
+}
+
+impl Jobs {
+    pub(crate) fn send(&self, job: Job) -> Result<(), ()> {
+        let worker = if job.kind == Kind::Status {
+            &self.status
+        } else if job.kind.background_environment() {
+            &self.environment
+        } else if job.kind == Kind::EnvironmentView {
+            self.latest_detail
+                .store(job.epoch, std::sync::atomic::Ordering::Release);
+            &self.ordinary
+        } else if job.kind.per_target() || matches!(job.kind, Kind::Preflight | Kind::Abandon) {
+            &self.targets
+        } else {
+            &self.ordinary
+        };
+        worker.send(job).map_err(drop)
+    }
+}
+
+fn pool(
+    count: usize,
+    replies: &Sender<Reply>,
+    execute: impl Fn(Job) -> Reply + Clone + Send + 'static,
+) -> Sender<Job> {
+    let (tx, rx) = mpsc::channel();
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    for _ in 0..count {
+        let rx = rx.clone();
+        let execute = execute.clone();
+        let replies = replies.clone();
+        std::thread::spawn(move || {
+            loop {
+                let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok(job) = job else { break };
+                if replies.send(execute(job)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    tx
+}
+
+pub(crate) fn worker() -> (Jobs, Receiver<Reply>) {
+    worker_with(execute)
+}
+
+const TARGET_WORKERS: usize = 4;
+
+fn worker_with(execute: impl Fn(Job) -> Reply + Clone + Send + 'static) -> (Jobs, Receiver<Reply>) {
     let (replies, receive) = mpsc::channel();
-    std::thread::spawn(move || {
-        for job in jobs {
-            let result = if job.kind == Kind::Bootstrap {
-                wsl_proxyctl::ipc::ensure_daemon().and_then(|()| {
-                    // 读日志失败不影响连接后台，但要把原因带回去，日志页和首页时间线显示读取失败，
-                    // 而不是「暂无记录」。
-                    let logs = request(&json!({"command":"runtime_logs","limit":500}))
-                        .unwrap_or_else(
-                            |error| json!({"logs":[],"total":0,"has_more":false,"error":error}),
-                        );
-                    Ok(json!({
-                        "distributions": request(&json!({"command":"list"}))?,
-                        "profile": request(&json!({"command":"profile_get"}))?,
-                        "status": request(&json!({"command":"status"}))?,
-                        "logs": logs
-                    }))
-                })
-            } else if job.kind == Kind::Shutdown {
-                shutdown_daemon()
-            } else {
-                request(&job.request)
-            };
-            let result = if job.kind.environment_job() {
-                result.and_then(wait_environment_job)
-            } else {
-                result
-            };
-            // A failed mutation may still have advanced recovery state. Never replay it.
-            let status = job
-                .kind
-                .mutation()
-                .then(|| {
-                    (!matches!(
-                        job.kind,
-                        Kind::EnvironmentCreate
-                            | Kind::EnvironmentEdit
-                            | Kind::EnvironmentUpgrade
-                            | Kind::EnvironmentBackup
-                            | Kind::EnvironmentDelete
-                    ))
-                    .then(|| request(&json!({"command":"status"})))
-                })
-                .flatten();
-            if replies
-                .send(Reply {
+    let latest_detail = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let latest = latest_detail.clone();
+    let read = execute.clone();
+    let jobs = Jobs {
+        environment: pool(1, &replies, execute.clone()),
+        latest_detail,
+        // 上一次读取可能还在唤醒发行版。允许新选择先返回，跳过队列里已经过时的请求。
+        // 2 个普通请求、4 个按目标执行的请求、1 个管理任务和 1 个状态请求，共 8 个管道实例。
+        ordinary: pool(2, &replies, move |job| {
+            if job.kind == Kind::EnvironmentView
+                && job.epoch != latest.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Reply {
                     kind: job.kind,
                     epoch: job.epoch,
-                    result,
-                    status,
-                })
-                .is_err()
-            {
-                break;
+                    result: Ok(Value::Null),
+                    status: None,
+                };
             }
+            read(job)
+        }),
+        targets: pool(TARGET_WORKERS, &replies, execute.clone()),
+        status: pool(1, &replies, execute),
+    };
+    (jobs, receive)
+}
+
+/// 新建环境的保存不排进界面的全局保存队列，因而不会被同时进行的停止、放弃或切换环境打断。
+fn save_created_environment(
+    expected_name: &str,
+    value: &mut Value,
+    residential: Value,
+    save: impl FnOnce(&Value) -> Result<Value, String>,
+) -> Result<(), String> {
+    if !value["environment"]["name"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected_name))
+    {
+        return Err("后台返回的环境名与新建请求不符，未保存住宅代理。请刷新环境列表。".into());
+    }
+    let Some(id) = value["environment"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return Err("后台未返回新建环境的 ID，未保存住宅代理。请刷新环境列表。".into());
+    };
+    let request = super::drafts::environment_save_request(id, residential, None, &Value::Null);
+    if let Ok(record) = save(&request)
+        && let Some(rows) = record["environments"].as_array()
+        && let Some(row) = super::drafts::environment_row(rows, id)
+    {
+        value["saved_environment"] = row.clone();
+    }
+    Ok(())
+}
+
+fn execute(job: Job) -> Reply {
+    let result = if job.kind == Kind::Bootstrap {
+        wsl_proxyctl::ipc::ensure_daemon().and_then(|()| {
+            // 读日志失败不影响连接后台，但要把原因带回去，日志页和首页时间线显示读取失败，
+            // 而不是「暂无记录」。
+            let logs = request(&json!({"command":"runtime_logs","limit":500})).unwrap_or_else(
+                |error| json!({"logs":[],"total":0,"has_more":false,"error":error}),
+            );
+            Ok(json!({
+                "distributions": request(&json!({"command":"list"}))?,
+                "profile": request(&json!({"command":"profile_get"}))?,
+                "status": request(&json!({"command":"status"}))?,
+                "logs": logs
+            }))
+        })
+    } else if job.kind == Kind::Shutdown {
+        shutdown_daemon()
+    } else {
+        request(&job.request)
+    };
+    let mut result = if job.kind.environment_job() {
+        result.and_then(wait_environment_job)
+    } else {
+        result
+    };
+    if job.kind == Kind::EnvironmentCreate
+        && let (Ok(value), Some(residential)) = (&mut result, job.create_residential)
+        && let Err(error) = save_created_environment(
+            job.request["name"].as_str().unwrap_or_default(),
+            value,
+            residential,
+            request,
+        )
+    {
+        result = Err(error);
+    }
+    // A failed mutation may still have advanced recovery state. Never replay it.
+    let status = (job.kind.mutation() && !job.kind.background_environment())
+        .then(|| request(&json!({"command":"status"})));
+    Reply {
+        kind: job.kind,
+        epoch: job.epoch,
+        result,
+        status,
+    }
+}
+
+/// Key each operation by normalized GUID and correlate out-of-order replies
+/// with the epoch assigned on submission.
+#[derive(Default)]
+pub(crate) struct TargetOperations(std::collections::BTreeMap<String, (Kind, u64)>);
+
+impl TargetOperations {
+    pub(crate) fn active(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    pub(crate) fn preflighting(&self) -> bool {
+        self.0.values().any(|(kind, _)| *kind == Kind::Preflight)
+    }
+
+    pub(crate) fn kind(&self, target: &str) -> Option<Kind> {
+        self.0
+            .get(&super::actions::record_scope(target))
+            .map(|v| v.0)
+    }
+
+    pub(crate) fn begin(&mut self, target: &str, kind: Kind, epoch: u64) -> bool {
+        let scope = super::actions::record_scope(target);
+        if self.0.contains_key(&scope) {
+            return false;
         }
-        // Dropping the window is not a stop command: the tray exit stops the
-        // takeover and shuts the daemon down explicitly before the window closes.
-    });
-    (send, receive)
+        self.0.insert(scope, (kind, epoch));
+        true
+    }
+
+    pub(crate) fn finish(&mut self, kind: Kind, epoch: u64) -> Option<String> {
+        let scope = self
+            .0
+            .iter()
+            .find(|(_, op)| **op == (kind, epoch))?
+            .0
+            .clone();
+        self.0.remove(&scope);
+        Some(scope)
+    }
+}
+
+pub(crate) fn target_status(status: Value, scope: &str) -> Result<Value, String> {
+    status["sessions"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["scope"] == scope))
+        .cloned()
+        .ok_or_else(|| "后台未返回这个环境的状态".to_owned())
 }
 
 #[cfg(test)]
@@ -1016,6 +1240,277 @@ mod tests {
         wsl_update_notice,
     };
     use serde_json::json;
+
+    #[test]
+    fn target_replies_are_matched_by_epoch_and_only_update_their_own_session() {
+        let mut ops = super::TargetOperations::default();
+        assert!(ops.begin("{FIRST}", Kind::Start, 5));
+        assert!(!ops.begin("first", Kind::Stop, 6));
+        assert!(ops.begin("second", Kind::Start, 7));
+        assert!(ops.kind("FIRST") == Some(Kind::Start));
+        assert!(ops.finish(Kind::Stop, 5).is_none());
+        assert_eq!(ops.finish(Kind::Start, 7).as_deref(), Some("second"));
+        let scope = ops.finish(Kind::Start, 5).unwrap();
+        assert!(!ops.active());
+        let old = json!({"sessions":[{"scope":"first","operation_generation":10},
+                                    {"scope":"second","operation_generation":2}]});
+        let row = super::target_status(old, &scope).unwrap();
+        assert_eq!(row["operation_generation"], 10);
+        assert_eq!(row["scope"], "first");
+        assert!(super::target_status(json!({"sessions":[]}), &scope).is_err());
+    }
+
+    #[test]
+    fn only_the_latest_detail_for_the_selected_environment_can_finish() {
+        let mut requests = super::DetailRequests::default();
+        let old = requests.begin("Alpha");
+        let other = requests.begin("Beta");
+        let latest = requests.begin("Alpha");
+        assert!(!requests.finish(old, Some("Alpha")));
+        assert!(!requests.finish(other, Some("Alpha")));
+        assert!(requests.loading());
+        assert!(requests.finish(latest, Some("Alpha")));
+        assert!(!requests.loading());
+        let cancelled = requests.begin("Beta");
+        requests.cancel();
+        assert!(!requests.finish(cancelled, Some("Beta")));
+        let removed = requests.begin("Beta");
+        assert!(!requests.finish(removed, None));
+        assert!(!requests.loading());
+    }
+
+    #[test]
+    fn creation_saves_only_the_new_environments_row_and_never_retries_creation() {
+        let created = json!({"environment":{"id":"{NEW}","name":"Alpha"}});
+        let mut result = created.clone();
+        super::save_created_environment("Alpha", &mut result, json!({"port":1234}), |request| {
+            assert_eq!(request["command"], "environment_residential_save");
+            assert_eq!(request["distro_id"], "{NEW}");
+            assert_eq!(request["residential"]["port"], 1234);
+            assert!(request["expected_revision"].is_null());
+            Ok(
+                json!({"environments":[{"distro_id":"{OTHER}"},{"distro_id":"{new}","ingress_port":43531}]}),
+            )
+        }).unwrap();
+        assert_eq!(result["saved_environment"]["ingress_port"], 43531);
+        assert!(result.get("environments").is_none());
+        let mut failed = created.clone();
+        super::save_created_environment("Alpha", &mut failed, json!({}), |_| {
+            Err("save failed".into())
+        })
+        .unwrap();
+        assert_eq!(failed, created);
+        for mut unrelated in [
+            json!({"environment":{"name":"Alpha"}}),
+            json!({"environment":{"name":"Other","id":"{OTHER}"}}),
+        ] {
+            assert!(
+                super::save_created_environment("Alpha", &mut unrelated, json!({}), |_| {
+                    panic!("unrelated or incomplete result")
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_and_environment_progress_survive_a_stop_elsewhere() {
+        let mut ops = super::TargetOperations::default();
+        assert!(ops.begin("alpha", Kind::Preflight, 3));
+        assert!(!ops.begin("ALPHA", Kind::Stop, 4));
+        assert!(ops.begin("beta", Kind::Stop, 4));
+        assert!(ops.finish(Kind::Stop, 4).is_some());
+        assert!(ops.preflighting());
+        assert!(ops.finish(Kind::Preflight, 3).is_some());
+        assert!(!ops.preflighting());
+        let mut request = json!({"name":"Alpha","install_path":"root","install_zsh":true});
+        let task = super::EnvironmentTask::new(Kind::EnvironmentCreate, 5, &request);
+        request["name"] = json!("Beta");
+        assert!(task.matches("alpha"));
+        assert!(!task.matches(request["name"].as_str().unwrap()));
+        assert!(task.zsh && !task.chrome && !task.chinese);
+        assert_eq!(task.install.as_deref(), Some("root"));
+        assert!(!Kind::WslUpdate.background_environment());
+    }
+
+    #[test]
+    fn background_tasks_and_detail_reads_leave_other_workers_available() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Arc::new(Mutex::new(wait));
+        let timeout = Duration::from_secs(3);
+        let (jobs, replies) = super::worker_with(move |job| {
+            if job.epoch <= 2 {
+                entered.send(job.epoch).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap();
+            }
+            super::Reply {
+                kind: job.kind,
+                epoch: job.epoch,
+                result: Ok(job.request),
+                status: None,
+            }
+        });
+        let send = |kind, epoch| {
+            jobs.send(super::Job {
+                kind,
+                epoch,
+                request: json!({"epoch":epoch}),
+                create_residential: None,
+            })
+            .unwrap()
+        };
+        send(Kind::EnvironmentBackup, 1);
+        assert_eq!(started.recv_timeout(timeout).unwrap(), 1);
+        send(Kind::EnvironmentView, 2);
+        assert_eq!(started.recv_timeout(timeout).unwrap(), 2);
+        for (i, kind) in [
+            Kind::EnvironmentView,
+            Kind::Status,
+            Kind::Stop,
+            Kind::Abandon,
+            Kind::Logs,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let epoch = 3 + i as u64;
+            send(kind, epoch);
+            let reply = replies.recv_timeout(timeout).unwrap();
+            assert_eq!(reply.result.unwrap()["epoch"], epoch);
+        }
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let mut finished = [
+            replies.recv_timeout(timeout).unwrap().epoch,
+            replies.recv_timeout(timeout).unwrap().epoch,
+        ];
+        finished.sort();
+        assert_eq!(finished, [1, 2]);
+    }
+
+    #[test]
+    fn another_target_and_status_finish_before_a_stalled_request() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Arc::new(Mutex::new(wait));
+        let (worker, replies) = super::worker_with(move |job| {
+            if job.epoch == 1 {
+                entered.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            super::Reply {
+                kind: job.kind,
+                epoch: job.epoch,
+                result: Ok(job.request),
+                status: None,
+            }
+        });
+        let send = |kind, epoch| {
+            worker
+                .send(super::Job {
+                    kind,
+                    epoch,
+                    create_residential: None,
+                    request: json!({}),
+                })
+                .unwrap()
+        };
+        send(Kind::Start, 1);
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        send(Kind::Stop, 2);
+        send(Kind::Status, 3);
+        let next = || replies.recv_timeout(Duration::from_secs(2)).unwrap().epoch;
+        let mut done = [next(), next()];
+        done.sort();
+        assert_eq!(done, [2, 3]);
+        release.send(()).unwrap();
+        assert_eq!(next(), 1);
+    }
+
+    #[test]
+    fn saturated_target_workers_leave_polls_responsive_and_drain_after_failures() {
+        use super::{Job, Reply, TARGET_WORKERS, TargetOperations, worker_with};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        let timeout = Duration::from_secs(5);
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Arc::new(Mutex::new(gate));
+        let (jobs, replies) = worker_with(move |job| {
+            let result = if job.kind == Kind::Start {
+                entered.send(()).unwrap();
+                gate.lock().unwrap().recv_timeout(timeout).unwrap();
+                Err("start failed".to_owned())
+            } else {
+                Ok(job.request)
+            };
+            Reply {
+                kind: job.kind,
+                epoch: job.epoch,
+                result,
+                status: None,
+            }
+        });
+        let send = |kind, epoch| {
+            jobs.send(Job {
+                kind,
+                epoch,
+                create_residential: None,
+                request: json!({"target":format!("env-{epoch}")}),
+            })
+            .unwrap()
+        };
+        let mut pending = TargetOperations::default();
+        let count = TARGET_WORKERS as u64;
+        for epoch in 1..=count {
+            assert!(pending.begin(&format!("env-{epoch}"), Kind::Start, epoch));
+            send(Kind::Start, epoch);
+        }
+        for _ in 0..count {
+            started.recv_timeout(timeout).unwrap();
+        }
+        send(Kind::Stop, count + 1);
+        for epoch in count + 2..count + 34 {
+            send(Kind::Status, epoch);
+            let reply = replies.recv_timeout(timeout).unwrap();
+            assert!(reply.kind == Kind::Status && reply.epoch == epoch);
+        }
+        for _ in 0..count {
+            release.send(()).unwrap();
+        }
+        let mut stopped = 0;
+        for _ in 0..=count {
+            let reply = replies.recv_timeout(timeout).unwrap();
+            if reply.kind == Kind::Stop {
+                assert!(reply.result.is_ok());
+                stopped += 1;
+            } else {
+                assert!(reply.result.is_err());
+                assert_eq!(
+                    pending.finish(reply.kind, reply.epoch),
+                    Some(format!("env-{}", reply.epoch))
+                );
+            }
+        }
+        assert_eq!(stopped, 1);
+        assert!(!pending.active());
+        drop(jobs);
+        assert!(matches!(
+            replies.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 
     #[test]
     fn offers_kernel_preparation_only_once_for_a_start() {
