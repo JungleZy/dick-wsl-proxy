@@ -15,6 +15,12 @@ use super::model::{
     Fields, LogFilter, Page, PendingPrepare, RuntimeLog, TimezoneSelectState, TrafficSample,
 };
 
+/// 岛上同一份应用列表会显示很多帧，收到回复时只解析一次。
+pub(crate) struct IslandApps {
+    pub(crate) name: Option<String>,
+    pub(crate) tiles: std::rc::Rc<[super::launcher::AppTile]>,
+}
+
 pub(crate) struct Desktop {
     pub(crate) page: Page,
     pub(crate) log_filter: LogFilter,
@@ -62,7 +68,7 @@ pub(crate) struct Desktop {
     pub(crate) reading_kind: Option<Kind>,
     pub(crate) refreshing: bool,
     pub(crate) last_poll: Instant,
-    pub(crate) status: Value,
+    pub(crate) primary_session: Option<usize>,
     pub(crate) status_at: Option<Instant>,
     pub(crate) status_valid: bool,
     pub(crate) traffic_history: Vec<TrafficSample>,
@@ -73,7 +79,7 @@ pub(crate) struct Desktop {
     /// 详情页上的「启动接管」也是启动它。
     pub(crate) selected: Option<String>,
     /// Every environment the backend has records for (decision 40), each
-    /// with its `scope`, `phase` and `operation_generation`. `status` is the
+    /// with its `scope`, `phase` and `operation_generation`. `primary_session` indexes the
     /// one the pages show.
     pub(crate) sessions: Vec<Value>,
     /// 「停止全部」还没停的环境（scope），上一个停下来后依次发出。
@@ -163,7 +169,7 @@ pub(crate) struct Desktop {
     /// 环境走，这一份只跟着接管目标走。`island_apps_for` 是这一份属于哪个接管目标
     /// （后台的 `active_target`），接管结束时清空；每次接管只读一次，失败了等用户在岛上点重试。
     pub(crate) island_apps_for: Option<String>,
-    pub(crate) island_apps: Option<Value>,
+    pub(crate) island_apps: Option<IslandApps>,
     pub(crate) island_apps_error: Option<String>,
     pub(crate) island_apps_loading: bool,
     /// 在途的岛上应用列表请求是读哪个接管目标的。

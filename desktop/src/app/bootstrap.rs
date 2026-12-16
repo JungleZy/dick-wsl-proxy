@@ -114,6 +114,53 @@ fn input(window: &mut Window, cx: &mut App, hint: &'static str, multiline: bool)
     }
 }
 
+/// 全量回复先整批校验，再接管数组。单个环境的操作回复只替换那个环境。
+fn merge_sessions(sessions: &mut Vec<Value>, mut status: Value) -> bool {
+    let well_formed = |session: &Value| {
+        session["phase"].is_string()
+            && session["operation_generation"].is_u64()
+            && session["scope"].is_string()
+    };
+    if let Some(Value::Array(rows)) = status.get_mut("sessions") {
+        if !rows.iter().all(well_formed) {
+            return false;
+        }
+        *sessions = std::mem::take(rows);
+    } else if well_formed(&status) {
+        match sessions
+            .iter_mut()
+            .find(|row| row["scope"] == status["scope"])
+        {
+            Some(row) => *row = status,
+            None => sessions.push(status),
+        }
+    } else {
+        return false;
+    }
+    // 已落盘的历史记录由连接页从 SQLite 分页读取。旧后台没有落盘时仍保留最近记录。
+    for session in sessions {
+        if session["forwarding"]["connections"]["persisted"] == true {
+            session["forwarding"]["connections"]["recent"].take();
+        }
+    }
+    true
+}
+
+/// 优先展示第一个转发中的环境，其次是其他非空闲环境。
+fn primary_session(sessions: &[Value]) -> Option<usize> {
+    let mut other = None;
+    for (index, session) in sessions.iter().enumerate() {
+        match session["phase"].as_str() {
+            Some("forwarding_managed" | "forwarding_scoped") => return Some(index),
+            Some("idle") => {}
+            _ => {
+                other.get_or_insert(index);
+            }
+        }
+    }
+    other
+}
+
 impl Desktop {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let nav_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
@@ -301,7 +348,7 @@ impl Desktop {
             reading_kind: None,
             refreshing: false,
             last_poll: Instant::now(),
-            status: Value::Null,
+            primary_session: None,
             status_at: None,
             status_valid: false,
             traffic_history: Vec::new(),
@@ -986,8 +1033,15 @@ impl Desktop {
         if let Some(request) = super::island::take_request().filter(|_| !self.exiting) {
             self.handle_island_request(request, cx);
         }
-        let details = self.island_details();
-        super::island::sync(&snapshot, rates, details, super::theme::is_dark(), cx);
+        if self.island_enabled {
+            super::island::sync(
+                &snapshot,
+                rates,
+                self.island_details(),
+                super::theme::is_dark(),
+                cx,
+            );
+        }
         super::tray::publish(snapshot);
         // 退出进行中不轮询：后台关闭后再查状态只会报连不上。
         if !self.exiting && self.last_poll.elapsed() >= STATUS_POLL_INTERVAL {
@@ -1419,7 +1473,7 @@ impl Desktop {
     fn on_reply_value(
         &mut self,
         kind: Kind,
-        value: Value,
+        mut value: Value,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1432,7 +1486,8 @@ impl Desktop {
                 // 重连时保留没保存的输入：有改动的页不动输入框，其余页和版本号都换成
                 // 后台最新的，之后的保存不会因为版本号过期被拒。
                 self.accept_profile_keeping_edits(&value["profile"], window, cx);
-                self.accept_status(value["status"].clone());
+                let job = value["status"]["environment_job"].clone();
+                self.accept_status(value["status"].take());
                 if self.status_valid {
                     self.clear_status_failure(window, cx);
                 }
@@ -1454,7 +1509,6 @@ impl Desktop {
                     "后台已连接。到「环境」页选一个环境，配好它的住宅代理后启动接管。".into();
                 self.error = false;
                 // 关窗期间开始的环境操作仍在后台执行。
-                let job = &value["status"]["environment_job"];
                 if job["state"] == "running" {
                     let operation = match job["command"].as_str() {
                         Some("environment_create") => "新建环境",
@@ -2034,37 +2088,17 @@ impl Desktop {
         self.logs_before_id = value["next_before_id"].as_i64();
     }
 
-    /// The backend reports every environment (decision 40): `{"sessions":
-    /// [...]}` from a status request, one session from a start or a stop.
-    /// The pages still show one takeover: the one that is not idle (a
-    /// forwarding one first), or an idle placeholder.
+    /// 页面借用当前会话。保留最后一次确认的状态，供后台断开时的退出提示使用。
+    pub(crate) fn status(&self) -> &Value {
+        static IDLE: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
+            || json!({"phase":"idle","active_target":null,"operation_generation":0,"scope":null}),
+        );
+        self.primary_session
+            .map_or(&IDLE, |index| &self.sessions[index])
+    }
+
     fn accept_status(&mut self, status: Value) {
-        let well_formed = |session: &Value| {
-            session["phase"].is_string()
-                && session["operation_generation"].is_u64()
-                && session["scope"].is_string()
-        };
-        if let Some(sessions) = status["sessions"].as_array() {
-            if sessions.iter().all(well_formed) {
-                self.sessions = sessions.clone();
-            } else {
-                self.status_valid = false;
-                self.error = true;
-                self.notice =
-                    "后台返回的状态不完整，暂时禁用接管操作；请重新连接后台，仍然这样请导出诊断。"
-                        .into();
-                return;
-            }
-        } else if well_formed(&status) {
-            match self
-                .sessions
-                .iter_mut()
-                .find(|session| session["scope"] == status["scope"])
-            {
-                Some(session) => *session = status,
-                None => self.sessions.push(status),
-            }
-        } else {
+        if !merge_sessions(&mut self.sessions, status) {
             self.status_valid = false;
             self.error = true;
             self.notice =
@@ -2072,62 +2106,41 @@ impl Desktop {
                     .into();
             return;
         }
-        let rank = |session: &Value| match session["phase"].as_str() {
-            Some("forwarding_managed" | "forwarding_scoped") => 0,
-            Some("idle") => 2,
-            _ => 1,
-        };
-        let status = self
-            .sessions
-            .iter()
-            .filter(|session| rank(session) < 2)
-            .min_by_key(|session| rank(session))
-            .cloned()
-            .unwrap_or_else(|| {
-                serde_json::json!({"phase":"idle","active_target":null,"operation_generation":0,"scope":null})
+        self.primary_session = primary_session(&self.sessions);
+        // 多个环境同时接管时，曲线画的是全部转发中环境的速率之和。
+        if let Some((tx, rx)) = super::diagnostics::summed_rates(&self.sessions) {
+            // 后台的速率是浮点数。每次有效快照都采样（包括 0），横轴才对应真实时间。
+            self.traffic_history.push(super::model::TrafficSample {
+                at: Instant::now(),
+                tx: tx as f32,
+                rx: rx as f32,
             });
-        if status["phase"].is_string() && status["operation_generation"].is_u64() {
-            // 多个环境同时接管时，曲线画的是全部转发中环境的速率之和。
-            if let Some((tx, rx)) = super::diagnostics::summed_rates(&self.sessions) {
-                // 后台的速率是浮点数。每次有效快照都采样（包括 0），横轴才对应真实时间。
-                self.traffic_history.push(super::model::TrafficSample {
-                    at: Instant::now(),
-                    tx: tx as f32,
-                    rx: rx as f32,
-                });
-                if self.traffic_history.len() > TRAFFIC_SAMPLE_LIMIT {
-                    let excess = self.traffic_history.len() - TRAFFIC_SAMPLE_LIMIT;
-                    self.traffic_history.drain(0..excess);
-                }
-            } else {
-                // 没有任何环境有转发观测（都未接管或需要恢复），不保留上一次接管的曲线。
-                self.traffic_history.clear();
+            if self.traffic_history.len() > TRAFFIC_SAMPLE_LIMIT {
+                let excess = self.traffic_history.len() - TRAFFIC_SAMPLE_LIMIT;
+                self.traffic_history.drain(0..excess);
             }
-            let dns_latency = status["startup_verified"]["dns_latency_ms"]
-                .as_f64()
-                .or_else(|| status["forwarding"]["traffic"]["dns_latency_ms"].as_f64())
-                .or_else(|| status["dns_latency_ms"].as_f64())
-                .unwrap_or_default() as f32;
-            let checked_at = status["startup_verified"]["checked_unix_seconds"].as_u64();
-            if dns_latency > 0. && checked_at != self.dns_checked_at {
-                self.dns_history.push(dns_latency);
-                self.dns_checked_at = checked_at;
-                if self.dns_history.len() > 12 {
-                    let excess = self.dns_history.len() - 12;
-                    self.dns_history.drain(0..excess);
-                }
-            }
-            self.live_connections = super::model::ConnectionRow::live_sessions(&self.sessions);
-            self.status = status;
-            self.status_valid = true;
-            self.status_at = Some(Instant::now());
         } else {
-            self.status_valid = false;
-            self.error = true;
-            self.notice =
-                "后台返回的状态不完整，暂时禁用接管操作；请重新连接后台，仍然这样请导出诊断。"
-                    .into();
+            // 没有任何环境有转发观测（都未接管或需要恢复），不保留上一次接管的曲线。
+            self.traffic_history.clear();
         }
+        let status = self.status();
+        let dns_latency = status["startup_verified"]["dns_latency_ms"]
+            .as_f64()
+            .or_else(|| status["forwarding"]["traffic"]["dns_latency_ms"].as_f64())
+            .or_else(|| status["dns_latency_ms"].as_f64())
+            .unwrap_or_default() as f32;
+        let checked_at = status["startup_verified"]["checked_unix_seconds"].as_u64();
+        if dns_latency > 0. && checked_at != self.dns_checked_at {
+            self.dns_history.push(dns_latency);
+            self.dns_checked_at = checked_at;
+            if self.dns_history.len() > 12 {
+                let excess = self.dns_history.len() - 12;
+                self.dns_history.drain(0..excess);
+            }
+        }
+        self.live_connections = super::model::ConnectionRow::live_sessions(&self.sessions);
+        self.status_valid = true;
+        self.status_at = Some(Instant::now());
     }
 
     /// 列表里已经没有正在查看的环境（比如在别处删掉了）：右侧详情一起清掉，
@@ -2198,7 +2211,11 @@ impl Desktop {
         }
         match result {
             Ok(value) => {
-                self.island_apps = Some(value);
+                self.island_apps =
+                    super::launcher::tiles(&value).map(|tiles| super::state::IslandApps {
+                        name: value["name"].as_str().map(str::to_owned),
+                        tiles: tiles.into(),
+                    });
                 self.island_apps_error = None;
             }
             Err(error) => {
@@ -2214,11 +2231,11 @@ impl Desktop {
             .as_deref()
             .and_then(|id| {
                 self.island_apps
-                    .as_ref()
-                    .and_then(super::launcher::tiles)?
-                    .into_iter()
+                    .as_ref()?
+                    .tiles
+                    .iter()
                     .find(|tile| tile.id == id)
-                    .map(|tile| tile.name)
+                    .map(|tile| tile.name.clone())
             })
             .or_else(|| app.map(|id| id.trim_end_matches(".desktop").to_owned()))
             .unwrap_or_else(|| "应用".into());
@@ -2365,7 +2382,56 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::status_failure_message;
+    use super::{merge_sessions, primary_session, status_failure_message};
+    use serde_json::json;
+
+    #[test]
+    fn polls_move_rows_and_keep_recent_connections_only_when_needed() {
+        let status = json!({"sessions":[
+            {"scope":"a","phase":"recovery_required","operation_generation":1},
+            {"scope":"b","phase":"forwarding_managed","operation_generation":2,
+             "forwarding":{"connections":{"persisted":true,"active":[{"id":1}],"recent":[{"id":2}]}}},
+            {"scope":"c","phase":"forwarding_scoped","operation_generation":3,
+             "forwarding":{"connections":{"persisted":false,"recent":[{"id":3}]}}}
+        ]});
+        let storage = status["sessions"].as_array().unwrap().as_ptr();
+        let mut sessions = Vec::new();
+        assert!(merge_sessions(&mut sessions, status));
+        assert_eq!(sessions.as_ptr(), storage);
+        assert_eq!(primary_session(&sessions), Some(1));
+        let connections = &sessions[1]["forwarding"]["connections"];
+        assert!(connections["recent"].is_null());
+        assert_eq!(connections["active"][0]["id"], 1);
+        let idle = |scope| json!({"scope":scope,"phase":"idle","operation_generation":4});
+        assert!(merge_sessions(&mut sessions, idle("b")));
+        assert_eq!(primary_session(&sessions), Some(2));
+        assert_eq!(
+            sessions[2]["forwarding"]["connections"]["recent"][0]["id"],
+            3
+        );
+        assert!(merge_sessions(&mut sessions, idle("c")));
+        assert_eq!(primary_session(&sessions), Some(0));
+        assert!(merge_sessions(&mut sessions, idle("a")));
+        assert_eq!(primary_session(&sessions), None);
+    }
+
+    #[test]
+    fn invalid_poll_leaves_the_whole_last_confirmed_snapshot_intact() {
+        let mut sessions =
+            vec![json!({"scope":"a","phase":"forwarding_managed","operation_generation":1})];
+        let previous = sessions.clone();
+        assert!(!merge_sessions(
+            &mut sessions,
+            json!({"sessions":[
+                {"scope":"a","phase":"idle","operation_generation":2}, {"scope":"b"}
+            ]})
+        ));
+        assert!(!merge_sessions(&mut sessions, json!({"scope":"a"})));
+        assert_eq!(sessions, previous);
+        assert!(merge_sessions(&mut sessions, json!({"sessions":[]})));
+        assert!(sessions.is_empty());
+        assert_eq!(primary_session(&sessions), None);
+    }
 
     #[test]
     fn status_failure_notice_names_the_refresh_and_explains_a_busy_controller() {

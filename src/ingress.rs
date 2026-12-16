@@ -281,7 +281,7 @@ impl Ingress {
     pub fn diagnostics(&self) -> serde_json::Value {
         let active_tcp = lock(&self.shared.active).len();
         let (connections, traffic) = self.shared.flows.snapshot();
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "active_tcp": active_tcp,
             "healthy": self.health().is_ok(),
             "active_dns_udp": self.shared.dns_udp_active.load(Ordering::Acquire),
@@ -290,9 +290,10 @@ impl Ingress {
             "metadata_latency": lock(&self.shared.timing).snapshot(),
             "metadata_lanes": lock(&self.shared.bridge).as_ref().map(MetadataLanes::snapshot),
             "chain_setup": {"tcp": self.shared.tcp_setup.snapshot(), "udp": self.shared.udp_setup.snapshot()},
-            "connections": connections,
-            "traffic": traffic,
-        })
+        });
+        report["connections"] = connections;
+        report["traffic"] = traffic;
+        report
     }
 
     pub(crate) fn chain_tcp_attempts(&self) -> u64 {

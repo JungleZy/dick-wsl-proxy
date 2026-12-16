@@ -321,7 +321,7 @@ impl Desktop {
 
     /// 只有最近一次快照有效、且后台确实在转发时才返回转发观测，避免把过期数据当成实时值。
     pub(crate) fn forwarding(&self) -> Option<&Value> {
-        let forwarding = &self.status["forwarding"];
+        let forwarding = &self.status()["forwarding"];
         (self.status_valid && forwarding.is_object()).then_some(forwarding)
     }
 
@@ -631,7 +631,7 @@ impl Desktop {
             Vec::new()
         };
         let several = candidates.len() > 1;
-        let current = candidates.len() == 1 && candidates[0]["scope"] == self.status["scope"];
+        let current = candidates.len() == 1 && candidates[0]["scope"] == self.status()["scope"];
         let probe_locked = locked || self.environment_task.is_some();
         let probe_buttons = if current {
             // 只有一个、且就是当前那个接管：走原来的检测（托盘也用它）。

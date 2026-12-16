@@ -179,7 +179,7 @@ impl Desktop {
     }
     pub(crate) fn phase(&self) -> &str {
         if self.status_valid {
-            self.status["phase"].as_str().unwrap_or("unknown")
+            self.status()["phase"].as_str().unwrap_or("unknown")
         } else {
             "unknown"
         }
@@ -196,7 +196,7 @@ impl Desktop {
     }
     pub(crate) fn generation(&self) -> Option<u64> {
         self.status_valid
-            .then(|| self.status["operation_generation"].as_u64())
+            .then(|| self.status()["operation_generation"].as_u64())
             .flatten()
     }
 
@@ -1276,7 +1276,7 @@ impl Desktop {
             // 它最后报告的阶段不是空闲时，目标里的规则可能还在，不能说成「已关闭」。
             Ok(value)
                 if value["absent"] == true
-                    && self.status["phase"]
+                    && self.status()["phase"]
                         .as_str()
                         .is_some_and(|phase| phase != "idle") =>
             {
@@ -1902,16 +1902,16 @@ impl Desktop {
         if !self.status_valid || self.phase() != "forwarding_managed" {
             return None;
         }
-        self.status["active_target"].as_str()
+        self.status()["active_target"].as_str()
     }
 
     /// 每次刷新调用：接管目标变了就换一份岛上的应用列表并读一次，接管结束就清空。
     /// 清空要紧：图标是 `\\wsl.localhost` 下的文件，停止后还去读会把发行版又拉起来。
     pub(crate) fn sync_island_apps(&mut self, cx: &mut Context<Self>) {
-        let target = self.island_target().map(str::to_owned);
-        if target == self.island_apps_for {
+        if self.island_target() == self.island_apps_for.as_deref() {
             return;
         }
+        let target = self.island_target().map(str::to_owned);
         self.island_apps = None;
         self.island_apps_error = None;
         self.island_apps_for = target;
@@ -1941,8 +1941,8 @@ impl Desktop {
         if let Some(error) = &self.island_apps_error {
             return Apps::Failed(error.clone());
         }
-        match self.island_apps.as_ref().and_then(super::launcher::tiles) {
-            Some(tiles) => Apps::Listed(tiles),
+        match &self.island_apps {
+            Some(apps) => Apps::Listed(apps.tiles.clone()),
             None => Apps::Loading,
         }
     }
@@ -1966,11 +1966,7 @@ impl Desktop {
                 if self.island_launching.is_some() || self.busy.is_some() {
                     return;
                 }
-                let Some(name) = self
-                    .island_apps
-                    .as_ref()
-                    .and_then(|apps| apps["name"].as_str())
-                    .map(str::to_owned)
+                let Some(name) = self.island_apps.as_ref().and_then(|apps| apps.name.clone())
                 else {
                     return;
                 };

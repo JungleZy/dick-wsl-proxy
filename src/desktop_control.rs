@@ -694,21 +694,20 @@ fn record_runtime_result(command: &str, response: &Value, controller: &controlle
     };
     // An error reply carries no state. Asking again would repeat the guest
     // inspection in recovery_required, so failures are logged without context.
-    let status = response_status(response).cloned().or_else(|| {
-        if response.get("code").is_some() {
-            None
-        } else {
-            controller.status().ok()
-        }
-    });
-    if let Some(status) = status.as_ref() {
+    let reported = response_status(response);
+    let fallback = if reported.is_none() && response.get("code").is_none() {
+        controller.status().ok()
+    } else {
+        None
+    };
+    let status = reported.or(fallback.as_ref());
+    if let Some(status) = status {
         let _ = desktop_store::record_runtime_snapshot(&path, status);
     }
     if !log_command(command) {
         return;
     }
     let (level, source, message) = command_log(command, response);
-    let status = status.as_ref();
     let _ = desktop_store::append_runtime_log(
         &path,
         level,

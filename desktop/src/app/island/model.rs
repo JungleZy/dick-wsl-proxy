@@ -209,7 +209,7 @@ pub(crate) enum Apps {
     /// 读失败了：胶囊里放一颗重试按钮，原因悬停时显示。
     Failed(String),
     /// 读到了；一个都没有时不显示胶囊。
-    Listed(Vec<AppTile>),
+    Listed(std::rc::Rc<[AppTile]>),
 }
 
 /// 应用胶囊上下各留的空和格与格的间距。
@@ -579,76 +579,39 @@ pub(crate) struct Band {
     pub(crate) brightness: f32,
 }
 
-/// 流动光这一刻的细带，亮度 0 到 1，越靠光头越亮。
-///
-/// `points` 是岛的轮廓（不含顶边，从右肩沿右侧、底边绕到左肩），`phase` 是一圈里走到
-/// 哪了（0 到 1），`scale` 是显示缩放。两道光相隔半圈，从右肩进来、绕过底边、从左肩
-/// 出去；光头出了轮廓，尾巴还会接着走完，所以任何时候边上都有光。
-///
-/// 轮廓偏竖直的地方按物理像素行切，偏水平的地方按列切；相邻的带不重叠，亮度不会叠加。
-pub(crate) fn flow_bands(points: &[(f32, f32)], phase: f32, scale: f32) -> Vec<Band> {
-    if points.len() < 2 || scale <= 0. {
-        return Vec::new();
-    }
-    let mut cumulative = Vec::with_capacity(points.len());
-    let mut total = 0.;
-    cumulative.push(0.);
-    for pair in points.windows(2) {
-        total += (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
-        cumulative.push(total);
-    }
-    if total <= 0. {
-        return Vec::new();
-    }
-    // 离起点 `length` 处的点和那一段的走向。
-    let at = |length: f32| {
-        let i = cumulative
-            .partition_point(|&c| c < length)
-            .clamp(1, points.len() - 1);
-        let (a, b) = (points[i - 1], points[i]);
-        let span = cumulative[i] - cumulative[i - 1];
-        let t = if span > 0. {
-            ((length - cumulative[i - 1]) / span).clamp(0., 1.)
-        } else {
-            0.
-        };
-        (
-            (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t),
-            (b.0 - a.0, b.1 - a.1),
-        )
-    };
-    let tail = total * FLOW_LENGTH;
-    let step = FLOW_SAMPLE / scale;
-    // 带的边界离像素边缘留一点余量：gpui 把裁剪框向外取整到物理像素，正好落在像素
-    // 边缘上时浮点误差会让它多出一个像素，和相邻的带重叠。
-    let edge = 0.02;
-    let mut bands: Vec<(bool, i32, i32, f32)> = Vec::new();
-    for offset in [0., 0.5] {
-        // 光头从起点前一个光长走到终点，走完正好一圈，接上下一圈不跳。
-        let head = (phase + offset).fract() * (total + tail);
-        let start = head - tail;
-        let mut length = start.max(0.);
-        let first = bands.len();
-        while length <= head.min(total) {
-            let t = (length - start) / tail;
-            let brightness = t * t;
-            let ((x, y), (dx, dy)) = at(length);
-            let (x, y) = (x * scale, y * scale);
-            // 偏竖直按行切（沿 y），偏水平按列切（沿 x）。
-            let rows = dy.abs() >= dx.abs();
-            let (along, across) = if rows { (y, x) } else { (x, y) };
-            let (along, across) = (along.floor() as i32, across.floor() as i32);
-            match bands[first..].last_mut() {
-                Some(last) if last.0 == rows && last.1 == along => last.3 = last.3.max(brightness),
-                _ => bands.push((rows, along, across, brightness)),
-            }
-            length += step;
+/// 轮廓不动时，每帧只变光头的位置。各段长度和坐标保留到外形改变。
+pub(super) struct LightPath {
+    points: Vec<(f32, f32)>,
+    cumulative: Vec<f32>,
+}
+
+impl LightPath {
+    pub(super) fn new(points: Vec<(f32, f32)>) -> Self {
+        let mut cumulative = Vec::with_capacity(points.len());
+        let mut total = 0.;
+        cumulative.push(0.);
+        for pair in points.windows(2) {
+            total += (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
+            cumulative.push(total);
         }
+        Self { points, cumulative }
     }
-    bands
-        .into_iter()
-        .filter(|band| band.3 > 0.005)
-        .map(|(rows, along, across, brightness)| {
+
+    /// 两道光相隔半圈，从右肩进来、绕过底边、从左肩出去。光头出了轮廓，尾巴
+    /// 还会接着走完。每道光从尾到头顺序采样，只需保留还在累积亮度的那条带。
+    pub(super) fn for_each_band(&self, phase: f32, scale: f32, mut paint: impl FnMut(Band)) {
+        let total = *self.cumulative.last().unwrap();
+        if total <= 0. || scale <= 0. {
+            return;
+        }
+        let tail = total * FLOW_LENGTH;
+        let step = FLOW_SAMPLE / scale;
+        let mut emit = |(rows, along, across, brightness): (bool, i32, i32, f32)| {
+            if brightness <= 0.005 {
+                return;
+            }
+            // gpui 把裁剪框向外取整到物理像素。留一点余量，避免因浮点误差和相邻的带重叠。
+            let edge = 0.02;
             let (a0, a1) = (
                 (along as f32 + edge) / scale,
                 (along as f32 + 1. - edge) / scale,
@@ -662,15 +625,57 @@ pub(crate) fn flow_bands(points: &[(f32, f32)], phase: f32, scale: f32) -> Vec<B
             } else {
                 (a0, c0, a1 - a0, c1 - c0)
             };
-            Band {
+            paint(Band {
                 x,
                 y,
                 width,
                 height,
                 brightness: brightness.min(1.),
+            });
+        };
+        for offset in [0., 0.5] {
+            let head = (phase + offset).fract() * (total + tail);
+            let start = head - tail;
+            let mut length = start.max(0.);
+            let mut segment = 1;
+            let mut pending: Option<(bool, i32, i32, f32)> = None;
+            while length <= head.min(total) {
+                // 采样位置单调递增，每段只需向前找一次。
+                while self.cumulative[segment] < length {
+                    segment += 1;
+                }
+                let (a, b) = (self.points[segment - 1], self.points[segment]);
+                let span = self.cumulative[segment] - self.cumulative[segment - 1];
+                let t = if span > 0. {
+                    ((length - self.cumulative[segment - 1]) / span).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let (x, y) = ((a.0 + dx * t) * scale, (a.1 + dy * t) * scale);
+                // 偏竖直按行切（沿 y），偏水平按列切（沿 x）。
+                let rows = dy.abs() >= dx.abs();
+                let (along, across) = if rows { (y, x) } else { (x, y) };
+                let (along, across) = (along.floor() as i32, across.floor() as i32);
+                let progress = (length - start) / tail;
+                let brightness = progress * progress;
+                match &mut pending {
+                    Some(last) if last.0 == rows && last.1 == along => {
+                        last.3 = last.3.max(brightness)
+                    }
+                    _ => {
+                        if let Some(last) = pending.replace((rows, along, across, brightness)) {
+                            emit(last);
+                        }
+                    }
+                }
+                length += step;
             }
-        })
-        .collect()
+            if let Some(last) = pending {
+                emit(last);
+            }
+        }
+    }
 }
 
 /// 一段临界阻尼弹簧：平滑减速，正好停在终点，不冲过头、不来回晃。`omega` 越大越快。
@@ -1359,7 +1364,7 @@ mod tests {
         assert!(shows_strip(Some(&details)), "读取中也占位，读到后卡片不跳");
         details.apps = Apps::Failed("读不到".into());
         assert!(shows_strip(Some(&details)));
-        details.apps = Apps::Listed(Vec::new());
+        details.apps = Apps::Listed(Default::default());
         assert!(!shows_strip(Some(&details)));
         // 高度跟着格数走，到卡片高度为止。
         assert_eq!(strip_height(1, 200.), STRIP_WIDTH);
@@ -1382,9 +1387,15 @@ mod tests {
         assert!(points.iter().any(|&(x, y)| {
             (x - (left + shape.width - OUTLINE / 2.)).abs() < 1e-3 && (y - FILLET).abs() < 1e-3
         }));
+        let path = LightPath::new(points);
+        let flow_bands = |phase, scale| {
+            let mut bands = Vec::new();
+            path.for_each_band(phase, scale, |band| bands.push(band));
+            bands
+        };
         for scale in [1., 1.25, 1.5, 2.] {
             for i in 0..=40 {
-                let bands = flow_bands(&points, i as f32 / 40., scale);
+                let bands = flow_bands(i as f32 / 40., scale);
                 assert!(!bands.is_empty(), "phase {i}/40 时边上没有光");
                 for band in &bands {
                     assert!(band.brightness > 0. && band.brightness <= 1.);
@@ -1409,15 +1420,15 @@ mod tests {
             }
         }
         // 每道光从尾到头逐渐变亮。
-        let bands = flow_bands(&points, 0.3, 1.);
+        let bands = flow_bands(0.3, 1.);
         assert!(
             bands
                 .windows(2)
                 .any(|pair| pair[1].brightness > pair[0].brightness)
         );
         // 一圈首尾相接：phase 0 和 1 画的一样。
-        assert_eq!(flow_bands(&points, 0., 1.), flow_bands(&points, 1., 1.));
-        assert!(flow_bands(&points[..1], 0.5, 1.).is_empty());
+        assert_eq!(flow_bands(0., 1.), flow_bands(1., 1.));
+        LightPath::new(vec![(0., 0.)]).for_each_band(0.5, 1., |_| panic!("empty path"));
     }
 
     #[test]

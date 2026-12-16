@@ -224,16 +224,25 @@ impl FlowStats {
                 "age_ms": record.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
             })
         };
-        let connections = serde_json::json!({
+        // Move the rows into the reply. Passing them through json! would
+        // serialize every field again while holding the connection list lock.
+        let active = records.active.iter().map(rows).collect();
+        let recent = records
+            .recent
+            .iter()
+            .rev()
+            .map(|(_, record)| rows(record))
+            .collect();
+        drop(records);
+        let mut connections = serde_json::json!({
             "session": self.session,
             "persisted": self.sink.is_some(),
             "active_limit": ACTIVE_LIMIT,
             "recent_limit": RECENT_LIMIT,
             "recent_ttl_seconds": RECENT_TTL.as_secs(),
-            "active": records.active.iter().map(rows).collect::<Vec<_>>(),
-            "recent": records.recent.iter().rev().map(|(_, record)| rows(record)).collect::<Vec<_>>(),
         });
-        drop(records);
+        connections["active"] = serde_json::Value::Array(active);
+        connections["recent"] = serde_json::Value::Array(recent);
         let mut sample = lock(&self.sample);
         let now = Instant::now();
         let tx = self.tx.load(Ordering::Relaxed);

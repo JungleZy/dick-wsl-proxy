@@ -196,21 +196,22 @@ impl Desktop {
                 })
                 .collect();
             return Some(super::island::Details {
-                apps: super::island::Apps::Listed(Vec::new()),
+                apps: super::island::Apps::Listed(Default::default()),
                 environments,
                 ..Default::default()
             });
         }
         self.island_target()?;
-        let exit = &self.status["recent_exit"];
+        let status = self.status();
+        let exit = &status["recent_exit"];
         Some(super::island::Details {
             exit_ip: text(&exit["ip"]),
             exit_country: text(&exit["country"]),
             exit_matches: exit["matches_residential"].as_bool(),
-            dns_managed: self.status["dns_managed"] == true,
-            dns_latency_ms: self.status["startup_verified"]["dns_latency_ms"].as_f64(),
+            dns_managed: status["dns_managed"] == true,
+            dns_latency_ms: status["startup_verified"]["dns_latency_ms"].as_f64(),
             udp: self.udp_state_label(),
-            active_tcp: self.status["forwarding"]["active_tcp"].as_u64(),
+            active_tcp: status["forwarding"]["active_tcp"].as_u64(),
             apps: self.island_apps_state(),
             launching: self.island_launching.clone(),
             environments: Vec::new(),

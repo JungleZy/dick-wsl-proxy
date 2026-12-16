@@ -22,6 +22,7 @@ mod model;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -361,6 +362,8 @@ struct Island {
     strip: bool,
     /// 光标停在应用胶囊的哪一格上：卡片的说明行换成它的名字。
     hint: Option<String>,
+    /// 仅保留当前外形的光带路径，屏幕缩放在绘制时应用。
+    light: Option<(Shape, Rc<model::LightPath>)>,
     /// 流动光的起点。
     born: Instant,
     hidden: bool,
@@ -402,6 +405,7 @@ impl Island {
             strip: false,
             hint: None,
             stop_confirm_until: None,
+            light: None,
             born: Instant::now(),
             hidden: false,
             polls: 0,
@@ -1038,7 +1042,16 @@ impl Render for Island {
             let phase = (now.duration_since(self.born).as_secs_f32()
                 / model::FLOW_PERIOD.as_secs_f32())
             .fract();
-            flowing_light(self.shape, self.left(), phase, palette)
+            let left = self.left();
+            let path = match &self.light {
+                Some((shape, path)) if *shape == self.shape => Rc::clone(path),
+                _ => {
+                    let path = Rc::new(model::LightPath::new(model::light_path(self.shape, left)));
+                    self.light = Some((self.shape, Rc::clone(&path)));
+                    path
+                }
+            };
+            flowing_light(self.shape, left, phase, palette, path)
         });
         let left = self.left();
         div()
@@ -1315,9 +1328,15 @@ fn slot(
 
 /// 接管中沿岛的轮廓（不含贴着屏幕顶边的那条边）流动的两道光，从尾到头逐渐变亮。
 /// 光就是静止描边那圈几何（主体的边框加两肩的细圆环）换个颜色重画，按
-/// [`model::flow_bands`] 切成一个物理像素长的细带逐条裁出来，每条带一个亮度：
+/// [`model::LightPath::for_each_band`] 切成一个物理像素长的细带逐条裁出来，每条带一个亮度：
 /// 边缘和静止描边一样逐像素抗锯齿，不用 gpui 的路径（只有 4 倍多重采样，圆角上出台阶）。
-fn flowing_light(shape: Shape, left: f32, phase: f32, palette: Palette) -> Canvas<()> {
+fn flowing_light(
+    shape: Shape,
+    left: f32,
+    phase: f32,
+    palette: Palette,
+    path: Rc<model::LightPath>,
+) -> Canvas<()> {
     // 深色岛上光头偏白，浅色岛上用饱和的状态色，两种底色上都看得清。
     let head = if palette.bg == DARK.bg {
         mix(palette.ok, 0xffffff, 0.55)
@@ -1328,8 +1347,7 @@ fn flowing_light(shape: Shape, left: f32, phase: f32, palette: Palette) -> Canva
         |_, _, _| (),
         move |bounds, (), window, _| {
             let origin = bounds.origin;
-            let points = model::light_path(shape, left);
-            for band in model::flow_bands(&points, phase, window.scale_factor()) {
+            path.for_each_band(phase, window.scale_factor(), |band| {
                 let color = Rgba {
                     a: band.brightness,
                     ..rgb(head)
@@ -1341,7 +1359,7 @@ fn flowing_light(shape: Shape, left: f32, phase: f32, palette: Palette) -> Canva
                 window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
                     paint_outline(window, origin, shape, left, mask, color.into());
                 });
-            }
+            });
         },
     )
     .absolute()

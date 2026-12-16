@@ -136,7 +136,9 @@ impl Controller {
         for scope in self.scopes()? {
             sessions.push(self.session(&scope).snapshot(&scope)?);
         }
-        Ok(json!({ "sessions": sessions }))
+        let mut status = json!({});
+        status["sessions"] = Value::Array(sessions);
+        Ok(status)
     }
 
     /// One environment's status, with its `scope`.

@@ -1142,12 +1142,12 @@ fn execute(job: Job) -> Reply {
             let logs = request(&json!({"command":"runtime_logs","limit":500})).unwrap_or_else(
                 |error| json!({"logs":[],"total":0,"has_more":false,"error":error}),
             );
-            Ok(json!({
-                "distributions": request(&json!({"command":"list"}))?,
-                "profile": request(&json!({"command":"profile_get"}))?,
-                "status": request(&json!({"command":"status"}))?,
-                "logs": logs
-            }))
+            let mut bootstrap = json!({});
+            bootstrap["distributions"] = request(&json!({"command":"list"}))?;
+            bootstrap["profile"] = request(&json!({"command":"profile_get"}))?;
+            bootstrap["status"] = request(&json!({"command":"status"}))?;
+            bootstrap["logs"] = logs;
+            Ok(bootstrap)
         })
     } else if job.kind == Kind::Shutdown {
         shutdown_daemon()
@@ -1222,11 +1222,12 @@ impl TargetOperations {
     }
 }
 
-pub(crate) fn target_status(status: Value, scope: &str) -> Result<Value, String> {
-    status["sessions"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["scope"] == scope))
-        .cloned()
+pub(crate) fn target_status(mut status: Value, scope: &str) -> Result<Value, String> {
+    status
+        .get_mut("sessions")
+        .and_then(Value::as_array_mut)
+        .and_then(|rows| rows.iter_mut().find(|row| row["scope"] == scope))
+        .map(Value::take)
         .ok_or_else(|| "后台未返回这个环境的状态".to_owned())
 }
 
