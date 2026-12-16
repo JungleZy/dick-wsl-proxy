@@ -17,6 +17,7 @@ mod plan;
 mod policy;
 mod ports;
 mod probe;
+mod protection;
 mod query_bridge;
 mod transition;
 mod wsl_platform;
@@ -24,172 +25,15 @@ mod wsl_platform;
 use std::io::{self, BufRead};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use command::{Command, Failure};
+use protection::ProtectionWatch;
 
 /// Finished flows waiting for the connection recorder. A takeover stop ends up to 256
 /// active rows at once; beyond this many queued rows, new ones are counted and dropped.
 const CONNECTION_QUEUE: usize = 8192;
-
-/// How often a serving process re-checks that the live target still carries
-/// this takeover's rules. Detection, not prevention: traffic from a restarted
-/// target can leave unprotected until the next check.
-const PROTECTION_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Recovers a poisoned lock instead of failing every later command. That is
-/// safe because nothing on the controller path catches unwinds: a panic while
-/// a command holds the lock ends the process, and the next one recovers from
-/// the journal. Only the protection watch, a separate thread, can poison the
-/// lock and leave the process running, and it holds the lock only briefly.
-fn owned(controller: &Mutex<controller::Controller>) -> MutexGuard<'_, controller::Controller> {
-    controller
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Checks protection about every 30 seconds. Each round takes the controller
-/// lock twice, briefly, to start and to record, and never waits for it: a busy
-/// lock drops the round, which is retried a second later. The slow observation
-/// in between runs without the lock, so a stop never waits behind it.
-struct ProtectionWatch {
-    stop: Arc<AtomicBool>,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-/// Logs a panic of the watch thread, which `ProtectionWatch::drop` would
-/// otherwise swallow while checks silently stop.
-struct WatchPanicLog<'a>(&'a Option<PathBuf>);
-
-impl Drop for WatchPanicLog<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking()
-            && let Some(path) = self.0
-        {
-            let _ = desktop_store::append_runtime_log(
-                path,
-                "error",
-                "protection",
-                "保护检查意外停止，之后不会再定期确认接管规则是否仍然有效。停止接管后重新启动即可恢复检查。",
-                None,
-                None,
-                None,
-            );
-        }
-    }
-}
-
-fn try_owned(
-    controller: &Mutex<controller::Controller>,
-) -> Option<MutexGuard<'_, controller::Controller>> {
-    match controller.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
-}
-
-impl ProtectionWatch {
-    fn spawn(controller: Arc<Mutex<controller::Controller>>, store: Option<PathBuf>) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let worker = std::thread::Builder::new()
-            .name("protection-watch".into())
-            .spawn(move || {
-                let _panic_log = WatchPanicLog(&store);
-                let mut next = Instant::now() + PROTECTION_CHECK_INTERVAL;
-                while !stopping.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_secs(1));
-                    if stopping.load(Ordering::Acquire) || Instant::now() < next {
-                        continue;
-                    }
-                    let Some(mut guard) = try_owned(&controller) else {
-                        continue;
-                    };
-                    // One round per verified takeover, and one recovery round
-                    // per environment this controller only knows from its
-                    // journal (decision 40).
-                    let rounds = guard.watch_rounds();
-                    let recoveries = guard.recovery_rounds();
-                    drop(guard);
-                    next = Instant::now() + PROTECTION_CHECK_INTERVAL;
-                    let log = |level: &str, message: &str, outcome: Option<&str>, target: &str| {
-                        if let Some(path) = &store {
-                            let _ = desktop_store::append_runtime_log(
-                                path,
-                                level,
-                                "protection",
-                                message,
-                                outcome,
-                                Some(target),
-                                None,
-                            );
-                        }
-                    };
-                    // Decision 33: a takeover this controller only knows from
-                    // the journal is blocked when its rules are gone.
-                    for recovery in recoveries {
-                        if stopping.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if !recovery.due() {
-                            continue;
-                        }
-                        let Some(mut guard) = try_owned(&controller) else {
-                            continue;
-                        };
-                        let target = recovery.plan().target.name.clone();
-                        let note = guard.finish_recovery(recovery);
-                        drop(guard);
-                        if let Some((level, message)) = note {
-                            log(level, &message, None, &target);
-                        }
-                    }
-                    for round in rounds {
-                        let finding = round.observe();
-                        if stopping.load(Ordering::Acquire) {
-                            break;
-                        }
-                        // `ProtectionWatch::drop` joins this thread: never block on
-                        // the lock, so a dropper holding it cannot deadlock.
-                        let Some(mut guard) = try_owned(&controller) else {
-                            continue;
-                        };
-                        let target = round.target().to_owned();
-                        let scope = round.scope().to_owned();
-                        let outcome = guard.finish_watch(round, finding);
-                        if let Some(reason) = &outcome.lost {
-                            log(
-                                "error",
-                                &protection_lost_message(reason),
-                                Some("recovery_required"),
-                                &target,
-                            );
-                        }
-                        if let Some((level, message)) = &outcome.note {
-                            log(level, message, None, &target);
-                        }
-                        // Decision 33: block while still holding the lock that
-                        // rechecked this takeover, so a stop, which removes the
-                        // block with the rest, can never have run in between.
-                        if let Some(plan) = &outcome.block
-                            && let bridges = guard.block_bridges(&scope, plan)
-                            && let Some((level, message)) =
-                                guard.record_block(&scope, kernel::block(plan, &bridges))
-                        {
-                            log(level, &message, None, &target);
-                        }
-                        drop(guard);
-                    }
-                }
-            })
-            .ok();
-        Self { stop, worker }
-    }
-}
 
 /// How long a daemon being started waits for a busy controller lock; well
 /// inside the desktop's 15-second start deadline.
@@ -279,21 +123,12 @@ fn protection_lost_message(reason: &str) -> String {
         _ => "无法再确认本次接管仍然有效".to_owned(),
     };
     if matches!(kind, "restarted" | "rules_incomplete" | "rules_missing") {
-        // Decision 33: the block follows at once; its own line says how it went.
+        // The result of the block has its own log line.
         return format!(
-            "{cause}，它的新连接可能已不经代理，正在目标里断网。请停止接管并恢复，再重新启动接管。"
+            "{cause}，新连接可能已直连。请查看断网结果。请停止接管并恢复，再重新启动接管。"
         );
     }
     format!("{cause}，它的新连接可能已不经代理。请停止接管并恢复，再重新启动接管。")
-}
-
-impl Drop for ProtectionWatch {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
 }
 
 #[derive(Parser)]
@@ -379,7 +214,7 @@ fn run(command: Command) -> Result<u8, Failure> {
         ),
         host::LockError::Other(s) => Failure::new("lock_failed", s),
     })?;
-    let controller = Arc::new(Mutex::new(controller::Controller::default()));
+    let controller = controller::Controller::default();
     if matches!(command, Command::Maintenance) {
         // Do not start WSL, try recovery or even consult a live guest. A journal or pending
         // transition is sufficient reason to refuse. _lock stays alive across the handshake.
@@ -388,7 +223,7 @@ fn run(command: Command) -> Result<u8, Failure> {
             .map_err(unknown)?
             .is_some()
             || transition::legacy_pending().map_err(unknown)?;
-        if legacy_left || owned(&controller).any_owned().map_err(unknown)? {
+        if legacy_left || controller.any_owned().map_err(unknown)? {
             return Err(Failure::new(
                 "maintenance_requires_restore",
                 "Restore the existing target before updating or uninstalling",
@@ -419,6 +254,7 @@ fn run(command: Command) -> Result<u8, Failure> {
     transition::migrate_legacy().map_err(|e| Failure::new("controller_error", e))?;
     if matches!(command, Command::Daemon) {
         let store = desktop_store::path().ok();
+        let watch = ProtectionWatch::spawn(controller.sessions.clone(), store.clone())?;
         if let Some(path) = &store {
             let _ = desktop_store::append_runtime_log(
                 path,
@@ -438,7 +274,6 @@ fn run(command: Command) -> Result<u8, Failure> {
             ingress::install_flow_sink(sink.clone());
             Some(sink)
         });
-        let watch = ProtectionWatch::spawn(Arc::clone(&controller), store);
         let served = wsl_proxyctl::ipc::serve(|req| desktop_control::serve(req, &controller));
         drop(watch);
         if let Some(sink) = &recorder {
@@ -449,16 +284,23 @@ fn run(command: Command) -> Result<u8, Failure> {
         served.map_err(|e| Failure::new("daemon_failed", e))?;
         return Ok(0);
     }
+    // Refuse a foreground start before changing the guest if monitoring
+    // cannot be started. One-shot commands never need a scheduler.
+    let watch = matches!(
+        command,
+        Command::Session | Command::Start { .. } | Command::StartScoped { .. }
+    )
+    .then(|| ProtectionWatch::spawn(controller.sessions.clone(), None))
+    .transpose()?;
     if matches!(command, Command::Session) {
-        command::dispatch(Command::Status, &mut owned(&controller))?;
+        command::dispatch(Command::Status, &controller)?;
     } else {
         let foreground = matches!(command, Command::Start { .. } | Command::StartScoped { .. });
-        let rc = command::dispatch(command, &mut owned(&controller))?;
+        let rc = command::dispatch(command, &controller)?;
         if !foreground || rc != 0 {
             return Ok(rc);
         }
     }
-    let watch = ProtectionWatch::spawn(Arc::clone(&controller), None);
     for (index, line) in io::stdin().lock().lines().enumerate() {
         // A broken input or output stream must still reach the stop below,
         // exactly like EOF. One undecodable line is reported and reading goes on.
@@ -482,7 +324,7 @@ fn run(command: Command) -> Result<u8, Failure> {
         };
         let result = serde_json::from_str(line)
             .map_err(|e| Failure::new("invalid_request", e.to_string()))
-            .and_then(|req| command::dispatch(req, &mut owned(&controller)));
+            .and_then(|req| command::dispatch(req, &controller));
         if let Err(e) = result
             && command::emit(&e).is_err()
         {
@@ -490,11 +332,11 @@ fn run(command: Command) -> Result<u8, Failure> {
         }
     }
     drop(watch);
-    let mut controller = owned(&controller);
     // End of input stops every takeover this session runs.
     for scope in controller.live_scopes() {
         controller
             .session(&scope)
+            .lock()
             .stop()
             .map_err(|e| Failure::new("restore_failed", e))?;
     }

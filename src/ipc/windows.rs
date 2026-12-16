@@ -9,9 +9,10 @@ mod inner {
     use std::mem::size_of;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use std::sync::RwLock;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
@@ -41,10 +42,11 @@ mod inner {
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CreateEventW, CreateProcessW,
         GetCurrentProcess, GetExitCodeProcess, GetProcessId, INFINITE, OpenProcess,
         OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW, ResetEvent, STARTF_USESTDHANDLES, STARTUPINFOW,
-        TerminateProcess, WaitForSingleObject,
+        QueryFullProcessImageNameW, ResetEvent, STARTF_USESTDHANDLES, STARTUPINFOW, SetEvent,
+        TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
     };
 
+    const PIPE_COUNT: u32 = 8;
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
     const START_TIMEOUT: Duration = Duration::from_secs(15);
     const START_COMPETITOR_GRACE: Duration = Duration::from_secs(2);
@@ -572,6 +574,10 @@ mod inner {
         }
 
         fn server(name: &[u16], sid: &str) -> io::Result<Self> {
+            Self::instance(name, sid, FILE_FLAG_FIRST_PIPE_INSTANCE)
+        }
+
+        fn instance(name: &[u16], sid: &str, flags: u32) -> io::Result<Self> {
             let integrity = integrity_rid(unsafe { GetCurrentProcess() })?;
             let sddl = wide(OsStr::new(&pipe_sddl(sid, integrity)))?;
             let mut descriptor = null_mut();
@@ -592,14 +598,14 @@ mod inner {
                 lpSecurityDescriptor: descriptor,
                 bInheritHandle: 0,
             };
-            // Keep this single first-instance handle for the entire server life;
-            // DisconnectNamedPipe reuses it without a namespace takeover gap.
+            // Only the first instance claims the name. Each worker keeps its
+            // own handle across clients, with identical ACL and integrity checks.
             let handle = Handle::checked(unsafe {
                 CreateNamedPipeW(
                     name.as_ptr(),
-                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | flags,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                    1,
+                    PIPE_COUNT,
                     64 * 1024,
                     64 * 1024,
                     1000,
@@ -647,7 +653,7 @@ mod inner {
             Ok(transferred as usize)
         }
 
-        fn connect(&self) -> io::Result<()> {
+        fn connect(&self, service: &Service) -> io::Result<()> {
             let mut operation = self.overlapped()?;
             if unsafe { ConnectNamedPipe(self.handle.0, &mut operation) } != 0 {
                 return Ok(());
@@ -655,7 +661,17 @@ mod inner {
             let error = io::Error::last_os_error();
             match error.raw_os_error().map(|code| code as u32) {
                 Some(ERROR_PIPE_CONNECTED) => Ok(()),
-                Some(ERROR_IO_PENDING) => self.complete(&mut operation, INFINITE).map(|_| ()),
+                Some(ERROR_IO_PENDING) => {
+                    let events = [self.event.0, service.exit.as_raw_handle()];
+                    // Stop wakes every idle accept. complete also drains a
+                    // cancelled operation before the stack OVERLAPPED dies.
+                    let ready = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, INFINITE) };
+                    let result = self.complete(&mut operation, 0);
+                    if ready == WAIT_OBJECT_0 + 1 {
+                        return Ok(());
+                    }
+                    result.map(|_| ())
+                }
                 _ => Err(error),
             }
         }
@@ -911,15 +927,53 @@ mod inner {
         }
     }
 
+    struct Service {
+        exit: OwnedHandle,
+        // A shutdown must not race a new start between the idle check and
+        // the client's ACK. Normal commands share this guard.
+        admission: RwLock<()>,
+    }
+
+    impl Service {
+        fn new() -> io::Result<Self> {
+            let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                // CreateEventW returned a new handle exclusively owned here.
+                exit: unsafe { OwnedHandle::from_raw_handle(event) },
+                admission: RwLock::new(()),
+            })
+        }
+
+        fn stopped(&self) -> bool {
+            unsafe { WaitForSingleObject(self.exit.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        }
+
+        fn stop(&self) {
+            unsafe { SetEvent(self.exit.as_raw_handle()) };
+        }
+    }
+
+    struct StopOnExit<'a>(&'a Service);
+
+    impl Drop for StopOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+
     fn serve_pipe(
         mut pipe: Pipe,
         sid: &str,
+        service: &Service,
         mut handler: impl FnMut(Value) -> (Value, bool),
     ) -> Result<(), String> {
         let minimum = integrity_rid(unsafe { GetCurrentProcess() })
             .map_err(|error| report("ipc_identity_unavailable", error))?;
-        loop {
-            match pipe.connect() {
+        while !service.stopped() {
+            match pipe.connect(service) {
                 Ok(()) => {}
                 Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
                     unsafe { DisconnectNamedPipe(pipe.handle.0) };
@@ -927,33 +981,88 @@ mod inner {
                 }
                 Err(error) => return Err(report("ipc_accept_failed", error)),
             }
-            let terminate = (|| -> io::Result<bool> {
+            if service.stopped() {
+                break;
+            }
+            let _ = (|| -> io::Result<()> {
                 let peer = peer_process(pipe.handle.0, false)?;
                 verify_owner(peer.0, sid)?;
                 verify_integrity(peer.0, minimum)?;
                 pipe.reset(FRAME_TIMEOUT);
                 let req = framing::read_frame(&mut pipe)?;
+                let (_exclusive, _shared);
+                if req["command"] == "shutdown_daemon" {
+                    _exclusive = service.admission.write().unwrap_or_else(|e| e.into_inner());
+                } else {
+                    _shared = service.admission.read().unwrap_or_else(|e| e.into_inner());
+                }
+                if service.stopped() {
+                    return Ok(());
+                }
                 let (response, terminate) = handler(req);
                 pipe.reset(FRAME_TIMEOUT);
                 framing::respond(&mut pipe, &response)?;
-                Ok(terminate)
-            })()
-            .unwrap_or(false);
+                if terminate {
+                    service.stop();
+                }
+                Ok(())
+            })();
             // Malformed frames, timeouts and broken pipes are connection-local.
             // The handler is never replayed, nor is its payload logged.
             unsafe { DisconnectNamedPipe(pipe.handle.0) };
-            if terminate {
-                return Ok(());
-            }
         }
+        Ok(())
     }
 
-    pub(crate) fn serve(handler: impl FnMut(Value) -> (Value, bool)) -> Result<(), String> {
+    fn serve_at(
+        first: Pipe,
+        name: &[u16],
+        sid: &str,
+        handler: impl Fn(Value) -> (Value, bool) + Sync,
+    ) -> Result<(), String> {
+        let service = Service::new().map_err(|e| report("ipc_event_failed", e))?;
+        std::thread::scope(|scope| {
+            // Admit no mutation until every worker has created its instance.
+            // On partial startup failure, stop before releasing admission.
+            let initializing = service.admission.write().unwrap_or_else(|e| e.into_inner());
+            let _stop = StopOnExit(&service);
+            let mut workers = Vec::new();
+            let (ready, initialized) = std::sync::mpsc::channel();
+            for _ in 1..PIPE_COUNT {
+                let (ready, service, handler) = (ready.clone(), &service, &handler);
+                let worker = std::thread::Builder::new()
+                    .name("desktop-pipe".into())
+                    .spawn_scoped(scope, move || {
+                        let _stop = StopOnExit(service);
+                        let pipe = Pipe::instance(name, sid, 0)
+                            .map_err(|e| report("ipc_pipe_instance_failed", e))?;
+                        ready.send(()).map_err(|_| "ipc_start_cancelled")?;
+                        drop(ready);
+                        serve_pipe(pipe, sid, service, handler)
+                    })
+                    .map_err(|e| report("ipc_worker_failed", e))?;
+                workers.push(worker);
+            }
+            drop(ready);
+            if initialized.iter().count() != workers.len() {
+                service.stop();
+            }
+            drop(initializing);
+            let result = serve_pipe(first, sid, &service, &handler);
+            service.stop();
+            for worker in workers {
+                worker.join().map_err(|_| "ipc_worker_panicked")??;
+            }
+            result
+        })
+    }
+
+    pub(crate) fn serve(handler: impl Fn(Value) -> (Value, bool) + Sync) -> Result<(), String> {
         let sid = current_sid().map_err(|error| report("ipc_identity_unavailable", error))?;
         let name = pipe_name(&sid).map_err(|error| report("ipc_invalid_name", error))?;
-        let pipe = Pipe::server(&name, &sid)
+        let first = Pipe::server(&name, &sid)
             .map_err(|error| report("ipc_pipe_ownership_failed", error))?;
-        serve_pipe(pipe, &sid, handler)
+        serve_at(first, &name, &sid, handler)
     }
 
     #[cfg(test)]
@@ -1003,12 +1112,97 @@ mod inner {
             std::thread::spawn(move || {
                 let pipe = Pipe::server(&name, &sid).unwrap();
                 ready.send(()).unwrap();
-                serve_pipe(pipe, &sid, |req| {
+                serve_pipe(pipe, &sid, &Service::new().unwrap(), |req| {
                     calls.fetch_add(1, Ordering::SeqCst);
                     (req.clone(), req["quit"] == true)
                 })
                 .unwrap();
             })
+        }
+
+        #[test]
+        fn a_blocked_client_does_not_serialize_the_pipe_pool() {
+            let (name, sid, executable, pipe) = fixture();
+            drop(pipe);
+            let (entered, started) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let resume = std::sync::Mutex::new(resume);
+            let (ready, listening) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let first = Pipe::server(&name, &sid).unwrap();
+                    ready.send(()).unwrap();
+                    serve_at(first, &name, &sid, |req| {
+                        if req["command"] == "slow" {
+                            entered.send(()).unwrap();
+                            resume
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(10))
+                                .unwrap();
+                        }
+                        let stop = req["command"] == "shutdown_daemon";
+                        (req, stop)
+                    })
+                });
+                listening.recv_timeout(CONNECT_TIMEOUT).unwrap();
+                let call = |command| {
+                    request_at(
+                        &name,
+                        &executable,
+                        &sid,
+                        &serde_json::json!({"command":command}),
+                    )
+                    .unwrap()
+                };
+                let client = scope.spawn(move || call("slow"));
+                started.recv_timeout(CONNECT_TIMEOUT).unwrap();
+                assert!(Pipe::server(&name, &sid).is_err());
+                assert_eq!(call("status")["command"], "status");
+                release.send(()).unwrap();
+                assert_eq!(client.join().unwrap()["command"], "slow");
+                assert_eq!(call("shutdown_daemon")["command"], "shutdown_daemon");
+                server.join().unwrap().unwrap();
+            });
+        }
+
+        #[test]
+        fn shutdown_keeps_admission_closed_until_ack_and_reopens_on_disconnect() {
+            let (name, sid, executable, pipe) = fixture();
+            drop(pipe);
+            let service = Service::new().unwrap();
+            let (ready, listening) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let _stop = StopOnExit(&service);
+                    let pipe = Pipe::server(&name, &sid).unwrap();
+                    ready.send(()).unwrap();
+                    serve_pipe(pipe, &sid, &service, |req| {
+                        let shutdown = req["command"] == "shutdown_daemon";
+                        (req, shutdown)
+                    })
+                });
+                listening.recv_timeout(CONNECT_TIMEOUT).unwrap();
+                let _cleanup = StopOnExit(&service);
+                let shutdown = serde_json::json!({"command":"shutdown_daemon"});
+                let mut client = open_pipe(&name, Instant::now() + CONNECT_TIMEOUT).unwrap();
+                framing::write_frame(&mut client, &framing::encode(&shutdown).unwrap()).unwrap();
+                assert_eq!(framing::read_frame(&mut client).unwrap(), shutdown);
+                assert!(service.admission.try_read().is_err());
+                assert!(!service.stopped());
+                drop(client);
+                let status = serde_json::json!({"command":"status"});
+                assert_eq!(
+                    request_at(&name, &executable, &sid, &status).unwrap(),
+                    status
+                );
+                assert_eq!(
+                    request_at(&name, &executable, &sid, &shutdown).unwrap(),
+                    shutdown
+                );
+                server.join().unwrap().unwrap();
+                assert!(service.stopped());
+            });
         }
 
         #[test]
@@ -1076,7 +1270,7 @@ mod inner {
                 let pipe = Pipe::server(&thread_name, &thread_sid).unwrap();
                 ready_tx.send(()).unwrap();
                 let mut calls = 0;
-                serve_pipe(pipe, &thread_sid, |req| {
+                serve_pipe(pipe, &thread_sid, &Service::new().unwrap(), |req| {
                     calls += 1;
                     if req["drop"] == true {
                         invoked_tx.send(()).unwrap();
@@ -1114,7 +1308,7 @@ mod inner {
             let server = std::thread::spawn(move || {
                 let mut pipe = Pipe::server(&thread_name, &thread_sid).unwrap();
                 ready_tx.send(()).unwrap();
-                match pipe.connect() {
+                match pipe.connect(&Service::new().unwrap()) {
                     Ok(()) => {}
                     // The client may have checked the server image and left
                     // before this accept ran (seen on a slow CI runner);

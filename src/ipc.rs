@@ -26,7 +26,7 @@ pub fn ensure_daemon() -> Result<(), String> {
 }
 
 /// Serves until an idle-only shutdown response has been received and acknowledged.
-pub fn serve(handler: impl FnMut(Value) -> (Value, bool)) -> Result<(), String> {
+pub fn serve(handler: impl Fn(Value) -> (Value, bool) + Sync) -> Result<(), String> {
     #[cfg(windows)]
     {
         windows::serve(handler)

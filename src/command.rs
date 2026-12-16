@@ -182,7 +182,7 @@ pub(crate) fn emit(value: &impl Serialize) -> Result<(), Failure> {
         .map_err(|e| Failure::new("output_failed", e.to_string()))
 }
 
-fn find<'a>(all: &'a [host::Distro], key: &str) -> Result<&'a host::Distro, Failure> {
+pub(crate) fn find<'a>(all: &'a [host::Distro], key: &str) -> Result<&'a host::Distro, Failure> {
     let mut hits = all
         .iter()
         .filter(|d| d.name == key || d.id.eq_ignore_ascii_case(key));
@@ -269,7 +269,7 @@ fn preflight<'a>(
 /// rules of a live takeover. The CLI and the desktop channel share this check so
 /// both refuse in the same situations.
 pub(crate) fn wsl_update_ready(
-    controller: &mut controller::Controller,
+    controller: &controller::Controller,
     confirm: bool,
 ) -> Result<(), Failure> {
     if !confirm {
@@ -293,7 +293,7 @@ pub(crate) fn wsl_update_ready(
 
 pub(crate) fn dispatch_result(
     request: Command,
-    controller: &mut controller::Controller,
+    controller: &controller::Controller,
 ) -> Result<(u8, serde_json::Value), Failure> {
     let registry = || host::distributions().map_err(|e| Failure::new("enumeration_failed", e));
     let error = |e: String| Failure::new("controller_error", e);
@@ -307,11 +307,7 @@ pub(crate) fn dispatch_result(
             // its own exclusive sockets; every other environment has a port
             // of its own (decision 40).
             let candidate = find(&all, &target)?.id.clone();
-            let reserved = controller
-                .live_ingresses()
-                .into_iter()
-                .find(|(id, _)| id.eq_ignore_ascii_case(&candidate))
-                .map(|(_, ingress)| ingress);
+            let reserved = controller.live_ingress(&transition::scope(&candidate).map_err(error)?);
             let result = preflight(&all, &target, port, state, reserved)?;
             return Ok((if result.passed { 0 } else { 2 }, serde_json::json!(result)));
         }
@@ -509,7 +505,7 @@ pub(crate) fn dispatch_result(
         } => {
             let scope = scope_of(controller, target.as_deref())?;
             controller::lifecycle::checked(&scope, expected_generation).map_err(error)?;
-            controller.session(&scope).stop().map_err(error)?;
+            controller.session(&scope).lock().stop().map_err(error)?;
             let status = controller.session_status(&scope).map_err(error)?;
             with_unproven_left(controller, &scope, status)
         }
@@ -549,7 +545,7 @@ pub(crate) fn dispatch_result(
 /// Starts a managed (`profile`) or scoped (`origins`) takeover. A failed
 /// preflight is returned with exit code 2, as the CLI reports it.
 fn start(
-    controller: &mut controller::Controller,
+    controller: &controller::Controller,
     target: &str,
     port: Option<NonZeroU16>,
     origins: Vec<SocketAddrV4>,
@@ -568,7 +564,12 @@ fn start(
             "Explicitly stop this target's takeover before starting it again",
         ));
     }
-    docker_limit(controller, find(&all, target)?)?;
+    let distro = find(&all, target)?;
+    if let Some(other) = controller.other_with_containers(&distro.id, false)
+        && runs_docker(distro)?
+    {
+        return Err(docker_conflict(&other, &distro.name));
+    }
     let port = match (port, profile.as_deref()) {
         (Some(port), _) => port,
         (None, Some(path)) if managed::is_store(path) => {
@@ -640,13 +641,30 @@ fn start(
         resolver,
     )
     .map_err(error)?;
+    // Timezone sync may have restarted the distro. Serialize only Docker
+    // activations, checking again with the reservation held until commit.
+    let _docker = if runs_docker(result.target.distribution)? {
+        let guard = controller
+            .docker_start
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(other) = controller.other_with_containers(&distro_id, true) {
+            return Err(docker_conflict(&other, &result.target.distribution.name));
+        }
+        Some(guard)
+    } else {
+        None
+    };
     controller
         .start(plan, runtime, expected_generation)
         .map_err(error)?;
     // The exit the timezone lookup saw is shown until an explicit check
     // replaces it, so the takeover does not start with an empty exit.
     if let Some((ip, country)) = start_exit {
-        controller.session(&scope).note_start_exit(ip, &country);
+        controller
+            .session(&scope)
+            .lock()
+            .note_start_exit(ip, &country);
     }
     Ok((
         0,
@@ -667,7 +685,7 @@ fn with_timezone(mut response: serde_json::Value, timezone: Option<String>) -> s
 
 pub(crate) fn dispatch(
     request: Command,
-    controller: &mut controller::Controller,
+    controller: &controller::Controller,
 ) -> Result<u8, Failure> {
     let (rc, response) = dispatch_result(request, controller)?;
     emit(&response)?;
@@ -677,25 +695,22 @@ pub(crate) fn dispatch(
 /// At most one environment taken over at a time runs Docker (decision 40):
 /// two would share the `docker0` bridge name and its address range in the
 /// one network stack. Refused before anything changes in the target.
-fn docker_limit(controller: &controller::Controller, distro: &host::Distro) -> Result<(), Failure> {
-    let Some(other) = controller.other_with_containers(&distro.id) else {
-        return Ok(());
-    };
+fn runs_docker(distro: &host::Distro) -> Result<bool, Failure> {
     let active = host::guest_script(
         distro,
         "systemctl is-active --quiet docker.service && echo active || echo inactive",
     )
     .map_err(|e| Failure::new("probe_failed", format!("{}: {e}", distro.name)))?;
-    if active.trim() == "active" {
-        return Err(Failure::new(
-            "docker_in_two_takeovers",
-            format!(
-                "{other} is taken over and runs Docker; stop Docker in {} or that takeover first",
-                distro.name
-            ),
-        ));
-    }
-    Ok(())
+    Ok(active.trim() == "active")
+}
+
+fn docker_conflict(other: &str, name: &str) -> Failure {
+    Failure::new(
+        "docker_in_two_takeovers",
+        format!(
+            "{other} is taken over and runs Docker; stop Docker in {name} or that takeover first"
+        ),
+    )
 }
 
 /// Whether a live or recorded takeover names this environment. Reads only
@@ -708,7 +723,10 @@ pub(crate) fn owned_by(distro_id: &str) -> Result<bool, String> {
 /// The record scope of a command's target: a registered distribution by
 /// name or GUID, a GUID alone (an unregistered one, for abandon), or with
 /// none named the only environment taken over.
-fn scope_of(controller: &controller::Controller, target: Option<&str>) -> Result<String, Failure> {
+pub(crate) fn scope_of(
+    controller: &controller::Controller,
+    target: Option<&str>,
+) -> Result<String, Failure> {
     let error = |e: String| Failure::new("controller_error", e);
     let Some(target) = target else {
         return controller.resolve(None).map_err(error);
@@ -813,11 +831,11 @@ fn chain_probe(
 /// left in the target because they could not be proven its own
 /// (decision 20); omitted when there were none.
 fn with_unproven_left(
-    controller: &mut controller::Controller,
+    controller: &controller::Controller,
     scope: &str,
     mut status: serde_json::Value,
 ) -> serde_json::Value {
-    let left = controller.session(scope).take_unproven_left();
+    let left = controller.session(scope).lock().take_unproven_left();
     if left > 0 {
         status["unproven_mappings_left"] = left.into();
     }

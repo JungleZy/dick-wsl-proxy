@@ -12,6 +12,7 @@ pub(crate) mod journal;
 pub(crate) mod lifecycle;
 mod sessions;
 pub use sessions::Controller;
+pub(crate) use sessions::{SessionHandle, Sessions};
 
 /// One environment's takeover: its scope, the live ingress and plan, and
 /// what the periodic check found.
@@ -289,10 +290,9 @@ fn unix_seconds() -> Option<u64> {
         .map(|elapsed| elapsed.as_secs())
 }
 
-/// One protection check, started under the controller lock by
+/// One protection check, started under the session lock by
 /// [`Session::watch_round`] so that its slow part can run without it.
 pub(crate) struct WatchRound {
-    scope: String,
     plan: Plan,
     generation: u64,
     /// The loss is already recorded and leaves the target direct: this round
@@ -314,6 +314,27 @@ enum Finding {
     BlockDue,
 }
 
+impl Watch {
+    /// A confirmed loss is a completed observation. Do not carry an earlier
+    /// transient failure into every later round that maintains the block.
+    fn record_attempt(&mut self, finding: &Finding) {
+        if !matches!(finding, Finding::RegistryUnreadable(_)) {
+            self.checked_unix_seconds = unix_seconds();
+        }
+        self.last_error = match finding {
+            Finding::RegistryUnreadable(error) => Some(format!("registry_read_failed:{error}")),
+            Finding::RunningListFailed(error) => Some(format!("running_list_failed:{error}")),
+            Finding::Inspected(Observed::Unverified(error), _) => Some(error.clone()),
+            _ => None,
+        };
+        self.consecutive_failures = if self.last_error.is_some() {
+            self.consecutive_failures.saturating_add(1)
+        } else {
+            0
+        };
+    }
+}
+
 /// The target's Docker networks after a round, and what changed (decision 24).
 struct NetworkUpdate {
     current: Vec<String>,
@@ -327,16 +348,12 @@ struct NetworkUpdate {
 pub(crate) struct WatchOutcome {
     pub(crate) lost: Option<String>,
     pub(crate) note: Option<(&'static str, String)>,
-    /// Block this plan's target now, still under the controller lock that
+    /// Block this plan's target now, still under the session lock that
     /// rechecked the takeover, then report through [`Session::record_block`].
     pub(crate) block: Option<Plan>,
 }
 
 impl WatchRound {
-    pub(crate) fn scope(&self) -> &str {
-        &self.scope
-    }
-
     pub(crate) fn target(&self) -> &str {
         &self.plan.target.name
     }
@@ -382,11 +399,10 @@ impl WatchRound {
         }
     }
 
-    /// The slow, read-only part of a check: the registry, `wsl --list
+    /// The slow part of a check: the registry, `wsl --list
     /// --running` and a guest inspect, together up to about 40 seconds. It
-    /// holds no controller lock, so a stop never waits behind it. Never mutates
-    /// the guest, and skips a target that WSL does not list as running (no
-    /// traffic can leave it), so the check does not wake a stopped distribution.
+    /// holds no session lock, so a stop never waits behind it. Skip a target
+    /// that WSL does not list as running to avoid waking it.
     pub(crate) fn observe(&self) -> WatchFinding {
         // Registration first: a renamed or unregistered target is no longer
         // listed under the name this takeover recorded.
@@ -418,9 +434,22 @@ impl WatchRound {
 }
 
 impl Session {
-    /// Starts one protection check of the forwarding target, or returns `None`
-    /// when there is nothing to check: no verified takeover, protection already
-    /// lost, or an operation in flight.
+    /// An exit is a hint only: loss still requires a fresh inspection.
+    pub(crate) fn needs_early_check(&self) -> bool {
+        match &self.live {
+            Some((_, ingress)) if self.readiness.as_ref().is_some_and(Result::is_ok) => {
+                self.watch.target_running == Some(false)
+                    || self.watch.consecutive_failures > 0
+                    || matches!(self.watch.block, Some(BlockState::Failed(_)))
+                    || (!self.watch.lost.as_deref().is_some_and(blockable)
+                        && ingress.helper_exited())
+            }
+            None => matches!(self.watch.block, Some(BlockState::Failed(_))),
+            _ => false,
+        }
+    }
+
+    /// Starts one protection check unless unverified or an operation is in flight.
     pub(crate) fn watch_round(&mut self) -> Option<WatchRound> {
         let plan = match &self.live {
             Some((plan, _)) if self.readiness.as_ref().is_some_and(Result::is_ok) => plan.clone(),
@@ -440,7 +469,6 @@ impl Session {
             .ok()
             .filter(|record| record.pending.is_none())?;
         Some(WatchRound {
-            scope: self.scope.clone(),
             plan,
             generation: record.generation,
             block,
@@ -563,6 +591,7 @@ impl Session {
             return None;
         }
         let finding = finding.0;
+        self.watch.record_attempt(&finding);
         if round.block {
             match finding {
                 Finding::BlockDue => {
@@ -578,24 +607,14 @@ impl Session {
             }
             return None;
         }
-        if !matches!(finding, Finding::RegistryUnreadable(_)) {
-            self.watch.checked_unix_seconds = unix_seconds();
-        }
         match finding {
-            Finding::RegistryUnreadable(error) => {
-                self.unverified(format!("registry_read_failed:{error}"))
-            }
+            Finding::RegistryUnreadable(_) | Finding::RunningListFailed(_) => None,
             Finding::Unregistered => self.lose(
                 "protection_lost: target_unregistered: the target distribution is no longer registered"
                     .into(),
             ),
-            Finding::RunningListFailed(error) => {
-                self.unverified(format!("running_list_failed:{error}"))
-            }
             Finding::NotRunning => {
                 self.watch.target_running = Some(false);
-                self.watch.consecutive_failures = 0;
-                self.watch.last_error = None;
                 None
             }
             // Only blocking rounds, handled above, report this.
@@ -606,11 +625,7 @@ impl Session {
                     *note = self.record_networks(update);
                 }
                 match observed {
-                    Observed::Protected => {
-                        self.watch.consecutive_failures = 0;
-                        self.watch.last_error = None;
-                        None
-                    }
+                    Observed::Protected | Observed::Unverified(_) => None,
                     // Already lost, its rules still standing: only a loss
                     // that leaves the target direct changes anything now.
                     Observed::Lost(reason) if self.watch.lost.is_some() && !blockable(&reason) => {
@@ -625,7 +640,6 @@ impl Session {
                         }
                         reason
                     }
-                    Observed::Unverified(error) => self.unverified(error),
                 }
             }
         }
@@ -667,12 +681,6 @@ impl Session {
     fn lose(&mut self, reason: String) -> Option<String> {
         self.watch.lost = Some(reason.clone());
         Some(reason)
-    }
-
-    fn unverified(&mut self, error: String) -> Option<String> {
-        self.watch.consecutive_failures = self.watch.consecutive_failures.saturating_add(1);
-        self.watch.last_error = Some(error);
-        None
     }
 
     fn watch_lost(&self, plan: &Plan) -> Option<String> {
@@ -954,6 +962,26 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_errors_stop_triggering_retries_after_a_confirmed_loss() {
+        let mut watch = Watch::default();
+        watch.record_attempt(&Finding::RunningListFailed("busy".into()));
+        watch.record_attempt(&Finding::Inspected(
+            Observed::Unverified("timeout".into()),
+            None,
+        ));
+        assert_eq!(watch.consecutive_failures, 2);
+        assert_eq!(watch.last_error.as_deref(), Some("timeout"));
+        watch.record_attempt(&Finding::Inspected(Observed::Lost(RESTARTED.into()), None));
+        assert_eq!(watch.consecutive_failures, 0);
+        assert_eq!(watch.last_error, None);
+        watch.record_attempt(&Finding::RegistryUnreadable("busy".into()));
+        assert_eq!(watch.consecutive_failures, 1);
+        watch.record_attempt(&Finding::BlockDue);
+        assert_eq!(watch.consecutive_failures, 0);
+        assert_eq!(watch.last_error, None);
+    }
 
     #[test]
     fn network_changes_are_logged_and_a_read_failure_only_once() {

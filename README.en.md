@@ -77,7 +77,7 @@ It is not a general-purpose VPN: it handles the WSL2 distributions you choose, a
 
 UDP never goes direct on purpose: a web page could use an allowlisted STUN server through WebRTC to learn the real Windows exit IP.
 
-**Docker containers**: only the target's Docker bridge networks are covered, and a network created during a takeover is covered within about 30 seconds. The target can still reach its own containers, and published ports stay reachable from Windows through `localhost`; a new network works only once it is covered, e.g. in the first seconds after `docker compose up`. Containers of other runtimes such as Podman are not proxied, and other distributions' containers are left alone. If the target's Docker is running but its networks cannot be read when a takeover starts (for example its API never answers), the start fails and the takeover needs recovery: the target's own traffic is blocked, but **the target's containers are not stopped and may connect directly** until you stop the takeover.
+**Docker containers**: only the target's Docker bridge networks are covered, and a new network is covered after the next successful check and sync. Checks normally run about every 30 seconds. The target can still reach its own containers, and published ports stay reachable from Windows through `localhost`; a new network works only once it is covered, e.g. in the first seconds after `docker compose up`. Containers of other runtimes such as Podman are not proxied, and other distributions' containers are left alone. If the target's Docker is running but its networks cannot be read when a takeover starts (for example its API never answers), the start fails and the takeover needs recovery: the target's own traffic is blocked, but **the target's containers are not stopped and may connect directly** until you stop the takeover.
 
 ### How names are resolved
 
@@ -121,7 +121,9 @@ The residential server, username and password are kept in `desktop.sqlite` next 
 **7. Process exit does not mean the network is restored.**
 Closing the window, killing a process or a controller crash does not restore direct routing; the rules keep blocking. You must stop explicitly; see [Stopping and recovery](#stopping-and-recovery).
 
-The exception is a restart of the target or of WSL: after the target restarts on its own, shuts down when idle, or after `wsl --shutdown`, this takeover's rules no longer apply and the target's new connections go direct. The check that runs about every 30 seconds then puts drop-only rules in the target (every new connection its own processes start, except to loopback, is dropped), and the environment is marked as needing recovery; click **Restore** to go direct. The block also drops what the target's Docker networks seen during the takeover forward; a network never seen during the takeover is not covered. Until that check, up to about 30 seconds, connections go direct. Without a running backend, the process holding the ingress ports does the same; once you reconnect, the backend does it.
+A distribution can lose its rules when it restarts, including after an idle shutdown or `wsl --shutdown`. **New connections may go direct until the block takes effect.** The backend checks each environment independently about every 30 seconds. It checks sooner if the lookup process exits, the target stops running or a check fails. The check and rule installation can take time, so there is no fixed upper bound on this interval.
+
+When the backend confirms a restart or missing rules, it marks the environment as needing recovery and tries to block new outbound connections except loopback. It also blocks traffic forwarded by Docker bridges recorded during the takeover. Unseen bridges remain outside this block. If the target is stopped, the backend waits for it to run again. While the backend is down, the process holding the ingress ports performs periodic checks. Click **Restore** to restore direct routing.
 
 **8. Isolation has been measured on one kernel only.**
 "Other distributions are unaffected" was measured only on WSL kernel 6.18.58.1. A target whose kernel is older or cannot be read is refused by the preflight until WSL is updated. Whether an update gets past this floor has not been tested.
@@ -389,7 +391,7 @@ Prepare a policy JSON file (fields under [Policy reference](#policy-reference)),
 | `session` | Session mode: read JSON commands line by line, stop the takeover when stdin closes |
 | `rpc` | Read one JSON request from stdin and hand it to the running desktop backend |
 
-In `status`, each session's `phase` takes four values: `idle`, `forwarding_managed` (takeover running), `forwarding_scoped` (diagnostic mode) and `recovery_required`. See [M2](docs/plans/m2/README.md) and [M3](docs/plans/m3/README.md) for details.
+In `status`, each session's `phase` is normally `idle`, `forwarding_managed` (takeover running), `forwarding_scoped` (diagnostic mode) or `recovery_required`. When the desktop backend reports `operation_in_progress: true`, the session may show its last confirmed snapshot or a temporary `busy` phase if idle status cannot be confirmed. Read the state and operation generation again after the operation finishes. See [M2](docs/plans/m2/README.md) and [M3](docs/plans/m3/README.md) for details.
 
 ## Policy reference
 

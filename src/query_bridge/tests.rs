@@ -235,3 +235,100 @@ fn restart_count_is_shared_by_watch_clones_but_local_to_one_helper() {
     assert_eq!(observer.restarts(), 2);
     assert_eq!(udp.restarts(), 0);
 }
+
+#[cfg(windows)]
+#[test]
+fn child_loss_reopens_only_for_a_fresh_query() {
+    use std::io::{BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const ROLE: &str = "WSL_PROXY_TEST_QUERY_CHILD";
+    const MARK: &str = "query fixture starting";
+    // The child is another copy of this one test. Only the libtest banner is
+    // consumed here. All JSON, EOF, cleanup and retry logic uses the real pipe.
+    if let Ok(role) = std::env::var(ROLE) {
+        println!("\n{MARK}");
+        let mut lines = std::io::stdin().lock().lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "init");
+        println!("{}", serde_json::json!({"kind":"ready"}));
+        std::io::stdout().flush().unwrap();
+        if role == "idle" {
+            return;
+        }
+        for line in lines {
+            let request: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if role == "crash" {
+                std::process::exit(3);
+            }
+            let reply = serde_json::json!({"kind":"origins","id":request["id"],
+                "origins":vec![Some("172.28.80.1:43772");request["lookups"].as_array().unwrap().len()],
+                "kernel_read_us":1, "decode_lookup_us":0});
+            println!("{reply}");
+            std::io::stdout().flush().unwrap();
+        }
+        return;
+    }
+
+    let open = |role, watch: &HelperWatch| {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "query_bridge::tests::child_loss_reopens_only_for_a_fresh_query",
+                "--nocapture",
+            ])
+            .env(ROLE, role)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap() == MARK));
+        windows::Transport::from_child(child, b"init\n".to_vec(), watch)
+    };
+    let watch = HelperWatch::default();
+    let plan = fixture_plan();
+    let query = || {
+        LookupBatch::One([Lookup {
+            protocol: "tcp",
+            peer: std::net::SocketAddrV4::new(plan.guest, 33333).into(),
+        }])
+    };
+    let mut bridge = QueryBridge {
+        watch: watch.clone(),
+        plan: plan.clone(),
+        transport: Some(open("idle", &watch).unwrap()),
+        reopen_after: None,
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while !watch.exited() {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert!(!bridge.keepalive().unwrap());
+    assert!(watch.process.lock().unwrap().upgrade().is_none());
+    assert_eq!(watch.restarts(), 0);
+    let failed = bridge
+        .query_batch_with(query(), |_, w| open("crash", w))
+        .unwrap_err();
+    assert!(failed.starts_with("query_transport_"), "{failed}");
+    assert_eq!(watch.restarts(), 1);
+    assert!(watch.exited());
+    assert!(bridge.transport.is_none());
+    assert_eq!(
+        bridge
+            .query_batch_with(query(), |_, _| panic!("replayed during cooldown"))
+            .unwrap_err(),
+        "query_transport_reopen_cooldown"
+    );
+    bridge.reopen_after = Some(Instant::now());
+    let resumed = bridge
+        .query_batch_with(query(), |_, w| open("answer", w))
+        .unwrap();
+    assert_eq!(resumed.origins, [Some(plan.origins[0].into())]);
+    assert_eq!(watch.restarts(), 2);
+    assert!(bridge.keepalive().unwrap());
+    assert!(!watch.exited());
+    bridge.close().unwrap();
+    assert!(watch.process.lock().unwrap().upgrade().is_none());
+}

@@ -1,19 +1,104 @@
-//! One backend, several takeovers (decision 40): a `Session` per environment,
-//! found by its record scope. Requests are serialized by the controller lock
-//! and the single pipe, so one environment's start or stop never runs at the
-//! same time as another's.
+//! Session state and command serialization are local to a distribution's
+//! GUID. The registry lock only protects handle lookup and insertion.
 
-use super::{RecoveryRound, Session, WatchFinding, WatchOutcome, WatchRound};
+use super::Session;
 use crate::managed::Runtime;
 use crate::{kernel, plan::Plan, transition};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::SocketAddrV4;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 
 #[derive(Default)]
 pub struct Controller {
-    sessions: BTreeMap<String, Session>,
+    pub(crate) sessions: Sessions,
+    pub(crate) commands: RwLock<()>,
+    pub(crate) docker_start: Mutex<()>,
+}
+
+/// Never wait for a session while holding the registry mutex.
+#[derive(Clone, Default)]
+pub(crate) struct Sessions(Arc<Mutex<BTreeMap<String, SessionHandle>>>);
+
+#[derive(Clone)]
+pub(crate) struct SessionHandle {
+    state: Arc<Mutex<Session>>,
+    pub(crate) command: Arc<Mutex<()>>,
+    previous: Arc<Mutex<Option<Value>>>,
+}
+
+impl SessionHandle {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Session> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, Session>> {
+        match self.state.try_lock() {
+            Ok(session) => Some(session),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        }
+    }
+    fn report(&self, scope: &str, session: &Session) -> Result<Value, String> {
+        let mut status = session.status()?;
+        status["scope"] = json!(scope);
+        *self.previous.lock().unwrap_or_else(|e| e.into_inner()) = Some(status.clone());
+        Ok(status)
+    }
+
+    fn snapshot(&self, scope: &str) -> Result<Value, String> {
+        if let Some(session) = self.try_lock() {
+            let mut view = self.report(scope, &session)?;
+            // The command can outlive the state change, e.g. wsl --terminate
+            // after restoring direct networking. Never wait in reverse order.
+            if matches!(self.command.try_lock(), Err(TryLockError::WouldBlock)) {
+                view["operation_in_progress"] = true.into();
+            }
+            return Ok(view);
+        }
+        // Never inspect a half-written transition or report a busy scope as
+        // idle. Clients keep the last confirmed generation until completion.
+        let previous = self.previous.lock().unwrap_or_else(|e| e.into_inner());
+        let mut view = previous.clone().unwrap_or_else(|| {
+            json!({
+                "scope":scope, "phase":"busy", "operation_generation":0
+            })
+        });
+        view["operation_in_progress"] = true.into();
+        if view["phase"] == "idle" {
+            view["phase"] = "busy".into();
+        }
+        Ok(view)
+    }
+}
+
+impl Sessions {
+    pub(crate) fn snapshot(&self) -> BTreeMap<String, SessionHandle> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn session(&self, scope: &str) -> SessionHandle {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(scope.to_owned())
+            .or_insert_with(|| SessionHandle {
+                state: Arc::new(Mutex::new(Session::new(scope))),
+                command: Arc::default(),
+                previous: Arc::default(),
+            })
+            .clone()
+    }
+
+    fn live(&self, scope: &str) -> bool {
+        let handle = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(scope)
+            .cloned();
+        handle.is_some_and(|h| h.lock().live.is_some())
+    }
 }
 
 impl Session {
@@ -27,16 +112,14 @@ impl Session {
 
 impl Controller {
     /// The session of `scope`, created empty on first use.
-    pub(crate) fn session(&mut self, scope: &str) -> &mut Session {
-        self.sessions
-            .entry(scope.to_owned())
-            .or_insert_with(|| Session::new(scope))
+    pub(crate) fn session(&self, scope: &str) -> SessionHandle {
+        self.sessions.session(scope)
     }
 
     /// Every scope with a session in memory or records on disk.
     fn scopes(&self) -> Result<Vec<String>, String> {
         let mut scopes = transition::scopes()?;
-        for scope in self.sessions.keys() {
+        for scope in self.sessions.snapshot().keys() {
             if !scopes.contains(scope) {
                 scopes.push(scope.clone());
             }
@@ -46,35 +129,31 @@ impl Controller {
     }
 
     /// `{"sessions": [...]}`: each environment's status as one takeover used
-    /// to report it, plus its `scope`. Environments that never had a
-    /// takeover are absent: their generation is 0 and they are idle.
+    /// to report it, plus its `scope`. An absent scope is idle at generation
+    /// zero. A busy scope can carry the last confirmed snapshot.
     pub fn status(&self) -> Result<Value, String> {
         let mut sessions = Vec::new();
         for scope in self.scopes()? {
-            sessions.push(self.session_status(&scope)?);
+            sessions.push(self.session(&scope).snapshot(&scope)?);
         }
         Ok(json!({ "sessions": sessions }))
     }
 
     /// One environment's status, with its `scope`.
     pub fn session_status(&self, scope: &str) -> Result<Value, String> {
-        let blank;
-        let session = match self.sessions.get(scope) {
-            Some(session) => session,
-            None => {
-                blank = Session::new(scope);
-                &blank
-            }
-        };
-        let mut status = session.status()?;
-        status["scope"] = json!(scope);
-        Ok(status)
+        let handle = self.session(scope);
+        handle.report(scope, &handle.lock())
     }
 
     /// Whether any environment is not idle: a takeover live, recorded, or in
     /// the middle of an operation.
     pub fn any_owned(&self) -> Result<bool, String> {
-        if self.sessions.values().any(|session| session.live.is_some()) {
+        if self
+            .sessions
+            .snapshot()
+            .values()
+            .any(|session| session.lock().live.is_some())
+        {
             return Ok(true);
         }
         for scope in transition::scopes()? {
@@ -90,43 +169,35 @@ impl Controller {
     /// Whether the environment `distro_id` is not idle.
     pub fn owned(&self, distro_id: &str) -> Result<bool, String> {
         let scope = transition::scope(distro_id)?;
-        Ok(self
-            .sessions
-            .get(&scope)
-            .is_some_and(|session| session.live.is_some())
+        Ok(self.sessions.live(&scope)
             || super::journal::load(&scope)?.is_some()
             || transition::load(&scope)?.pending.is_some())
     }
 
     pub fn start(
-        &mut self,
+        &self,
         p: Plan,
         runtime: Option<Arc<Runtime>>,
         expected: Option<u64>,
     ) -> Result<(), String> {
         let scope = transition::scope(&p.target.id)?;
-        self.session(&scope).start(p, runtime, expected)
+        self.session(&scope).lock().start(p, runtime, expected)
     }
 
-    /// The ingress each live takeover holds: a preflight of another
-    /// environment must not test-bind over them.
-    pub fn live_ingresses(&self) -> Vec<(String, SocketAddrV4)> {
-        self.sessions
-            .values()
-            .filter_map(|session| {
-                session
-                    .live
-                    .as_ref()
-                    .map(|(plan, _)| (plan.target.id.clone(), plan.ingress))
-            })
-            .collect()
+    pub fn live_ingress(&self, scope: &str) -> Option<SocketAddrV4> {
+        self.session(scope)
+            .lock()
+            .live
+            .as_ref()
+            .map(|(plan, _)| plan.ingress)
     }
 
     /// The scopes of the takeovers this process runs.
     pub fn live_scopes(&self) -> Vec<String> {
         self.sessions
+            .snapshot()
             .iter()
-            .filter(|(_, session)| session.live.is_some())
+            .filter(|(_, session)| session.lock().live.is_some())
             .map(|(scope, _)| scope.clone())
             .collect()
     }
@@ -135,10 +206,7 @@ impl Controller {
     pub fn owned_scopes(&self) -> Result<Vec<String>, String> {
         let mut owned = Vec::new();
         for scope in self.scopes()? {
-            if self
-                .sessions
-                .get(&scope)
-                .is_some_and(|session| session.live.is_some())
+            if self.sessions.live(&scope)
                 || super::journal::load(&scope)?.is_some()
                 || transition::load(&scope)?.pending.is_some()
             {
@@ -158,67 +226,14 @@ impl Controller {
         }
     }
 
-    /// Starts one protection check per verified takeover.
-    pub(crate) fn watch_rounds(&mut self) -> Vec<WatchRound> {
-        self.sessions
-            .values_mut()
-            .filter_map(Session::watch_round)
-            .collect()
-    }
-
-    pub(crate) fn finish_watch(
-        &mut self,
-        round: WatchRound,
-        finding: WatchFinding,
-    ) -> WatchOutcome {
-        let scope = round.scope().to_owned();
-        self.session(&scope).finish_watch(round, finding)
-    }
-
-    /// One recovery round per environment this controller only knows from
-    /// its journal.
-    pub(crate) fn recovery_rounds(&self) -> Vec<RecoveryRound> {
-        RecoveryRound::all_recorded()
-            .into_iter()
-            .filter(|round| {
-                !self
-                    .sessions
-                    .get(round.scope())
-                    .is_some_and(|session| session.live.is_some())
-            })
-            .collect()
-    }
-
-    pub(crate) fn finish_recovery(
-        &mut self,
-        round: RecoveryRound,
-    ) -> Option<(&'static str, String)> {
-        let scope = round.scope().to_owned();
-        self.session(&scope).finish_recovery(round)
-    }
-
-    pub(crate) fn record_block(
-        &mut self,
-        scope: &str,
-        result: Result<kernel::Blocked, String>,
-    ) -> Option<(&'static str, String)> {
-        self.session(scope).record_block(result)
-    }
-
-    pub(crate) fn block_bridges(&self, scope: &str, plan: &Plan) -> Vec<String> {
-        self.sessions
-            .get(scope)
-            .map(|session| session.block_bridges(plan))
-            .unwrap_or_default()
-    }
-
     /// The live takeovers other than `scope`'s, for clean-up from their
     /// distribution (decision 41).
     pub(crate) fn other_live(&self, scope: &str) -> Vec<Plan> {
         self.sessions
+            .snapshot()
             .iter()
             .filter(|(key, _)| key.as_str() != scope)
-            .filter_map(|(_, session)| session.live.as_ref().map(|(plan, _)| plan.clone()))
+            .filter_map(|(_, session)| session.lock().live.as_ref().map(|(plan, _)| plan.clone()))
             .collect()
     }
 
@@ -226,9 +241,12 @@ impl Controller {
     /// then deletes its private tables from another environment that is
     /// still taken over (decision 41). With none, the tables stay until the
     /// next `wsl --shutdown`, which then cuts no other takeover.
-    pub fn abandon(&mut self, scope: &str, expected: Option<u64>) -> Result<Value, String> {
-        let cookie = self.session(scope).recorded_cookie()?;
-        let mut result = self.session(scope).abandon(expected)?;
+    pub fn abandon(&self, scope: &str, expected: Option<u64>) -> Result<Value, String> {
+        let (cookie, mut result) = {
+            let handle = self.session(scope);
+            let mut session = handle.lock();
+            (session.recorded_cookie()?, session.abandon(expected)?)
+        };
         let others = self.other_live(scope);
         let Some(cookie) = cookie else {
             return Ok(result);
@@ -253,12 +271,19 @@ impl Controller {
 
     /// The name of another live takeover that covers Docker networks, if any
     /// (decision 40: at most one environment taken over runs Docker).
-    pub fn other_with_containers(&self, distro_id: &str) -> Option<String> {
+    pub fn other_with_containers(&self, distro_id: &str, wait: bool) -> Option<String> {
         let scope = transition::scope(distro_id).ok()?;
         self.sessions
+            .snapshot()
             .iter()
             .filter(|(key, _)| key.as_str() != scope)
-            .find_map(|(_, session)| session.container_target())
+            .find_map(|(_, session)| {
+                if wait {
+                    session.lock().container_target()
+                } else {
+                    session.try_lock()?.container_target()
+                }
+            })
     }
 
     /// The scope a request names by `distro_id`, or the only taken-over one.
@@ -267,5 +292,36 @@ impl Controller {
             Some(id) => transition::scope(id),
             None => self.sole_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_of_a_busy_session_does_not_read_an_uncommitted_journal() {
+        let controller = Controller::default();
+        let handle = controller.session("fixture");
+        let _held = handle.lock();
+        let first = handle.snapshot("fixture").unwrap();
+        assert_eq!(first["phase"], "busy");
+        assert_eq!(first["operation_in_progress"], true);
+        *handle.previous.lock().unwrap() = Some(json!({
+            "scope":"fixture", "phase":"forwarding_managed", "operation_generation":42
+        }));
+        let last = handle.snapshot("fixture").unwrap();
+        assert_eq!(last["operation_generation"], 42);
+        assert_eq!(last["operation_in_progress"], true);
+        assert!(
+            handle
+                .previous
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get("operation_in_progress")
+                .is_none()
+        );
     }
 }

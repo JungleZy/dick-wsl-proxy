@@ -477,6 +477,11 @@ pub(crate) fn record_runtime_snapshot(path: &Path, status: &Value) -> Result<(),
 }
 
 fn record_session_snapshot(path: &Path, status: &Value) -> Result<(), String> {
+    // A poll can carry a cached generation while its command is running.
+    // Only a confirmed transition belongs in the persistent runtime log.
+    if status["operation_in_progress"] == true {
+        return Ok(());
+    }
     let scope = status["scope"].as_str().unwrap_or_default().to_owned();
     let snapshot = runtime_snapshot(status);
     let key = state_key(&snapshot);
@@ -1400,6 +1405,8 @@ mod tests {
             "forwarding": {"traffic": {"tx_bytes": 1, "rx_bytes": 2}, "counters": {"direct_tcp": 1}}
         });
         record_runtime_snapshot(&path, &status).unwrap();
+        let in_progress = serde_json::json!({"phase":"busy","operation_in_progress":true});
+        record_runtime_snapshot(&path, &in_progress).unwrap();
         let mut changed_metrics = status.clone();
         changed_metrics["forwarding"]["traffic"]["tx_bytes"] = 9.into();
         record_runtime_snapshot(&path, &changed_metrics).unwrap();

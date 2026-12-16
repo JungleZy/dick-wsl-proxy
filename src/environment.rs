@@ -214,7 +214,7 @@ fn reject_existing_path(path: &Path, field: &str) -> Result<(), String> {
     }
 }
 
-fn locate(key: &str) -> Result<Distro, String> {
+pub(crate) fn locate(key: &str) -> Result<Distro, String> {
     let all = host::distributions()?;
     let mut matches = all.into_iter().filter(|distro| {
         distro.name.eq_ignore_ascii_case(key) || distro.id.eq_ignore_ascii_case(key)

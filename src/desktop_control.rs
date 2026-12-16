@@ -54,12 +54,11 @@ fn blocked_by_environment_job(command: &str, request: &Value, job: &EnvironmentJ
     let target = job.target.as_str();
     // Listing or starting apps runs `wsl.exe` in the distribution: not while
     // that one is being changed, nor while `wsl --update` restarts WSL.
-    let in_distribution = matches!(
-        command,
-        "environment_view" | "environment_apps" | "environment_launch" | "environment_app_command"
-    );
-    if in_distribution
-        && (job.command == "wsl_platform_update" || request["name"].as_str() == Some(target))
+    if IN_DISTRIBUTION.contains(&command)
+        && (job.command == "wsl_platform_update"
+            || request["name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(target)))
     {
         return true;
     }
@@ -679,7 +678,7 @@ fn command_log(command: &str, response: &Value) -> (&'static str, String, String
 }
 
 fn response_status(response: &Value) -> Option<&Value> {
-    if response["phase"].is_string() {
+    if response["phase"].is_string() || response["sessions"].is_array() {
         Some(response)
     } else {
         response.get("controller")
@@ -727,6 +726,44 @@ fn record_runtime_result(command: &str, response: &Value, controller: &controlle
 }
 // Diagnostics are an allowlist, not a recursive 'remove password' filter. No free-form
 // strings, flow addresses, hostnames, distribution names, paths, or credential references.
+fn performance(s: &Value) -> Value {
+    let f = &s["forwarding"];
+    let protocol = |key: &str| {
+        let timings = &f["metadata_latency"][key];
+        let lane = &f["metadata_lanes"][key];
+        let chain = &f["chain_setup"][key];
+        json!({
+            "lookup_p95_upper_us":timings["total"]["p95_upper_us"].as_u64(),
+            "queue_p95_upper_us":timings["queue"]["p95_upper_us"].as_u64(),
+            "queue_depth":lane["queue_depth"].as_u64(),
+            "queue_rejections":lane["queue_rejections"].as_u64(),
+            "expired":lane["expired"].as_u64(),
+            "timeouts":timings["timeouts"].as_u64(),
+            "helper_restarts":lane["helper_restarts"].as_u64(),
+            "setup_p95_upper_us":chain["latency"]["p95_upper_us"].as_u64(),
+            "setup_attempts":chain["attempts"].as_u64(),
+            "setup_failures":chain["failures"].as_u64(),
+            "setup_failure_rate":chain["failure_rate"].as_f64(),
+        })
+    };
+    let dns = &s["dns_stats"];
+    json!({"tcp":protocol("tcp"), "udp":protocol("udp"), "dns":{
+        "cache_hit_rate":dns["cache_hit_rate"].as_f64(),
+        "cache_entries":dns["cache_entries"].as_u64(),
+        "cache_limit_entries":dns["cache_limit_entries"].as_u64(),
+        "cache_bytes":dns["cache_bytes"].as_u64(),
+        "cache_limit_bytes":dns["cache_limit_bytes"].as_u64(),
+        "cache_evictions":dns["cache_evictions"].as_u64(),
+        "active_chain":dns["active_chain"].as_u64(),
+        "active_direct":dns["active_direct"].as_u64(),
+        "limit_per_route":dns["limit_per_route"].as_u64(),
+        "slot_timeouts":dns["slot_timeouts"].as_u64(),
+        "direct_skipped":dns["direct_circuit"]["skipped"].as_u64(),
+        "direct_retry_after_ms":dns["direct_circuit"]["retry_after_ms"].as_u64(),
+        "direct_failures":dns["direct_circuit"]["consecutive_failures"].as_u64(),
+    }})
+}
+
 fn sanitized(s: &Value) -> Value {
     let phase = s["phase"]
         .as_str()
@@ -759,7 +796,7 @@ fn sanitized(s: &Value) -> Value {
             counters.insert(k.into(), n.into());
         }
     }
-    json!({"schema":1,"phase":phase,"operation_generation":s["operation_generation"].as_u64(),"dns_managed":s["dns_managed"].as_bool(),"fresh_udp_dns":s["startup_verified"]["fresh_udp_dns"].as_bool(),"fresh_tcp_dns":s["startup_verified"]["fresh_tcp_dns"].as_bool(),"udp_supported":s["startup_verified"]["udp_supported"].as_bool(),"https_status":s["startup_verified"]["https_status"].as_u64(),"tx_bytes":s["forwarding"]["traffic"]["tx_bytes"].as_u64(),"rx_bytes":s["forwarding"]["traffic"]["rx_bytes"].as_u64(),"counters":counters})
+    json!({"schema":1,"phase":phase,"operation_generation":s["operation_generation"].as_u64(),"dns_managed":s["dns_managed"].as_bool(),"fresh_udp_dns":s["startup_verified"]["fresh_udp_dns"].as_bool(),"fresh_tcp_dns":s["startup_verified"]["fresh_tcp_dns"].as_bool(),"udp_supported":s["startup_verified"]["udp_supported"].as_bool(),"https_status":s["startup_verified"]["https_status"].as_u64(),"tx_bytes":s["forwarding"]["traffic"]["tx_bytes"].as_u64(),"rx_bytes":s["forwarding"]["traffic"]["rx_bytes"].as_u64(),"counters":counters, "performance":performance(s)})
 }
 /// One sanitized entry per environment with records (decision 40); the
 /// scope (a registry GUID) is left out like every other identifier.
@@ -791,17 +828,12 @@ fn export(controller: &controller::Controller) -> Result<Value, String> {
 /// How long `wsl --terminate` may take after a stop.
 const TERMINATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Requests that never touch the controller: they look at or start programs
-/// in a distribution, or check a residential proxy, and each can spend up to
-/// a minute in `wsl.exe` or on the network.
-const WITHOUT_CONTROLLER: [&str; 6] = [
+/// These requests can start a distribution. Serialize them with that
+/// distribution's takeover, including the final wsl --terminate on stop.
+const IN_DISTRIBUTION: [&str; 4] = [
     "environment_view",
     "environment_apps",
     "environment_launch",
-    "residential_probe",
-    // 只读配置库里的连接记录：连接页每 2 秒读一次，不该挡住定时核对。
-    "connection_records",
-    // 只读：查一个应用的启动命令，给桌面快捷方式用（决策 52）。
     "environment_app_command",
 ];
 
@@ -866,39 +898,96 @@ fn refuse_during_environment_job(
     Ok(())
 }
 
-/// Serves one desktop request. The controller lock is held only for what
-/// needs it: requests in `WITHOUT_CONTROLLER` run without it, and a stop's
-/// environment shutdown comes after it is released. A slow `wsl.exe` then
-/// never holds up the protection check or crash recovery, which need the
-/// lock. The pipe itself still serves one request at a time.
-pub fn serve(request: Value, controller: &Mutex<controller::Controller>) -> (Value, bool) {
-    if let Some(cmd) = request["command"]
-        .as_str()
-        .filter(|cmd| WITHOUT_CONTROLLER.contains(cmd))
-        .map(str::to_owned)
-    {
-        let mut request = request;
-        let response = refuse_during_environment_job(&cmd, &request)
-            .and_then(|()| without_controller(&cmd, &mut request))
-            .unwrap_or_else(|e| json!({"code":e.code,"message":e.message}));
-        // Only a logged result's context needs the controller, and briefly.
-        if log_command(&cmd) {
-            let guard = controller
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            record_runtime_result(&cmd, &response, &guard);
-        }
-        return (response, false);
+/// Keep read-only status available even while a global operation is waiting.
+/// Targeted operations hold a shared permit and their own command mutex
+/// through all work, including the post-stop distribution shutdown.
+fn coordinated<T>(
+    request: Value,
+    controller: &controller::Controller,
+    execute: impl FnOnce(Value) -> T,
+) -> Result<T, crate::command::Failure> {
+    coordinated_with(request, controller, host::distributions, execute)
+}
+
+fn coordinated_with<T>(
+    mut request: Value,
+    controller: &controller::Controller,
+    registry: impl FnOnce() -> Result<Vec<host::Distro>, String>,
+    execute: impl FnOnce(Value) -> T,
+) -> Result<T, crate::command::Failure> {
+    use crate::command::Failure;
+    let cmd = request["command"].as_str().unwrap_or_default();
+    if matches!(
+        cmd,
+        "status" | "list" | "runtime_logs" | "connection_records" | "environment_job"
+    ) {
+        return Ok(execute(request));
     }
+    let scoped = matches!(
+        cmd,
+        "start" | "stop" | "preflight" | "probe_exit" | "install_nftables" | "prepare_kernel"
+    ) && request["target"].is_string();
+    if !scoped
+        && !IN_DISTRIBUTION.contains(&cmd)
+        && !matches!(cmd, "residential_probe" | "wsl_platform")
+    {
+        // Untargeted operations, shared settings, cross-environment cleanup
+        // and environment-job admission require an exclusive permit.
+        let _global = controller
+            .commands
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        return Ok(execute(request));
+    }
+    let _shared = controller
+        .commands
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let target = if scoped {
+        let target = request["target"].as_str().expect("checked above");
+        if matches!(cmd, "stop" | "probe_exit") {
+            let scope = crate::command::scope_of(controller, Some(target))?;
+            request["target"] = json!(scope);
+            Some(scope)
+        } else {
+            // Pin names to the exact registered GUID before queuing.
+            let all = registry().map_err(|e| Failure::new("enumeration_failed", e))?;
+            let id = &crate::command::find(&all, target)?.id;
+            request["target"] = json!(id);
+            Some(crate::transition::scope(id).map_err(|e| Failure::new("controller_error", e))?)
+        }
+    } else if IN_DISTRIBUTION.contains(&cmd)
+        && let Some(name) = request["name"].as_str()
+    {
+        let distro =
+            environment::locate(name).map_err(|e| Failure::new("desktop_request_failed", e))?;
+        request["name"] = json!(distro.name);
+        Some(
+            crate::transition::scope(&distro.id)
+                .map_err(|e| Failure::new("controller_error", e))?,
+        )
+    } else {
+        None
+    };
+    let handle = target.as_deref().map(|scope| controller.session(scope));
+    let _command = handle
+        .as_ref()
+        .map(|h| h.command.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok(execute(request))
+}
+
+pub fn serve(request: Value, controller: &controller::Controller) -> (Value, bool) {
+    coordinated(request, controller, |request| {
+        execute_request(request, controller)
+    })
+    .unwrap_or_else(|e| (json!({"code":e.code,"message":e.message}), false))
+}
+
+fn execute_request(request: Value, controller: &controller::Controller) -> (Value, bool) {
     let stop_target = (request["command"] == "stop")
         .then(|| request["target"].as_str().map(str::to_owned))
         .flatten();
-    let (mut response, shutdown) = {
-        let mut guard = controller
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        handle(request, &mut guard)
-    };
+    let (mut response, shutdown) = handle(request, controller);
     if let Some(target) = stop_target
         && response["phase"] == "idle"
     {
@@ -928,18 +1017,15 @@ pub fn serve(request: Value, controller: &Mutex<controller::Controller>) -> (Val
 
 /// Stopping a takeover from the desktop also shuts its environment down, so
 /// programs started under the takeover do not carry on with direct
-/// networking. `target` is what the desktop sent: a scope, distribution ID or
-/// name. A distribution that is not running counts as shut down. Returns the
+/// networking. The coordinator has already resolved the request to a scope.
+/// A distribution that is not running counts as shut down. Returns the
 /// distribution's name. A failure does not undo the stop, which has finished.
 fn shut_down_environment(target: &str) -> Result<String, String> {
-    let wanted = crate::transition::scope(target).ok();
+    let wanted = crate::transition::scope(target)?;
     let all = host::distributions()?;
     let distro = all
         .iter()
-        .find(|distro| {
-            (wanted.is_some() && crate::transition::scope(&distro.id).ok() == wanted)
-                || distro.name == target
-        })
+        .find(|distro| crate::transition::scope(&distro.id).as_ref() == Ok(&wanted))
         .ok_or_else(|| format!("environment_not_found:{target}"))?;
     let running = host::running_distributions()?;
     if !running
@@ -983,7 +1069,7 @@ fn fields<T: DeserializeOwned>(
     serde_json::from_value(Value::Object(std::mem::take(object))).map_err(|_| bad())
 }
 
-pub fn handle(mut request: Value, controller: &mut controller::Controller) -> (Value, bool) {
+pub fn handle(mut request: Value, controller: &controller::Controller) -> (Value, bool) {
     let command = request
         .get("command")
         .and_then(Value::as_str)
@@ -1033,7 +1119,11 @@ pub fn handle(mut request: Value, controller: &mut controller::Controller) -> (V
                 )
                 .map_err(bad)?
             }
-            cmd if WITHOUT_CONTROLLER.contains(&cmd) => without_controller(cmd, &mut request)?,
+            cmd if IN_DISTRIBUTION.contains(&cmd)
+                || matches!(cmd, "connection_records" | "residential_probe") =>
+            {
+                without_controller(cmd, &mut request)?
+            }
             // A new distribution touches no takeover: its setup's legacy
             // iptables writes cannot reach the private tables (decision 41).
             "environment_create" => {
@@ -1141,6 +1231,7 @@ pub fn handle(mut request: Value, controller: &mut controller::Controller) -> (V
                     .map_err(bad)?;
                 controller
                     .session(&scope)
+                    .lock()
                     .probe_exit(generation)
                     .map_err(bad)?;
                 controller.session_status(&scope).map_err(bad)?
@@ -1394,10 +1485,184 @@ mod tests {
     }
 
     #[test]
+    fn target_commands_share_only_their_own_scope_and_exclude_global_changes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let controller = controller::Controller::default();
+        let a = "aabbccdd-0000-4000-8000-000000000001";
+        let b = "aabbccdd-0000-4000-8000-000000000002";
+        let first = json!({"command":"stop","target":format!("{{{}}}",a.to_uppercase())});
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let ctl = &controller;
+            let worker = scope.spawn(move || {
+                coordinated(first, ctl, |req| {
+                    assert_eq!(req["target"], a);
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                })
+                .map_err(|e| e.code)
+                .unwrap();
+            });
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(controller.commands.try_write().is_err());
+            assert!(controller.session(a).command.try_lock().is_err());
+            for (cmd, target) in [("probe_exit", b), ("status", a), ("stop", a)] {
+                let done = done.clone();
+                scope.spawn(move || {
+                    coordinated(json!({"command":cmd,"target":target}), ctl, |_| {
+                        done.send(cmd).unwrap()
+                    })
+                    .map_err(|e| e.code)
+                    .unwrap();
+                });
+            }
+            let mut before = [
+                completed.recv_timeout(Duration::from_secs(2)).unwrap(),
+                completed.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ];
+            before.sort();
+            assert_eq!(before, ["probe_exit", "status"]);
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            assert_eq!(
+                completed.recv_timeout(Duration::from_secs(2)).unwrap(),
+                "stop"
+            );
+        });
+        for command in [
+            "shutdown_daemon",
+            "reset_dns_aliases",
+            "profile_save",
+            "abandon",
+            "wsl_platform_update",
+        ] {
+            coordinated(json!({"command": command}), &controller, |_| {
+                assert!(controller.commands.try_read().is_err());
+                assert!(controller.commands.try_write().is_err());
+            })
+            .map_err(|e| e.code)
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn stalled_stop_and_failed_starts_do_not_block_other_environments() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+        let environments: Vec<_> = (0..4)
+            .map(|i| host::Distro {
+                id: format!("{{AABBCCDD-0000-4000-8000-{i:012}}}"),
+                name: format!("Lab-{i}"),
+                base_path: String::new(),
+                version: 2,
+            })
+            .collect();
+        let controller = controller::Controller::default();
+        let active: [AtomicBool; 4] = std::array::from_fn(|_| AtomicBool::new(false));
+        let request = |index: usize, cmd: &str, fail: bool| {
+            let env = &environments[index];
+            let target = if cmd == "start" { &env.name } else { &env.id };
+            coordinated_with(
+                json!({"command":cmd,"target":target}),
+                &controller,
+                || Ok(environments.clone()),
+                |req| {
+                    assert_eq!(
+                        crate::transition::scope(req["target"].as_str().unwrap()),
+                        crate::transition::scope(&env.id)
+                    );
+                    assert!(
+                        !active[index].swap(true, Ordering::SeqCst),
+                        "two commands in one environment"
+                    );
+                    std::thread::yield_now();
+                    active[index].store(false, Ordering::SeqCst);
+                    if fail {
+                        Err("simulated failure")
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .map_err(|e| e.code)
+            .unwrap()
+        };
+        let (entered, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = &environments[0];
+            let ctl = &controller;
+            let stalled = scope.spawn(move || {
+                coordinated(json!({"command":"stop", "target":first.id}), ctl, |_| {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Err::<(), _>("stop failed")
+                })
+                .map_err(|e| e.code)
+                .unwrap()
+            });
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+            let queued = scope.spawn(|| request(0, "start", false));
+            // Two competing callers for each of the three independent GUIDs.
+            for index in [1, 2, 3, 1, 2, 3] {
+                let done = done.clone();
+                let request = &request;
+                scope.spawn(move || {
+                    for _ in 0..32 {
+                        assert!(request(index, "start", true).is_err());
+                        request(index, "start", false).unwrap();
+                        request(index, "probe_exit", false).unwrap();
+                        assert!(request(index, "stop", true).is_err());
+                        request(index, "stop", false).unwrap();
+                    }
+                    done.send(()).unwrap();
+                });
+            }
+            for _ in 0..6 {
+                finished.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            assert!(!queued.is_finished());
+            release.send(()).unwrap();
+            assert_eq!(stalled.join().unwrap(), Err("stop failed"));
+            queued.join().unwrap().unwrap();
+        });
+        assert!(controller.commands.try_write().is_ok());
+        assert_eq!(controller.sessions.snapshot().len(), 4);
+    }
+
+    #[test]
+    fn performance_export_accepts_only_selected_numeric_fields() {
+        let report = sanitized(&json!({
+            "forwarding":{"metadata_lanes":{"tcp":{"queue_depth":7,"helper_restarts":"secret"}},
+                "chain_setup":{"udp":{"failure_rate":0.125,"target":"secret"}}},
+            "dns_stats":{"cache_hit_rate":0.75,"active_direct":"secret","recent":["secret"],
+                "cache_entries":3,"cache_limit_entries":4096,"cache_bytes":1024,"cache_limit_bytes":8388608,"cache_evictions":"secret",
+                "direct_circuit":{"skipped":12,"retry_after_ms":"secret","endpoint":"secret"}}
+        }));
+        assert_eq!(report["performance"]["tcp"]["queue_depth"], 7);
+        assert_eq!(report["performance"]["udp"]["setup_failure_rate"], 0.125);
+        assert_eq!(report["performance"]["dns"]["cache_hit_rate"], 0.75);
+        assert_eq!(report["performance"]["dns"]["cache_bytes"], 1024);
+        assert_eq!(report["performance"]["dns"]["cache_limit_bytes"], 8388608);
+        assert_eq!(report["performance"]["dns"]["cache_entries"], 3);
+        assert!(report["performance"]["dns"]["cache_evictions"].is_null());
+        assert_eq!(report["performance"]["dns"]["direct_skipped"], 12);
+        assert!(report["performance"]["dns"]["direct_retry_after_ms"].is_null());
+        assert!(!report.to_string().contains("secret"));
+    }
+
+    #[test]
     fn looking_inside_an_environment_does_not_wait_for_the_controller() {
-        let controller = std::sync::Arc::new(Mutex::new(controller::Controller::default()));
-        // Something else, such as a start, holds the controller throughout.
-        let held = controller.lock().unwrap();
+        let controller = std::sync::Arc::new(controller::Controller::default());
+        let session = controller.session("other");
+        let held = session.lock();
         let shared = std::sync::Arc::clone(&controller);
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1413,10 +1678,7 @@ mod tests {
         assert!(!shutdown);
         drop(held);
         // `handle` still serves them too, for callers that hold the lock.
-        let (response, _) = handle(
-            json!({"command":"environment_apps"}),
-            &mut controller.lock().unwrap(),
-        );
+        let (response, _) = handle(json!({"command":"environment_apps"}), &controller);
         assert_eq!(response["message"], "invalid_environment_fields");
     }
 
@@ -1470,6 +1732,11 @@ mod tests {
         assert!(!blocked_by_environment_job("status", &request, &edit_dev));
         for command in ["environment_view", "environment_apps", "environment_launch"] {
             assert!(blocked_by_environment_job(command, &request, &edit_dev));
+            assert!(blocked_by_environment_job(
+                command,
+                &json!({"name":"DEV"}),
+                &edit_dev
+            ));
             assert!(!blocked_by_environment_job(command, &request, &edit_other));
             // `wsl --update` restarts WSL, so no distribution is safe to touch.
             assert!(blocked_by_environment_job(command, &request, &wsl_update));

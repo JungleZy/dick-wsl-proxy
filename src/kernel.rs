@@ -101,9 +101,9 @@ pub fn sync_networks(p: &Plan) -> Result<Synced, String> {
 
 /// Drops everything the target's own processes start, except to loopback, in
 /// the target as it runs now, whatever drifted (decision 33). Only for a lost
-/// managed takeover, and only under the controller lock with the takeover
-/// rechecked, so it can never run after the stop that would remove it. A stop
-/// removes these rules with the rest. The target's containers are not covered.
+/// managed takeover. Recheck ownership under the session lock (or, for
+/// the custodian, the user-wide controller lock) and hold it through the
+/// block so this never runs after a stop has removed the rules.
 ///
 /// `bridges` are the target's Docker bridges seen during the takeover; the
 /// guest adds those its per-network rules, an earlier block and the target's

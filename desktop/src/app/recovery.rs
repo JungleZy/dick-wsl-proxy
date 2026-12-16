@@ -123,7 +123,7 @@ fn reason_of(issue: &str, block: Option<&str>) -> Reason {
         Some("target_stopped") => make(
             "目标未运行，再启动后可能直连",
             format!(
-                "{cause}。目标现在没有运行；它再启动后，要等下一轮核对（最长约 30 秒）才会在里面断网，此前新连接可能直连。{then}"
+                "{cause}。目标现在没有运行。再次启动后，后台要等到核对完成才能阻断流量，此前新连接可能直连。{then}"
             ),
         ),
         _ => make(

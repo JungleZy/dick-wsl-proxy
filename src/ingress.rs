@@ -251,6 +251,12 @@ impl Ingress {
         }
     }
 
+    pub(crate) fn helper_exited(&self) -> bool {
+        lock(&self.shared.bridge)
+            .as_ref()
+            .is_none_or(MetadataLanes::helper_exited)
+    }
+
     pub fn health(&self) -> Result<(), String> {
         if let Some(error) = lock(&self.shared.failure).as_ref() {
             return Err(error.clone());

@@ -151,6 +151,10 @@ impl MetadataLanes {
         serde_json::json!({"tcp":self.tcp.snapshot(), "udp":self.udp.snapshot()})
     }
 
+    pub(super) fn helper_exited(&self) -> bool {
+        self.tcp.helper.exited() || self.udp.helper.exited()
+    }
+
     pub(super) fn submit(&self, key: Lookup) -> Result<Receiver<Observation>, String> {
         match key.protocol {
             "tcp" => self.tcp.submit(key),

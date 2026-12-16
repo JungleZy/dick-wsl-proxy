@@ -198,6 +198,20 @@ impl HelperWatch {
         self.restarts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+
+    pub(crate) fn exited(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let process = self
+                .process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upgrade();
+            process.is_none_or(|process| process.exited())
+        }
+        #[cfg(not(windows))]
+        false
+    }
 }
 
 /// A bounded, ordered, read-only stdio batch, never a guest service or listener.
@@ -412,6 +426,25 @@ mod windows {
                 .map(|_| ())
                 .map_err(|error| format!("query_transport_reap_failed: {error}"))
         }
+    }
+
+    #[test]
+    fn a_local_child_exit_is_visible_without_a_guest_request() {
+        // Use the test executable as a short-lived child. No wsl.exe or
+        // distribution is started by this test.
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = Arc::new(Process(Mutex::new(child)));
+        let watch = super::HelperWatch::default();
+        *watch.process.lock().unwrap() = Arc::downgrade(&process);
+        process.0.lock().unwrap().wait().unwrap();
+        assert!(watch.exited());
+        drop(process);
+        assert!(watch.process.lock().unwrap().upgrade().is_none());
+        assert!(watch.exited());
     }
 
     struct Reaper(Arc<Process>);
