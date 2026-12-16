@@ -83,9 +83,143 @@ impl MetadataTiming {
             "physical":{"wall":self.wall.snapshot(), "kernel_read":self.kernel_read.snapshot(),"decode_lookup":self.decode_lookup.snapshot(),"residual":self.residual.snapshot()}})
     }
 }
+/// Keep the original aggregate fields for consumers of older status frames.
+#[derive(Default)]
+pub(super) struct Timings {
+    #[cfg(test)]
+    pub(super) aggregate_only: bool,
+    total: MetadataTiming,
+    tcp: Protocol,
+    udp: Protocol,
+}
+
+#[derive(Default)]
+struct Protocol {
+    queue: Series,
+    query: Series,
+    total: Series,
+    timeouts: u64,
+}
+
+impl Protocol {
+    fn snapshot(&self) -> Value {
+        json!({"queue":self.queue.snapshot(), "query":self.query.snapshot(),
+               "total":self.total.snapshot(), "timeouts":self.timeouts})
+    }
+}
+
+impl Timings {
+    fn protocol(&mut self, name: &str) -> &mut Protocol {
+        if name == "tcp" {
+            &mut self.tcp
+        } else {
+            &mut self.udp
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        name: &str,
+        queue: Duration,
+        query: Duration,
+        batch: usize,
+        guest_us: Option<(u64, u64)>,
+    ) {
+        self.total.observe(queue, query, batch, guest_us);
+        #[cfg(test)]
+        if self.aggregate_only {
+            return;
+        }
+        let timing = self.protocol(name);
+        timing.queue.record(queue);
+        timing.query.record(query);
+        timing.total.record(queue.saturating_add(query));
+    }
+
+    pub(super) fn timeout(&mut self, name: &str) {
+        let timing = self.protocol(name);
+        timing.timeouts = timing.timeouts.saturating_add(1);
+    }
+
+    pub(super) fn snapshot(&self) -> Value {
+        let mut view = self.total.snapshot();
+        view["tcp"] = self.tcp.snapshot();
+        view["udp"] = self.udp.snapshot();
+        view
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ChainTiming(std::sync::Mutex<(Series, u64)>);
+
+impl ChainTiming {
+    /// Time actual proxy setup attempts, including failures, outside the lock.
+    pub(super) fn measure<T>(
+        &self,
+        connect: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let started = std::time::Instant::now();
+        let result = connect();
+        let elapsed = started.elapsed();
+        let mut state = super::lock(&self.0);
+        state.0.record(elapsed);
+        if result.is_err() {
+            state.1 = state.1.saturating_add(1);
+        }
+        result
+    }
+
+    pub(super) fn snapshot(&self) -> Value {
+        let state = super::lock(&self.0);
+        let (latency, failures) = &*state;
+        json!({"latency":latency.snapshot(), "attempts":latency.count, "failures":failures,
+               "failure_rate":(latency.count > 0).then(|| *failures as f64 / latency.count as f64)})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn per_protocol_waits_leave_the_original_aggregate_intact() {
+        let mut stats = Timings::default();
+        stats.observe(
+            "tcp",
+            Duration::from_micros(3),
+            Duration::from_micros(7),
+            1,
+            None,
+        );
+        stats.observe("udp", Duration::ZERO, Duration::from_micros(6), 1, None);
+        stats.timeout("udp");
+        let report = stats.snapshot();
+        assert_eq!(report["batches"], 2);
+        assert_eq!(report["query"]["count"], 2);
+        assert_eq!(report["tcp"]["timeouts"], 0);
+        assert_eq!(report["tcp"]["total"]["total_us"], 10.0);
+        assert_eq!(report["udp"]["total"]["total_us"], 6.0);
+        assert_eq!(report["udp"]["timeouts"], 1);
+    }
+
+    #[test]
+    fn chain_latency_counts_finished_attempts_without_holding_the_lock_during_connect() {
+        let timing = ChainTiming::default();
+        assert!(timing.snapshot()["failure_rate"].is_null());
+        timing
+            .measure(|| {
+                assert_eq!(timing.snapshot()["attempts"], 0);
+                Ok(())
+            })
+            .unwrap();
+        assert!(timing.measure::<()>(|| Err("private".into())).is_err());
+        let report = timing.snapshot();
+        assert_eq!(report["attempts"], 2);
+        assert_eq!(report["failures"], 1);
+        assert_eq!(report["latency"]["count"], 2);
+        assert_eq!(report["failure_rate"], 0.5);
+        assert!(!report.to_string().contains("private"));
+    }
+
     #[test]
     fn boundaries_preserve_upper_bounds_and_empty_samples() {
         let mut s = Series::default();

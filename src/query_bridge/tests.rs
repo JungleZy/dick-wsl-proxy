@@ -2,9 +2,8 @@
 use super::*;
 use std::io::Cursor;
 
-#[test]
-fn original_destination_bounds_remain_explicit_in_both_modes() {
-    let mut plan: Plan = serde_json::from_value(serde_json::json!({
+fn fixture_plan() -> Plan {
+    serde_json::from_value(serde_json::json!({
         "target": {
             "id": "{01234567-89ab-cdef-0123-456789abcdef}",
             "name": "WSLProxyLab-Target",
@@ -19,7 +18,12 @@ fn original_destination_bounds_remain_explicit_in_both_modes() {
         "origins": ["172.28.80.1:43772"],
         "cookie": 305419896
     }))
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn original_destination_bounds_remain_explicit_in_both_modes() {
+    let mut plan = fixture_plan();
     assert!(origin_allowed(&plan, "172.28.80.1:43772".parse().unwrap()));
     assert!(!origin_allowed(&plan, "93.184.216.34:443".parse().unwrap()));
     plan.system_dns = Some("10.255.255.254".parse().unwrap());
@@ -152,13 +156,13 @@ fn requests_have_only_fixed_readonly_fields_and_fit_the_bound() {
     for protocol in ["tcp", "udp"] {
         let bytes = serde_json::to_vec(&Query {
             id: u64::MAX,
-            lookups: vec![
+            lookups: LookupBatch::Group(vec![
                 Lookup {
                     protocol,
                     peer: "255.255.255.255:65535".parse().unwrap()
                 };
                 MAX_LOOKUPS
-            ],
+            ]),
         })
         .unwrap();
         assert!(bytes.len() < REQUEST_LIMIT);
@@ -173,10 +177,10 @@ fn requests_have_only_fixed_readonly_fields_and_fit_the_bound() {
 fn requests_preserve_ipv6_scope_in_the_wire_endpoint() {
     let query = Query {
         id: 1,
-        lookups: vec![Lookup {
+        lookups: LookupBatch::One([Lookup {
             protocol: "tcp",
             peer: "[2001:db8:1::2]:45000".parse().unwrap(),
-        }],
+        }]),
     };
     let value: serde_json::Value = serde_json::to_value(query).unwrap();
     assert_eq!(value["lookups"][0]["peer"], "[2001:db8:1::2]:45000");
@@ -191,4 +195,43 @@ fn the_embedded_guest_helper_fits_the_bootstrap_limit_with_room_for_a_plan() {
         "kernel.py encodes to {} bytes",
         kernel.len()
     );
+}
+
+#[test]
+fn inline_coalesced_and_empty_requests_keep_the_same_wire_format() {
+    let key = Lookup {
+        protocol: "udp",
+        peer: "192.0.2.2:53000".parse().unwrap(),
+    };
+    let mut request = Query {
+        id: 1,
+        lookups: LookupBatch::One([key]),
+    };
+    for n in 1..=MAX_LOOKUPS {
+        if n > 1 {
+            request.lookups.push(key);
+        }
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value, serde_json::json!({"id": 1, "lookups": vec![key; n]}));
+    }
+    let empty = Query {
+        id: 2,
+        lookups: LookupBatch::Group(Vec::new()),
+    };
+    assert_eq!(
+        serde_json::to_string(&empty).unwrap(),
+        r#"{"id":2,"lookups":[]}"#
+    );
+}
+
+#[test]
+fn restart_count_is_shared_by_watch_clones_but_local_to_one_helper() {
+    let tcp = HelperWatch::default();
+    let observer = tcp.clone();
+    let udp = HelperWatch::default();
+    assert_eq!(observer.restarts(), 0);
+    tcp.restarted();
+    tcp.restarted();
+    assert_eq!(observer.restarts(), 2);
+    assert_eq!(udp.restarts(), 0);
 }

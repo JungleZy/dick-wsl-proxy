@@ -1,4 +1,4 @@
-//! IPv6 ingress worker. It shares the authenticated metadata lane with the
+//! IPv6 ingress worker. It shares both authenticated metadata lanes with the
 //! IPv4 worker and keeps the transport-specific state local to this module.
 
 use super::udp_chain_setup::{ChainSetups, Hold, Ready};
@@ -9,12 +9,11 @@ use crate::plan::Ipv6Plan;
 use crate::query_bridge::Lookup;
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(not(windows))]
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// An IPv6 UDP mapping with no traffic this long is retired. A full table
 /// refuses new mappings instead of evicting, so this stays short.
@@ -87,53 +86,66 @@ pub(super) fn run(
         active: Arc::new(Mutex::new(BTreeMap::new())),
         handles: Vec::new(),
     };
-    let mut udp_flows = BTreeMap::new();
-    // Dropped on every exit, including `?`: joins running setups.
-    let mut chain_setups = ChainSetups::new();
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("configure IPv6 listener: {e}"))?;
     ingress
         .set_nonblocking(true)
         .map_err(|e| format!("configure IPv6 UDP ingress: {e}"))?;
-    while !shared.is_stopping() {
-        tcp_workers.reap()?;
-        let mut progressed = accept_tcp(
-            &plan,
-            &ipv6,
-            &listener,
-            &shared,
-            runtime.clone(),
-            &mut tcp_workers,
-        )?;
-        progressed |= receive_udp(
-            &plan,
-            &ipv6,
-            &ingress,
-            &shared,
-            runtime.as_ref(),
-            &mut udp_flows,
-            &mut chain_setups,
-        )?;
-        progressed |= collect_udp(
-            &plan,
-            &ipv6,
-            &ingress,
-            &shared,
-            runtime.as_deref(),
-            &mut udp_flows,
-        );
-        // TCP relays run on their own threads. Without new work, block on socket
-        // readiness (bounded by the poll interval) instead of spinning while any
-        // connection or UDP mapping is open.
-        if !progressed && !shared.is_stopping() {
-            wait(&listener, &ingress, &mut udp_flows, &shared)?;
-        }
-    }
-    for flow in udp_flows.into_values() {
-        flow.stats.stopped();
-    }
-    Ok(())
+    // A failure of either IPv6 half ends just IPv6. IPv4 has its own
+    // listener and reports the IPv6 failure through shared health.
+    let done = AtomicBool::new(false);
+    let stopping = || shared.is_stopping() || done.load(Ordering::Acquire);
+    super::run_halves(
+        || done.store(true, Ordering::Release),
+        || {
+            while !stopping() {
+                tcp_workers.reap()?;
+                if !accept_tcp(
+                    &plan,
+                    &ipv6,
+                    &listener,
+                    &shared,
+                    runtime.clone(),
+                    &mut tcp_workers,
+                )? {
+                    super::wait_acceptable(&listener, super::ACCEPT_IDLE_WAIT)?;
+                }
+            }
+            Ok(())
+        },
+        || {
+            let mut flows = BTreeMap::new();
+            let mut setups = ChainSetups::new();
+            let mut batch = UdpBatch::new();
+            while !stopping() {
+                let mut progressed = receive_udp(
+                    &plan,
+                    &mut batch,
+                    &ingress,
+                    &shared,
+                    runtime.as_ref(),
+                    &mut flows,
+                    &mut setups,
+                )?;
+                progressed |= collect_udp(
+                    &plan,
+                    &mut batch,
+                    &ingress,
+                    &shared,
+                    runtime.as_deref(),
+                    &mut flows,
+                );
+                if !progressed && !stopping() {
+                    wait(&ingress, &mut flows, &shared, setups.poll_timeout())?;
+                }
+            }
+            for flow in flows.into_values() {
+                flow.stats.stopped();
+            }
+            Ok(())
+        },
+    )
 }
 
 /// The IPv6 TCP relay threads and the client handles that interrupt them.
@@ -272,9 +284,9 @@ fn forward_tcp(
             .map_err(|e| format!("connect IPv6 direct endpoint: {e}"))?
     } else {
         flow.selected("chain", "default_chain");
-        runtime
-            .policy
-            .chain_ipv6(origin)
+        shared
+            .tcp_setup
+            .measure(|| runtime.policy.chain_ipv6(origin))
             .map_err(|e| format!("IPv6 two-hop chain failed: {e}"))?
     };
     flow.stage("relay");
@@ -288,59 +300,113 @@ fn forward_tcp(
     }
 }
 
+/// One fixed pool for both directions. Every slot gets its own result,
+/// including repeated source ports. Never keep observations for the next turn.
+struct UdpBatch {
+    buffers: [Vec<u8>; super::UDP_BATCH],
+    pending: Vec<(SocketAddrV6, usize)>,
+    keys: Vec<Lookup>,
+    queries: super::UdpQueries,
+    cursor: SocketAddrV6,
+}
+
+impl UdpBatch {
+    fn new() -> Self {
+        Self {
+            buffers: std::array::from_fn(|_| vec![0; 65_535]),
+            pending: Vec::with_capacity(super::UDP_BATCH),
+            keys: Vec::with_capacity(super::UDP_BATCH),
+            queries: super::UdpQueries::default(),
+            cursor: SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+        }
+    }
+
+    fn lookup(&mut self, plan: &Plan, shared: &Shared) -> super::DestinationGroup {
+        if let [(peer, _)] = self.pending.as_slice() {
+            return self.queries.lookup(
+                plan,
+                &[Lookup {
+                    protocol: "udp",
+                    peer: (*peer).into(),
+                }],
+                shared,
+            );
+        }
+        self.keys.clear();
+        self.keys
+            .extend(self.pending.iter().map(|(peer, _)| Lookup {
+                protocol: "udp",
+                peer: SocketAddr::V6(*peer),
+            }));
+        self.queries.lookup(plan, &self.keys, shared)
+    }
+}
+
 fn receive_udp(
-    plan: &Arc<Plan>,
-    ipv6: &Ipv6Plan,
+    plan: &Plan,
+    batch: &mut UdpBatch,
     ingress: &UdpSocket,
     shared: &Arc<Shared>,
     policy: Option<&Arc<crate::managed::Runtime>>,
     flows: &mut BTreeMap<SocketAddrV6, UdpFlow>,
     setups: &mut ChainSetups<SocketAddrV6, UdpChain>,
 ) -> Result<bool, String> {
+    let ipv6 = plan.ipv6.as_ref().ok_or("IPv6 ingress plan missing")?;
     let mut progressed = false;
-    // A finished setup installs its flow; its held datagram then takes the
-    // normal path, including a fresh kernel authorization, before it is sent.
+    // Held packets need the same fresh observation as new arrivals.
     for ready in setups.finished(Instant::now(), super::UDP_BATCH) {
         progressed = true;
         if let Some((peer, datagram)) = install_chain(ready, flows, shared) {
-            handle_udp(plan, shared, policy, flows, setups, peer, &datagram);
+            batch.buffers[batch.pending.len()][..datagram.len()].copy_from_slice(&datagram);
+            batch.pending.push((peer, datagram.len()));
         }
     }
-    let mut buffer = [0; 65_535];
-    // Bounded like the IPv4 lane so a busy guest cannot starve reply collection.
-    for _ in 0..super::UDP_BATCH {
+    for _ in batch.pending.len()..super::UDP_BATCH {
         if shared.is_stopping() {
             break;
         }
-        let (size, peer) = match ingress.recv_from(&mut buffer) {
+        match ingress.recv_from(&mut batch.buffers[batch.pending.len()]) {
             Ok((size, SocketAddr::V6(peer))) if peer.ip() == &ipv6.guest && peer.port() != 0 => {
-                progressed = true;
-                (size, peer)
+                batch.pending.push((peer, size));
             }
-            Ok(_) => {
-                progressed = true;
-                continue;
-            }
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            // As on the IPv4 listener: Windows reports an ICMP port-unreachable
-            // for an earlier reply to a guest socket that has since closed on
-            // this unconnected socket's next receive. It concerns one finished
-            // exchange, not the listener.
-            Err(error) if super::tcp::transient(&error) => {
-                progressed = true;
-                continue;
-            }
+            // A delayed ICMP error affects the earlier reply, not the listener.
+            Err(error) if super::tcp::transient(&error) => {}
             Err(error) => return Err(format!("IPv6 UDP ingress receive failed: {error}")),
-        };
-        handle_udp(plan, shared, policy, flows, setups, peer, &buffer[..size]);
+        }
+        progressed = true;
+    }
+    if !batch.pending.is_empty() {
+        let mut observations = batch.lookup(plan, shared);
+        for (slot, (peer, size)) in batch.pending.drain(..).enumerate() {
+            match observations.next_v6(plan, shared) {
+                Ok(origin) => handle_udp(
+                    origin,
+                    shared,
+                    policy,
+                    flows,
+                    setups,
+                    peer,
+                    &batch.buffers[slot][..size],
+                ),
+                Err(error) => {
+                    if let Some(flow) = flows.remove(&peer) {
+                        flow.stats.stage("metadata");
+                        flow.stats.failed();
+                    }
+                    if !shared.is_stopping() {
+                        shared.record_error("udp", error);
+                    }
+                }
+            }
+        }
     }
     Ok(progressed)
 }
 
-/// Authorizes one guest datagram against the kernel and relays it, creating
-/// its mapping first when needed. Every failure stays with this datagram.
 fn handle_udp(
-    plan: &Arc<Plan>,
+    origin: SocketAddrV6,
     shared: &Arc<Shared>,
     policy: Option<&Arc<crate::managed::Runtime>>,
     flows: &mut BTreeMap<SocketAddrV6, UdpFlow>,
@@ -348,15 +414,6 @@ fn handle_udp(
     peer: SocketAddrV6,
     datagram: &[u8],
 ) {
-    let origin = match destination_v6(plan, "udp", peer, shared) {
-        Ok(origin) => origin,
-        Err(error) => {
-            if !shared.is_stopping() {
-                shared.record_error("udp", error);
-            }
-            return;
-        }
-    };
     let Some(runtime) = policy else {
         shared.record_error("udp", "IPv6 UDP runtime missing".into());
         return;
@@ -534,71 +591,35 @@ fn direct_socket(origin: SocketAddrV6) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-/// Relays at most one reply per mapping. A reply that cannot be authorized
-/// retires only its own mapping; the worker and every other flow keep running.
+/// Read one bounded group, continuing after the last polled peer next
+/// time so a busy prefix cannot starve other flows. No flow can be replaced
+/// between collection and authorization on this single UDP worker.
 fn collect_udp(
-    plan: &Arc<Plan>,
-    ipv6: &Ipv6Plan,
+    plan: &Plan,
+    batch: &mut UdpBatch,
     ingress: &UdpSocket,
     shared: &Arc<Shared>,
     policy: Option<&crate::managed::Runtime>,
     flows: &mut BTreeMap<SocketAddrV6, UdpFlow>,
 ) -> bool {
+    use std::ops::Bound::{Excluded, Unbounded};
     let now = Instant::now();
-    let mut buffer = [0; 65_535];
-    let mut progressed = false;
-    let peers: Vec<_> = flows.keys().copied().collect();
-    for peer in peers {
-        let Some(flow) = flows.get_mut(&peer) else {
-            continue;
-        };
-        let mut retire = false;
-        match flow.socket.recv(&mut buffer) {
+    let mut retired = Vec::new();
+    let start = batch.cursor;
+    for (peer, flow) in flows
+        .range((Excluded(start), Unbounded))
+        .chain(flows.range(..=start))
+    {
+        if shared.is_stopping() {
+            break;
+        }
+        batch.cursor = *peer;
+        match flow.socket.recv(&mut batch.buffers[batch.pending.len()]) {
             Ok(size) => {
-                progressed = true;
-                let verified = match destination_v6(
-                    plan,
-                    "udp",
-                    SocketAddrV6::new(ipv6.guest, peer.port(), 0, peer.scope_id()),
-                    shared,
-                ) {
-                    Ok(verified) => verified,
-                    Err(error) => {
-                        if shared.is_stopping() {
-                            flow.stats.stopped();
-                        } else {
-                            flow.stats.stage("metadata");
-                            flow.stats.failed();
-                            shared.record_error("udp", error);
-                        }
-                        flows.remove(&peer);
-                        continue;
-                    }
-                };
-                let route_valid = policy.is_some_and(|runtime| {
-                    route_v6(runtime, "udp", verified)
-                        .map(|chained| chained == flow.chained)
-                        .unwrap_or(false)
-                });
-                if verified != flow.origin || !route_valid {
-                    flow.stats.failed();
-                    retire = true;
-                } else {
-                    match ingress.send_to(&buffer[..size], flow.peer) {
-                        Ok(sent) if sent == size => {
-                            flow.stats.rx(sent);
-                            flow.touched = now;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                        result => {
-                            flow.stats.failed();
-                            shared.record_error(
-                                "udp",
-                                format!("send IPv6 UDP reply failed: {result:?}"),
-                            );
-                            retire = true;
-                        }
-                    }
+                flow.stats.stage("metadata");
+                batch.pending.push((*peer, size));
+                if batch.pending.len() == super::UDP_BATCH {
+                    break;
                 }
             }
             Err(error)
@@ -607,14 +628,56 @@ fn collect_udp(
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) => {}
             Err(error) => {
-                progressed = true;
                 flow.stats.failed();
                 shared.record_error("udp", format!("IPv6 origin receive failed: {error}"));
-                retire = true;
+                retired.push(*peer);
             }
         }
-        if retire {
-            flows.remove(&peer);
+    }
+    let progressed = !retired.is_empty() || !batch.pending.is_empty();
+    for peer in retired {
+        flows.remove(&peer);
+    }
+    if !batch.pending.is_empty() {
+        let mut observations = batch.lookup(plan, shared);
+        for (slot, (peer, size)) in batch.pending.drain(..).enumerate() {
+            let verified = observations.next_v6(plan, shared);
+            let Some(flow) = flows.get_mut(&peer) else {
+                continue;
+            };
+            if shared.is_stopping() {
+                flow.stats.stopped();
+                continue;
+            }
+            let authorized = verified.and_then(|origin| {
+                if origin == flow.origin
+                    && policy
+                        .is_some_and(|runtime| route_v6(runtime, "udp", origin) == Ok(flow.chained))
+                {
+                    Ok(())
+                } else {
+                    Err("IPv6 UDP mapping or route changed before reply".into())
+                }
+            });
+            if let Err(error) = authorized {
+                flow.stats.failed();
+                shared.record_error("udp", error);
+                flows.remove(&peer);
+                continue;
+            }
+            flow.stats.stage("relay");
+            match ingress.send_to(&batch.buffers[slot][..size], flow.peer) {
+                Ok(sent) if sent == size => {
+                    flow.stats.rx(sent);
+                    flow.touched = Instant::now();
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => {
+                    flow.stats.failed();
+                    shared.record_error("udp", format!("send IPv6 UDP reply failed: {result:?}"));
+                    flows.remove(&peer);
+                }
+            }
         }
     }
     // An idle mapping ended normally: count it like an IPv4 one and let the
@@ -632,15 +695,15 @@ fn collect_udp(
 
 #[cfg(windows)]
 fn wait(
-    listener: &TcpListener,
     ingress: &UdpSocket,
     flows: &mut BTreeMap<SocketAddrV6, UdpFlow>,
     shared: &Shared,
+    timeout: Duration,
 ) -> Result<(), String> {
     let mut failed = [false; super::MAX_UDP];
     super::udp_pump::wait_ready(
-        Some(listener),
         ingress,
+        timeout,
         flows.values().map(|flow| flow.socket.as_raw_socket()),
         |index| failed[index] = true,
     )?;
@@ -662,12 +725,12 @@ fn wait(
 
 #[cfg(not(windows))]
 fn wait(
-    _listener: &TcpListener,
     _ingress: &UdpSocket,
     _flows: &mut BTreeMap<SocketAddrV6, UdpFlow>,
     _shared: &Shared,
+    _timeout: Duration,
 ) -> Result<(), String> {
-    thread::sleep(POLL_INTERVAL);
+    thread::sleep(super::POLL_INTERVAL);
     Ok(())
 }
 
@@ -677,24 +740,16 @@ fn destination_v6(
     peer: SocketAddrV6,
     shared: &Shared,
 ) -> Result<SocketAddrV6, String> {
-    if shared.is_stopping() {
-        return Err("IPv6 ingress is stopping".into());
-    }
-    let rx = lock(&shared.bridge)
-        .as_ref()
-        .ok_or("query_transport_closed: metadata bridge is closed")?
-        .submit(Lookup {
-            protocol,
-            peer: SocketAddr::V6(peer),
-        })?;
-    super::finish_observation_v6(
+    let started = Instant::now();
+    let observation = super::lookup_one(
         plan,
-        protocol,
-        Instant::now(),
-        rx.recv_timeout(super::METADATA_WAIT_TIMEOUT)
-            .map_err(|_| "query_transport_timeout".to_string()),
+        Lookup {
+            protocol,
+            peer: peer.into(),
+        },
         shared,
-    )
+    );
+    super::finish_observation_v6(plan, protocol, started, observation, shared)
 }
 
 /// Whether `origin` is chained. Only TCP is dialled directly: allowlisted UDP
@@ -726,12 +781,14 @@ fn route_v6_decision(origin: SocketAddrV6, direct: bool) -> Result<bool, String>
 }
 
 #[cfg(test)]
+mod benchmarks;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
-    // Every lookup fails here: the test owner has no metadata bridge.
-    fn plan() -> Arc<Plan> {
+    pub(super) fn plan() -> Arc<Plan> {
         Arc::new(Plan {
             target: crate::host::Distro {
                 id: "test-id".into(),
@@ -754,14 +811,14 @@ mod tests {
         })
     }
 
-    fn v6(socket: &UdpSocket) -> SocketAddrV6 {
+    pub(super) fn v6(socket: &UdpSocket) -> SocketAddrV6 {
         let SocketAddr::V6(address) = socket.local_addr().unwrap() else {
             unreachable!()
         };
         address
     }
 
-    fn direct_flow(shared: &Shared, peer: SocketAddrV6, origin: &UdpSocket) -> UdpFlow {
+    pub(super) fn direct_flow(shared: &Shared, peer: SocketAddrV6, origin: &UdpSocket) -> UdpFlow {
         let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         socket.connect(origin.local_addr().unwrap()).unwrap();
         UdpFlow {
@@ -778,7 +835,7 @@ mod tests {
     fn a_reset_for_an_earlier_reply_does_not_stop_the_ipv6_listener() {
         let shared = Arc::new(Shared::new());
         let plan = plan();
-        let ipv6 = plan.ipv6.clone().unwrap();
+        let mut batch = UdpBatch::new();
         let ingress = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         // A reply to a guest socket that has already closed provokes an ICMP
         // port-unreachable; Windows reports it on this socket's next receive.
@@ -793,7 +850,7 @@ mod tests {
         assert!(
             receive_udp(
                 &plan,
-                &ipv6,
+                &mut batch,
                 &ingress,
                 &shared,
                 None,
@@ -807,7 +864,7 @@ mod tests {
         assert_eq!(
             receive_udp(
                 &plan,
-                &ipv6,
+                &mut batch,
                 &ingress,
                 &shared,
                 None,
@@ -822,7 +879,7 @@ mod tests {
     fn an_unauthorized_reply_retires_only_its_mapping_without_stopping_the_worker() {
         let shared = Arc::new(Shared::new());
         let plan = plan();
-        let ipv6 = plan.ipv6.clone().unwrap();
+        let mut batch = UdpBatch::new();
         let ingress = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let origin = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let replying = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 45_000, 0, 0);
@@ -845,7 +902,7 @@ mod tests {
         }
 
         assert!(collect_udp(
-            &plan, &ipv6, &ingress, &shared, None, &mut flows
+            &plan, &mut batch, &ingress, &shared, None, &mut flows
         ));
         assert!(!flows.contains_key(&replying));
         assert!(flows.contains_key(&quiet));
@@ -864,15 +921,13 @@ mod tests {
     #[test]
     fn an_idle_ipv6_worker_waits_instead_of_spinning() {
         let shared = Arc::new(Shared::new());
-        let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
         let ingress = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let origin = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let peer = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 45_002, 0, 0);
         let mut flows = BTreeMap::new();
         flows.insert(peer, direct_flow(&shared, peer, &origin));
         let started = Instant::now();
-        wait(&listener, &ingress, &mut flows, &shared).unwrap();
+        wait(&ingress, &mut flows, &shared, super::super::POLL_INTERVAL).unwrap();
         // Nothing is readable, so the wait lasts (about) one poll interval.
         assert!(started.elapsed() >= Duration::from_millis(2));
         assert!(flows.contains_key(&peer));
@@ -928,7 +983,7 @@ mod tests {
     fn an_idle_ipv6_mapping_completes_and_is_counted() {
         let shared = Arc::new(Shared::new());
         let plan = plan();
-        let ipv6 = plan.ipv6.clone().unwrap();
+        let mut batch = UdpBatch::new();
         let ingress = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let origin = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let peer = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 45_003, 0, 0);
@@ -936,7 +991,7 @@ mod tests {
         flow.socket.set_nonblocking(true).unwrap();
         flow.touched = Instant::now() - UDP_IDLE_TIMEOUT - Duration::from_secs(1);
         let mut flows = BTreeMap::from([(peer, flow)]);
-        collect_udp(&plan, &ipv6, &ingress, &shared, None, &mut flows);
+        collect_udp(&plan, &mut batch, &ingress, &shared, None, &mut flows);
         assert!(flows.is_empty());
         assert_eq!(lock(&shared.counters).udp_idle_expirations, 1);
         let (connections, _) = shared.flows.snapshot();
@@ -965,5 +1020,157 @@ mod tests {
         let other: SocketAddrV6 = "[2001:db8:5678::9]:3478".parse().unwrap();
         assert_eq!(route_v6(&runtime, "udp", other), Ok(true));
         assert_eq!(chain_reason(&runtime, other), "default_chain");
+    }
+
+    #[test]
+    fn udp_batch_preserves_order_and_refuses_only_the_missing_mapping() {
+        use super::super::metadata_lane::MetadataLanes;
+        let plan = plan();
+        let shared = Shared::new();
+        let mut batch = UdpBatch::new();
+        let first = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 35001, 0, 0);
+        let second = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 35002, 0, 0);
+        let origin: SocketAddrV6 = "[2001:db8::2]:443".parse().unwrap();
+        batch
+            .pending
+            .extend([(first, 20), (second, 30), (first, 40)]);
+        *lock(&shared.bridge) = Some(MetadataLanes::udp_fixture(move |keys| {
+            assert_eq!(
+                keys.iter().map(|k| k.peer.port()).collect::<Vec<_>>(),
+                [35001, 35002, 35001]
+            );
+            assert!(keys.iter().all(|k| k.protocol == "udp"));
+            Ok(crate::query_bridge::BatchOrigins {
+                origins: vec![Some(origin.into()), None, Some(origin.into())],
+                kernel_read_us: 1,
+                decode_lookup_us: 0,
+            })
+        }));
+        let mut group = batch.lookup(&plan, &shared);
+        assert_eq!(group.next_v6(&plan, &shared).unwrap(), origin);
+        assert!(group.next_v6(&plan, &shared).is_err());
+        assert_eq!(group.next_v6(&plan, &shared).unwrap(), origin);
+        batch.pending[0].0.set_port(0);
+        assert!(
+            batch
+                .lookup(&plan, &shared)
+                .next_v6(&plan, &shared)
+                .unwrap_err()
+                .contains("unauthorized")
+        );
+    }
+
+    #[test]
+    fn tcp_lookup_does_not_wait_for_an_ipv6_udp_observation() {
+        use super::super::metadata_lane::MetadataLanes;
+        use std::sync::mpsc;
+        let plan = plan();
+        let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let ingress = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let guest = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let shared = Arc::new(Shared::new());
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let (queried, tcp) = mpsc::channel();
+        *lock(&shared.bridge) = Some(MetadataLanes::fixture(
+            move |keys| {
+                assert_eq!(keys[0].protocol, "tcp");
+                queried.send(()).unwrap();
+                Err("query_transport_test".into())
+            },
+            move |keys| {
+                assert_eq!(keys[0].protocol, "udp");
+                entered.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                Err("query_transport_test".into())
+            },
+        ));
+        guest
+            .send_to(b"packet", ingress.local_addr().unwrap())
+            .unwrap();
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || run(plan, listener, ingress, worker_shared, None));
+        let observed = started.recv_timeout(Duration::from_secs(5)).is_ok();
+        let client = TcpStream::connect(address);
+        let reached_lookup = tcp.recv_timeout(Duration::from_secs(2)).is_ok();
+        shared.request_stop();
+        drop(release);
+        drop(client);
+        worker.join().unwrap().unwrap();
+        assert!(observed && reached_lookup);
+    }
+
+    #[test]
+    fn busy_ipv6_replies_rotate_after_one_bounded_lookup_per_turn() {
+        use super::super::{UDP_BATCH, metadata_lane::MetadataLanes};
+        let plan = plan();
+        let shared = Arc::new(Shared::new());
+        let runtime = crate::managed::Runtime::for_test(false);
+        let ingress = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let upstream = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let target: SocketAddrV6 = "[2001:db8::9]:443".parse().unwrap();
+        let mut flows = BTreeMap::new();
+        let mut guests = Vec::new();
+        for _ in 0..2 * UDP_BATCH {
+            let guest = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+            guest
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let peer = v6(&guest);
+            let mut flow = direct_flow(&shared, peer, &upstream);
+            // A local socket stands in for the authenticated chain transport.
+            flow.chained = true;
+            flow.origin = target;
+            let UdpTransport::Direct(socket) = &flow.socket else {
+                unreachable!()
+            };
+            for sequence in 0..2u8 {
+                upstream
+                    .send_to(&[sequence], socket.local_addr().unwrap())
+                    .unwrap();
+            }
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket.peek(&mut [0; 1]).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            flows.insert(peer, flow);
+            guests.push(guest);
+        }
+        let (observed, groups) = std::sync::mpsc::channel();
+        *lock(&shared.bridge) = Some(MetadataLanes::udp_fixture(move |keys| {
+            observed
+                .send(keys.iter().map(|k| k.peer).collect::<Vec<_>>())
+                .unwrap();
+            Ok(crate::query_bridge::BatchOrigins {
+                origins: vec![Some(target.into()); keys.len()],
+                kernel_read_us: 0,
+                decode_lookup_us: 0,
+            })
+        }));
+        let mut batch = UdpBatch::new();
+        let expected = flows
+            .keys()
+            .copied()
+            .map(SocketAddr::V6)
+            .collect::<Vec<_>>();
+        for chunk in expected.chunks(UDP_BATCH) {
+            assert!(collect_udp(
+                &plan,
+                &mut batch,
+                &ingress,
+                &shared,
+                Some(&runtime),
+                &mut flows
+            ));
+            assert_eq!(groups.try_recv().unwrap(), chunk);
+        }
+        assert!(groups.try_recv().is_err());
+        for guest in guests {
+            let mut received = [255];
+            assert_eq!(guest.recv(&mut received).unwrap(), 1);
+            assert_eq!(received, [0]);
+        }
     }
 }

@@ -44,10 +44,14 @@ pub(super) fn forward_tcp(
             TcpStream::connect_timeout(&SocketAddr::V4(target), CONNECT_TIMEOUT)
                 .map_err(|e| format!("connect to authorized direct endpoint: {e}"))?
         }
-        Route::Chain(target) => runtime
-            .expect("chain route requires M2 runtime")
-            .policy
-            .chain(target)
+        Route::Chain(target) => shared
+            .tcp_setup
+            .measure(|| {
+                runtime
+                    .expect("chain route requires M2 runtime")
+                    .policy
+                    .chain(target)
+            })
             .map_err(|_| "two-hop TCP chain connect failed".to_string())?,
         Route::ChainName => {
             let runtime = runtime.expect("fake-ip route requires M2 runtime");
@@ -56,9 +60,9 @@ pub(super) fn forward_tcp(
                 .fake_lease(*origin.ip())
                 .ok_or("fake address reclaimed before connecting")?;
             fake_lease = Some(lease);
-            runtime
-                .policy
-                .chain_name(&name, origin.port())
+            shared
+                .tcp_setup
+                .measure(|| runtime.policy.chain_name(&name, origin.port()))
                 .map_err(|_| "two-hop TCP chain connect by name failed".to_string())?
         }
         Route::Dns => unreachable!("DNS handled internally"),

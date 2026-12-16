@@ -2,13 +2,13 @@
 //! collection delay, retries or shared results between observations.
 use crate::{
     plan::Plan,
-    query_bridge::{BatchOrigins, Lookup, MAX_LOOKUPS, QueryBridge},
+    query_bridge::{BatchOrigins, HelperWatch, Lookup, LookupBatch, MAX_LOOKUPS, QueryBridge},
 };
 use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -17,15 +17,10 @@ use std::{
 
 type Origin = Result<SocketAddr, String>;
 
-/// Every caller waits for its own reply, so this many lookups can be queued at
-/// once while the lane keeps up: one per IPv4 and IPv6 TCP worker, one per DNS
-/// UDP worker, plus one group from the IPv4 loop and one lookup from the IPv6
-/// loop. A smaller queue refuses valid lookups under load. Callers that gave up
-/// after their timeout still hold a slot until dispatched; then the lane is
-/// stalled anyway and a full queue fails new lookups fast.
-pub(super) fn queue_capacity(max_tcp: usize) -> usize {
-    2 * max_tcp + super::MAX_DNS_UDP + 2
-}
+/// Each synchronous caller has at most one outstanding job. The two IP
+/// families each have one UDP loop, in addition to the IPv4 DNS workers.
+const UDP_QUEUE: usize = super::MAX_DNS_UDP + 2;
+
 pub(super) struct Observation {
     pub origin: Origin,
     pub started: Instant,
@@ -35,21 +30,181 @@ pub(super) struct Observation {
     pub guest_us: Option<(u64, u64)>,
 }
 enum Job {
+    Datagram(Lookup, SyncSender<Observation>),
     One(Lookup, SyncSender<Observation>),
     Group(Vec<Lookup>, SyncSender<Vec<Observation>>),
 }
 
-pub(super) struct MetadataLane {
-    jobs: Option<SyncSender<Job>>,
+#[derive(Default)]
+struct QueueStats {
+    #[cfg(test)]
+    aggregate_only: bool,
+    depth: AtomicUsize,
+    rejected: AtomicUsize,
+    expired: AtomicUsize,
+}
+
+/// Includes a group deferred behind singles. Release on dequeue, expiry,
+/// failed admission or dispatcher shutdown, before waiting for the helper.
+struct QueueSlot(Arc<QueueStats>);
+
+impl Drop for QueueSlot {
+    fn drop(&mut self) {
+        self.0.depth.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+// A slow helper can outlive callers' timeouts. Discard their queued work
+// before a new guest exchange, including a group deferred behind singles.
+struct Queued {
+    slot: Option<QueueSlot>,
+    job: Job,
+    expires: Instant,
+}
+
+impl Queued {
+    fn expired(&self) -> bool {
+        let expired = self.expires <= Instant::now();
+        if expired && let Some(slot) = &self.slot {
+            slot.0.expired.fetch_add(1, Ordering::Relaxed);
+        }
+        expired
+    }
+}
+
+impl From<Job> for Queued {
+    fn from(job: Job) -> Self {
+        Self {
+            job,
+            slot: None,
+            expires: Instant::now() + super::METADATA_WAIT_TIMEOUT,
+        }
+    }
+}
+
+/// Independent, authenticated transports per protocol. A blocked read, a
+/// restart or a full queue on one must never stall admission on the other.
+pub(super) struct MetadataLanes {
+    tcp: MetadataLane,
+    udp: MetadataLane,
+}
+
+impl MetadataLanes {
+    pub(super) fn start(
+        plan: &Plan,
+        stopping: &Arc<AtomicBool>,
+        max_tcp: usize,
+    ) -> Result<Self, String> {
+        Self::start_with(max_tcp, |name, capacity| {
+            MetadataLane::start(plan, Arc::clone(stopping), name, capacity)
+        })
+    }
+
+    fn start_with(
+        max_tcp: usize,
+        start: impl Fn(&'static str, usize) -> Result<MetadataLane, String> + Sync,
+    ) -> Result<Self, String> {
+        // Run both handshakes inside the same startup window. Never publish
+        // a half-ready pair. Dropping a successful sibling closes its child.
+        thread::scope(|scope| {
+            let tcp = thread::Builder::new()
+                .name("wsl-metadata-start".into())
+                .spawn_scoped(scope, || start("wsl-metadata-tcp", 2 * max_tcp))
+                .map_err(|e| format!("query_transport_dispatch: {e}"))?;
+            let udp = start("wsl-metadata-udp", UDP_QUEUE);
+            let tcp = tcp
+                .join()
+                .map_err(|_| "query_transport_dispatch_panicked")??;
+            Ok(Self { tcp, udp: udp? })
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(
+        tcp: impl FnMut(LookupBatch) -> Result<BatchOrigins, String> + Send + 'static,
+        udp: impl FnMut(LookupBatch) -> Result<BatchOrigins, String> + Send + 'static,
+    ) -> Self {
+        Self {
+            tcp: MetadataLane::fixture(tcp),
+            udp: MetadataLane::fixture(udp),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn udp_fixture(
+        udp: impl FnMut(LookupBatch) -> Result<BatchOrigins, String> + Send + 'static,
+    ) -> Self {
+        Self::fixture(|_| panic!("unexpected TCP query"), udp)
+    }
+
+    /// Disable only the new queue counters for the paired release benchmark.
+    #[cfg(test)]
+    pub(super) fn aggregate_only(&mut self) {
+        for lane in [&mut self.tcp, &mut self.udp] {
+            Arc::get_mut(&mut lane.stats)
+                .expect("before first submission")
+                .aggregate_only = true;
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({"tcp":self.tcp.snapshot(), "udp":self.udp.snapshot()})
+    }
+
+    pub(super) fn submit(&self, key: Lookup) -> Result<Receiver<Observation>, String> {
+        match key.protocol {
+            "tcp" => self.tcp.submit(key),
+            "udp" => self.udp.submit(key),
+            _ => Err("query_lookup_invalid_batch".into()),
+        }
+    }
+
+    pub(super) fn submit_datagram(
+        &self,
+        key: Lookup,
+        send: SyncSender<Observation>,
+    ) -> Result<(), String> {
+        self.udp.enqueue(Job::Datagram(key, send))
+    }
+
+    pub(super) fn submit_group(
+        &self,
+        keys: &[Lookup],
+    ) -> Result<Receiver<Vec<Observation>>, String> {
+        self.udp.submit_group(keys)
+    }
+
+    pub(super) fn close(mut self) -> Result<(), String> {
+        // Wake both dispatchers before joining either one, even if one
+        // transport is still finishing a query or reports an error on close.
+        self.tcp.jobs.take();
+        self.udp.jobs.take();
+        match (self.tcp.close(), self.udp.close()) {
+            (Err(tcp), Err(udp)) => Err(format!("{tcp}; {udp}")),
+            (tcp, udp) => tcp.and(udp),
+        }
+    }
+}
+
+struct MetadataLane {
+    stats: Arc<QueueStats>,
+    helper: HelperWatch,
+    jobs: Option<SyncSender<Queued>>,
     worker: Option<JoinHandle<Result<(), String>>>,
 }
 
 impl MetadataLane {
-    pub fn start(plan: &Plan, stopping: Arc<AtomicBool>, queue: usize) -> Result<Self, String> {
-        let mut bridge = QueryBridge::open(plan)?;
+    fn start(
+        plan: &Plan,
+        stopping: Arc<AtomicBool>,
+        name: &'static str,
+        queue: usize,
+    ) -> Result<Self, String> {
+        let helper = HelperWatch::default();
+        let mut bridge = QueryBridge::open(plan, helper.clone())?;
         let (jobs, receiver) = mpsc::sync_channel(queue);
         let worker = thread::Builder::new()
-            .name("wsl-metadata".into())
+            .name(name.into())
             .spawn(move || {
                 let shared = std::cell::RefCell::new(&mut bridge);
                 dispatch(
@@ -67,17 +222,36 @@ impl MetadataLane {
             })
             .map_err(|e| format!("query_transport_dispatch: {e}"))?;
         Ok(Self {
+            stats: Arc::default(),
+            helper,
             jobs: Some(jobs),
             worker: Some(worker),
         })
     }
-    pub fn submit(&self, key: Lookup) -> Result<Receiver<Observation>, String> {
+    #[cfg(test)]
+    fn fixture(
+        query: impl FnMut(LookupBatch) -> Result<BatchOrigins, String> + Send + 'static,
+    ) -> Self {
+        let (send, recv) = mpsc::sync_channel(8);
+        let worker = thread::spawn(move || {
+            dispatch(recv, &AtomicBool::new(false), KEEPALIVE_IDLE, query, || {});
+            Ok(())
+        });
+        Self {
+            stats: Arc::default(),
+            helper: HelperWatch::default(),
+            jobs: Some(send),
+            worker: Some(worker),
+        }
+    }
+
+    fn submit(&self, key: Lookup) -> Result<Receiver<Observation>, String> {
         let (send, reply) = mpsc::sync_channel(1);
         self.enqueue(Job::One(key, send))?;
         Ok(reply)
     }
 
-    pub fn submit_group(&self, keys: &[Lookup]) -> Result<Receiver<Vec<Observation>>, String> {
+    fn submit_group(&self, keys: &[Lookup]) -> Result<Receiver<Vec<Observation>>, String> {
         if !(1..=MAX_LOOKUPS).contains(&keys.len()) {
             return Err("query_transport_invalid_group_size".into());
         }
@@ -86,17 +260,37 @@ impl MetadataLane {
         Ok(reply)
     }
 
-    fn enqueue(&self, job: Job) -> Result<(), String> {
-        self.jobs
-            .as_ref()
-            .ok_or("query_transport_closed")?
-            .try_send(job)
-            .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => "query_transport_queue_full".into(),
-                mpsc::TrySendError::Disconnected(_) => "query_transport_closed".into(),
-            })
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "queue_depth": self.stats.depth.load(Ordering::Relaxed),
+            "queue_rejections": self.stats.rejected.load(Ordering::Relaxed),
+            "expired": self.stats.expired.load(Ordering::Relaxed),
+            "helper_restarts": self.helper.restarts(),
+        })
     }
-    pub fn close(&mut self) -> Result<(), String> {
+
+    fn queue_slot(&self) -> Option<QueueSlot> {
+        #[cfg(test)]
+        if self.stats.aggregate_only {
+            return None;
+        }
+        self.stats.depth.fetch_add(1, Ordering::Relaxed);
+        Some(QueueSlot(self.stats.clone()))
+    }
+
+    fn enqueue(&self, job: Job) -> Result<(), String> {
+        let jobs = self.jobs.as_ref().ok_or("query_transport_closed")?;
+        let mut queued = Queued::from(job);
+        queued.slot = self.queue_slot();
+        jobs.try_send(queued).map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                "query_transport_queue_full".into()
+            }
+            mpsc::TrySendError::Disconnected(_) => "query_transport_closed".into(),
+        })
+    }
+    fn close(&mut self) -> Result<(), String> {
         self.jobs.take();
         match self.worker.take() {
             Some(worker) => worker
@@ -118,10 +312,10 @@ impl Drop for MetadataLane {
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(20);
 
 fn dispatch(
-    receiver: Receiver<Job>,
+    receiver: Receiver<Queued>,
     stopping: &AtomicBool,
     idle: Duration,
-    mut query: impl FnMut(Vec<Lookup>) -> Result<BatchOrigins, String>,
+    mut query: impl FnMut(LookupBatch) -> Result<BatchOrigins, String>,
     mut keepalive: impl FnMut(),
 ) {
     let mut next = None;
@@ -140,18 +334,34 @@ fn dispatch(
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             },
         };
-        match job {
+        if job.expired() {
+            continue;
+        }
+        drop(job.slot);
+        match job.job {
+            Job::Datagram(key, send) => {
+                // This is the UDP loop's complete one-packet batch. No
+                // collection pass, just like a multi-packet group below.
+                let reply = observe(LookupBatch::One([key]), stopping, &mut query)
+                    .next()
+                    .expect("one observation for a datagram");
+                let _ = send.send(reply);
+            }
             Job::Group(keys, send) => {
                 // The whole group was received before enqueue. No timer or split/replay.
-                let _ = send.send(observe(keys, stopping, &mut query).collect());
+                let _ =
+                    send.send(observe(LookupBatch::Group(keys), stopping, &mut query).collect());
             }
             Job::One(first, send) => {
-                let mut keys = Vec::with_capacity(MAX_LOOKUPS);
-                keys.push(first);
+                let mut keys = LookupBatch::One([first]);
                 senders.push(send);
                 while keys.len() < MAX_LOOKUPS {
                     match receiver.try_recv() {
-                        Ok(Job::One(key, send)) => {
+                        Ok(item) if item.expired() => continue,
+                        Ok(Queued {
+                            job: Job::One(key, send),
+                            ..
+                        }) => {
                             keys.push(key);
                             senders.push(send);
                         }
@@ -171,9 +381,9 @@ fn dispatch(
 }
 
 fn observe(
-    keys: Vec<Lookup>,
+    keys: LookupBatch,
     stopping: &AtomicBool,
-    query: &mut impl FnMut(Vec<Lookup>) -> Result<BatchOrigins, String>,
+    query: &mut impl FnMut(LookupBatch) -> Result<BatchOrigins, String>,
 ) -> impl Iterator<Item = Observation> {
     let count = keys.len();
     let started = Instant::now();
@@ -216,8 +426,8 @@ mod tests {
     use super::*;
 
     fn dispatch_now(
-        receiver: Receiver<Job>,
-        query: impl FnMut(Vec<Lookup>) -> Result<BatchOrigins, String>,
+        receiver: Receiver<Queued>,
+        query: impl FnMut(LookupBatch) -> Result<BatchOrigins, String>,
     ) {
         dispatch(
             receiver,
@@ -250,7 +460,7 @@ mod tests {
 
     #[test]
     fn a_stopping_lane_sends_no_keepalive() {
-        let (send, recv) = mpsc::sync_channel::<Job>(1);
+        let (send, recv) = mpsc::sync_channel::<Queued>(1);
         let worker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(80));
             drop(send);
@@ -271,13 +481,19 @@ mod tests {
         let mut replies = Vec::new();
         for i in 0..MAX_LOOKUPS + 1 {
             let (tx, rx) = mpsc::sync_channel(1);
-            send.send(Job::One(
-                Lookup {
-                    protocol: "tcp",
-                    peer: SocketAddr::V4(SocketAddrV4::new([127, 0, 0, 1].into(), 9000 + i as u16)),
-                },
-                tx,
-            ))
+            send.send(
+                Job::One(
+                    Lookup {
+                        protocol: "tcp",
+                        peer: SocketAddr::V4(SocketAddrV4::new(
+                            [127, 0, 0, 1].into(),
+                            9000 + i as u16,
+                        )),
+                    },
+                    tx,
+                )
+                .into(),
+            )
             .unwrap();
             replies.push(rx);
         }
@@ -314,9 +530,10 @@ mod tests {
             protocol: "udp",
             peer: SocketAddr::V4(SocketAddrV4::new([127, 0, 0, 1].into(), p)),
         };
-        send.send(Job::One(key(1), first)).unwrap();
-        send.send(Job::Group(vec![key(2), key(3)], group)).unwrap();
-        send.send(Job::One(key(4), last)).unwrap();
+        send.send(Job::One(key(1), first).into()).unwrap();
+        send.send(Job::Group(vec![key(2), key(3)], group).into())
+            .unwrap();
+        send.send(Job::One(key(4), last).into()).unwrap();
         drop(send);
         dispatch_now(recv, |keys| {
             Ok(BatchOrigins {
@@ -340,27 +557,206 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_holds_every_concurrent_caller_at_the_worker_limits() {
-        // The dispatcher has not started: every possible waiter is still queued.
-        let max_tcp = crate::policy::Limits::default().max_tcp;
-        let (jobs, _receiver) = mpsc::sync_channel(queue_capacity(max_tcp));
-        let lane = MetadataLane {
+    fn stop_drains_a_full_lane_without_starting_another_helper_query() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (jobs, receiver) = mpsc::sync_channel(8);
+        let (entered, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let flag = stopping.clone();
+        let worker = thread::spawn(move || {
+            dispatch(
+                receiver,
+                &flag,
+                KEEPALIVE_IDLE,
+                |_| {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Err("in-flight failure".into())
+                },
+                || {},
+            );
+            Ok(())
+        });
+        let mut lane = MetadataLane {
+            stats: Arc::default(),
+            helper: HelperWatch::default(),
             jobs: Some(jobs),
-            worker: None,
+            worker: Some(worker),
         };
-        let key = |port| Lookup {
-            protocol: "tcp",
+        let key = Lookup {
+            protocol: "udp",
+            peer: "127.0.0.1:32100".parse().unwrap(),
+        };
+        let first = lane.submit(key).unwrap();
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        let queued: Vec<_> = (0..7).map(|_| lane.submit(key).unwrap()).collect();
+        let group = lane.submit_group(&[key; MAX_LOOKUPS]).unwrap();
+        assert_eq!(lane.snapshot()["queue_depth"], 8);
+        assert!(lane.submit(key).is_err());
+        stopping.store(true, Ordering::Release);
+        release.send(()).unwrap();
+        drop(release);
+        lane.close().unwrap();
+        assert_eq!(
+            first.recv().unwrap().origin.unwrap_err(),
+            "in-flight failure"
+        );
+        for reply in queued {
+            assert_eq!(
+                reply.recv().unwrap().origin.unwrap_err(),
+                "ingress is stopping"
+            );
+        }
+        let replies = group.recv().unwrap();
+        assert_eq!(replies.len(), MAX_LOOKUPS);
+        assert!(
+            replies
+                .into_iter()
+                .all(|obs| obs.origin.unwrap_err() == "ingress is stopping")
+        );
+        assert_eq!(lane.snapshot()["queue_depth"], 0);
+        assert_eq!(Arc::strong_count(&lane.stats), 1);
+        assert!(started.try_recv().is_err());
+    }
+
+    #[test]
+    fn full_tcp_queue_does_not_consume_udp_or_dns_capacity() {
+        let max_tcp = crate::policy::Limits::default().max_tcp;
+        let (tx, rx) = mpsc::channel();
+        let lanes = MetadataLanes::start_with(max_tcp, |_, capacity| {
+            // Leave both queues undrained, as if the helpers had stalled.
+            let (jobs, receiver) = mpsc::sync_channel(capacity);
+            tx.send(receiver).unwrap();
+            Ok(MetadataLane {
+                stats: Arc::default(),
+                helper: HelperWatch::default(),
+                jobs: Some(jobs),
+                worker: None,
+            })
+        })
+        .unwrap();
+        let key = |protocol, port| Lookup {
+            protocol,
             peer: SocketAddr::V4(SocketAddrV4::new([127, 0, 0, 1].into(), port)),
         };
-        let mut replies = Vec::new();
-        let waiters = 2 * max_tcp + crate::ingress::MAX_DNS_UDP + 1;
-        for index in 0..waiters {
-            replies.push(lane.submit(key(10_000 + index as u16)).unwrap());
+        let tcp = key("tcp", 10000);
+        let udp = key("udp", 10001);
+        for _ in 0..2 * max_tcp {
+            lanes.submit(tcp).unwrap();
         }
-        assert!(lane.submit_group(&[key(1), key(2)]).is_ok());
         assert_eq!(
-            lane.submit(key(3)).err().as_deref(),
+            lanes.submit(tcp).err().as_deref(),
             Some("query_transport_queue_full")
         );
+        for _ in 0..super::super::MAX_DNS_UDP {
+            lanes.submit(udp).unwrap();
+        }
+        for _ in 0..2 {
+            lanes.submit_group(&[udp; MAX_LOOKUPS]).unwrap();
+        }
+        assert_eq!(
+            lanes.submit(udp).err().as_deref(),
+            Some("query_transport_queue_full")
+        );
+        let snapshot = lanes.snapshot();
+        assert_eq!(snapshot["tcp"]["queue_depth"], 2 * max_tcp);
+        assert_eq!(snapshot["udp"]["queue_depth"], UDP_QUEUE);
+        for protocol in ["tcp", "udp"] {
+            assert_eq!(snapshot[protocol]["queue_rejections"], 1);
+        }
+        assert_eq!(rx.try_iter().count(), 2);
+        assert_eq!(lanes.snapshot()["tcp"]["queue_depth"], 0);
+        assert_eq!(lanes.snapshot()["udp"]["queue_depth"], 0);
+    }
+
+    #[test]
+    fn a_failed_handshake_closes_the_other_worker_before_returning() {
+        for failed in ["wsl-metadata-tcp", "wsl-metadata-udp"] {
+            let (tx, rx) = mpsc::channel();
+            let lanes = MetadataLanes::start_with(1, |name, _| {
+                if name == failed {
+                    return Err("handshake failed".into());
+                }
+                let (jobs, recv) = mpsc::sync_channel(1);
+                let done = tx.clone();
+                let worker = thread::spawn(move || {
+                    assert!(recv.recv().is_err());
+                    done.send(()).unwrap();
+                    Ok(())
+                });
+                Ok(MetadataLane {
+                    stats: Arc::default(),
+                    helper: HelperWatch::default(),
+                    jobs: Some(jobs),
+                    worker: Some(worker),
+                })
+            });
+            assert_eq!(lanes.err().as_deref(), Some("handshake failed"));
+            rx.try_recv().unwrap();
+        }
+    }
+
+    #[test]
+    fn close_joins_both_workers_and_reports_both_errors() {
+        let lanes = MetadataLanes::start_with(1, |name, _| {
+            let (jobs, recv) = mpsc::sync_channel(1);
+            let worker = thread::spawn(move || {
+                assert!(recv.recv().is_err());
+                Err(name.into())
+            });
+            Ok(MetadataLane {
+                stats: Arc::default(),
+                helper: HelperWatch::default(),
+                jobs: Some(jobs),
+                worker: Some(worker),
+            })
+        })
+        .unwrap();
+        let error = lanes.close().unwrap_err();
+        assert!(error.contains("wsl-metadata-tcp") && error.contains("wsl-metadata-udp"));
+    }
+
+    #[test]
+    fn timed_out_lookups_do_not_delay_fresh_traffic() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let key = Lookup {
+            protocol: "udp",
+            peer: "127.0.0.1:1234".parse().unwrap(),
+        };
+        let (one, expired) = mpsc::sync_channel(1);
+        let (group, old_group) = mpsc::sync_channel(1);
+        let (live, reply) = mpsc::sync_channel(1);
+        let stats = Arc::new(QueueStats::default());
+        stats.depth.store(2, Ordering::Relaxed);
+        tx.send(Queued {
+            job: Job::One(key, one),
+            slot: Some(QueueSlot(stats.clone())),
+            expires: Instant::now(),
+        })
+        .unwrap();
+        tx.send(Job::One(key, live).into()).unwrap();
+        tx.send(Queued {
+            job: Job::Group(vec![key; MAX_LOOKUPS], group),
+            slot: Some(QueueSlot(stats.clone())),
+            expires: Instant::now(),
+        })
+        .unwrap();
+        drop(tx);
+        let mut calls = 0;
+        dispatch_now(rx, |keys| {
+            calls += 1;
+            assert_eq!(keys.len(), 1);
+            Ok(BatchOrigins {
+                origins: vec![Some(key.peer)],
+                kernel_read_us: 0,
+                decode_lookup_us: 0,
+            })
+        });
+        assert_eq!(calls, 1);
+        assert!(expired.recv().is_err());
+        assert!(old_group.recv().is_err());
+        assert_eq!(stats.expired.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(reply.recv().unwrap().origin.unwrap(), key.peer);
     }
 }

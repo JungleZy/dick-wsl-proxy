@@ -4,7 +4,10 @@ use std::net::{
     Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc::Receiver};
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    mpsc::{self, Receiver, SyncSender},
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -14,7 +17,7 @@ use crate::plan::Plan;
 use crate::policy::UdpChain;
 use crate::query_bridge::Lookup;
 mod metadata_lane;
-use metadata_lane::{MetadataLane, Observation};
+use metadata_lane::{MetadataLanes, Observation};
 
 mod flow_stats;
 pub(crate) use flow_stats::{FinishedFlow, FlowEvent, FlowSink};
@@ -33,7 +36,7 @@ pub(crate) fn flow_sink_dropped() -> Option<u64> {
     FLOW_SINK.get().map(FlowSink::dropped)
 }
 mod metadata_timing;
-use metadata_timing::MetadataTiming;
+use metadata_timing::{ChainTiming, Timings};
 mod udp_admission;
 use udp_admission::{Retirement as UdpRetirement, UdpActivity};
 mod udp_pump;
@@ -52,7 +55,7 @@ const ACCEPT_BATCH: usize = 16;
 const MAX_WAITING_TCP: usize = 64;
 /// How long a reused guest source port may wait for the previous relay to finish.
 const PEER_REUSE_WAIT: Duration = Duration::from_millis(200);
-const UDP_BATCH: usize = 16;
+const UDP_BATCH: usize = crate::query_bridge::MAX_LOOKUPS;
 const MAX_DNS_UDP: usize = 256;
 const BUFFER_SIZE: usize = 16 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -117,7 +120,7 @@ impl Ingress {
         } else {
             None
         };
-        // Authenticate the transient metadata lane before handing duplicate binds
+        // Authenticate both metadata lanes before handing duplicate binds
         // to the lease owner. A failed handshake must not leave a custody lease.
         // Limits are fixed for this takeover: a later policy change applies
         // to the next start or switch.
@@ -127,11 +130,7 @@ impl Ingress {
                 runtime.policy.limits()
             });
         let shared = Arc::new(Shared::for_plan(plan, limits));
-        let bridge = MetadataLane::start(
-            plan,
-            Arc::clone(&shared.stopping),
-            metadata_lane::queue_capacity(limits.max_tcp),
-        )?;
+        let bridge = MetadataLanes::start(plan, &shared.stopping, limits.max_tcp)?;
         crate::lease::reserve(
             plan,
             &tcp,
@@ -162,10 +161,10 @@ impl Ingress {
             Ok(worker) => worker,
             Err(error) => {
                 shared.request_stop();
-                // Take it out first: closing joins the metadata thread, and the
+                // Take it out first: closing joins the metadata threads, and the
                 // lock must not be held meanwhile.
                 let bridge = lock(&shared.bridge).take();
-                if let Some(mut bridge) = bridge {
+                if let Some(bridge) = bridge {
                     let _ = bridge.close();
                 }
                 let _ = crate::lease::release(&plan);
@@ -199,7 +198,7 @@ impl Ingress {
                     shared.request_stop();
                     let _ = worker.join();
                     let bridge = lock(&shared.bridge).take();
-                    if let Some(mut bridge) = bridge {
+                    if let Some(bridge) = bridge {
                         let _ = bridge.close();
                     }
                     let _ = crate::lease::release(&lease_plan);
@@ -217,8 +216,8 @@ impl Ingress {
     }
 
     /// Stops forwarding, joins all workers, and releases this owner's binds.
-    /// Metadata queries and connects have bounded deadlines. The metadata process
-    /// is closed only after every forwarding worker has drained.
+    /// Metadata queries and connects have bounded deadlines. The metadata helpers
+    /// are closed only after every forwarding worker has drained.
     pub fn stop(&mut self) -> Result<(), String> {
         self.shared.request_stop();
         if let Some(worker) = self.worker.take() {
@@ -236,10 +235,10 @@ impl Ingress {
             }
         }
         // In a 2024 `if let` the scrutinee's guard would live through the whole
-        // block, holding the lock while `close` joins the metadata thread and
-        // ends wsl.exe. Take the bridge out first.
+        // block, holding the lock while `close` joins the metadata threads and
+        // ends both helpers. Take the bridge out first.
         let bridge = lock(&self.shared.bridge).take();
-        if let Some(mut bridge) = bridge
+        if let Some(bridge) = bridge
             && let Err(error) = bridge.close()
         {
             self.shared.fail(error);
@@ -283,6 +282,8 @@ impl Ingress {
             "stopping": self.shared.is_stopping(),
             "counters": &*lock(&self.shared.counters),
             "metadata_latency": lock(&self.shared.timing).snapshot(),
+            "metadata_lanes": lock(&self.shared.bridge).as_ref().map(MetadataLanes::snapshot),
+            "chain_setup": {"tcp": self.shared.tcp_setup.snapshot(), "udp": self.shared.udp_setup.snapshot()},
             "connections": connections,
             "traffic": traffic,
         })
@@ -366,10 +367,12 @@ struct Shared {
     stopping: Arc<AtomicBool>,
     failure: Mutex<Option<String>>,
     active: Mutex<HashMap<SocketAddrV4, ActiveTcp>>,
-    bridge: Mutex<Option<MetadataLane>>,
+    bridge: Mutex<Option<MetadataLanes>>,
     dns_udp_active: std::sync::atomic::AtomicUsize,
     counters: Mutex<HealthCounters>,
-    timing: Mutex<MetadataTiming>,
+    timing: Mutex<Timings>,
+    tcp_setup: ChainTiming,
+    udp_setup: Arc<ChainTiming>,
     flows: Arc<FlowStats>,
 }
 
@@ -400,7 +403,9 @@ impl Shared {
             bridge: Mutex::new(None),
             dns_udp_active: std::sync::atomic::AtomicUsize::new(0),
             counters: Mutex::new(HealthCounters::default()),
-            timing: Mutex::new(MetadataTiming::default()),
+            timing: Mutex::default(),
+            tcp_setup: ChainTiming::default(),
+            udp_setup: Arc::default(),
             flows: Arc::new(flows),
         }
     }
@@ -624,9 +629,51 @@ impl Drop for TcpWorkers {
     }
 }
 
-struct PendingDestination {
-    started: Instant,
-    observation: Result<Receiver<Observation>, String>,
+fn valid_peer(plan: &Plan, peer: SocketAddr) -> bool {
+    peer.port() != 0
+        && match peer {
+            SocketAddr::V4(peer) => peer.ip() == &plan.guest,
+            SocketAddr::V6(peer) => plan.ipv6.as_ref().is_some_and(|v6| peer.ip() == &v6.guest),
+        }
+}
+
+/// Submit under the lifecycle lock, then release it before waiting. A stalled
+/// helper must never hold up the other protocol or the protection watcher.
+fn submit_metadata<T>(
+    shared: &Shared,
+    submit: impl FnOnce(&MetadataLanes) -> Result<T, String>,
+) -> Result<T, String> {
+    let lanes = lock(&shared.bridge);
+    submit(
+        lanes
+            .as_ref()
+            .ok_or("query_transport_closed: metadata bridge is closed")?,
+    )
+}
+
+fn wait_metadata<T>(
+    rx: &Receiver<T>,
+    timeout: Duration,
+    shared: &Shared,
+    protocol: &str,
+) -> Result<T, String> {
+    rx.recv_timeout(timeout).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => {
+            lock(&shared.timing).timeout(protocol);
+            "query_transport_timeout".to_owned()
+        }
+        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+            "query_transport_dispatch_closed".to_owned()
+        }
+    })
+}
+
+fn lookup_one(plan: &Plan, key: Lookup, shared: &Shared) -> Result<Observation, String> {
+    if shared.is_stopping() || !valid_peer(plan, key.peer) {
+        return Err("unauthorized ingress peer or stopped ingress".into());
+    }
+    let reply = submit_metadata(shared, |lanes| lanes.submit(key))?;
+    wait_metadata(&reply, METADATA_WAIT_TIMEOUT, shared, key.protocol)
 }
 
 fn destination(
@@ -635,127 +682,95 @@ fn destination(
     peer: SocketAddrV4,
     shared: &Shared,
 ) -> Result<SocketAddrV4, String> {
-    finish_destination(
-        plan,
-        protocol,
-        submit_destination(plan, protocol, peer, shared),
-        shared,
-    )
-}
-
-fn submit_destination(
-    plan: &Plan,
-    protocol: &'static str,
-    peer: SocketAddrV4,
-    shared: &Shared,
-) -> PendingDestination {
     let started = Instant::now();
-    let observation = if shared.is_stopping() || peer.ip() != &plan.guest || peer.port() == 0 {
-        Err("unauthorized ingress peer or stopped ingress".into())
-    } else {
-        lock(&shared.bridge)
-            .as_ref()
-            .ok_or_else(|| "query_transport_closed: metadata bridge is closed".to_owned())
-            .and_then(|lane| {
-                lane.submit(Lookup {
-                    protocol,
-                    peer: SocketAddr::V4(peer),
-                })
-            })
-    };
-    PendingDestination {
-        started,
-        observation,
-    }
-}
-
-fn finish_destination(
-    plan: &Plan,
-    protocol: &str,
-    pending: PendingDestination,
-    shared: &Shared,
-) -> Result<SocketAddrV4, String> {
-    let observation = pending.observation.and_then(|rx| {
-        rx.recv_timeout(METADATA_WAIT_TIMEOUT)
-            .map_err(|error| match error {
-                std::sync::mpsc::RecvTimeoutError::Timeout => "query_transport_timeout".to_owned(),
-                std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                    "query_transport_dispatch_closed".to_owned()
-                }
-            })
-    });
-    finish_observation(plan, protocol, pending.started, observation, shared)
+    let observation = lookup_one(
+        plan,
+        Lookup {
+            protocol,
+            peer: peer.into(),
+        },
+        shared,
+    );
+    finish_observation(plan, protocol, started, observation, shared)
 }
 
 struct DestinationGroup {
     started: Instant,
-    observations: Result<std::vec::IntoIter<Observation>, String>,
+    observations: Result<Observations, String>,
+}
+
+enum Observations {
+    One(Option<Observation>),
+    Batch(std::vec::IntoIter<Observation>),
 }
 
 impl DestinationGroup {
-    fn next(&mut self, plan: &Plan, shared: &Shared) -> Result<SocketAddrV4, String> {
-        let observation = match &mut self.observations {
-            Ok(observations) => observations
-                .next()
-                .ok_or_else(|| "query_transport_incomplete_group".to_owned()),
-            Err(error) => Err(error.clone()),
-        };
-        finish_observation(plan, "udp", self.started, observation, shared)
+    fn take_observation(&mut self) -> Result<Observation, String> {
+        match &mut self.observations {
+            Ok(Observations::One(one)) => one.take(),
+            Ok(Observations::Batch(batch)) => batch.next(),
+            Err(error) => return Err(error.clone()),
+        }
+        .ok_or_else(|| "query_transport_incomplete_group".to_owned())
     }
 
-    #[expect(
-        dead_code,
-        reason = "the IPv6 worker does not batch UDP observations yet"
-    )]
+    fn next(&mut self, plan: &Plan, shared: &Shared) -> Result<SocketAddrV4, String> {
+        finish_observation(plan, "udp", self.started, self.take_observation(), shared)
+    }
+
     fn next_v6(&mut self, plan: &Plan, shared: &Shared) -> Result<SocketAddrV6, String> {
-        let observation = match &mut self.observations {
-            Ok(observations) => observations
-                .next()
-                .ok_or_else(|| "query_transport_incomplete_group".to_owned()),
-            Err(error) => Err(error.clone()),
-        };
-        finish_observation_v6(plan, "udp", self.started, observation, shared)
+        finish_observation_v6(plan, "udp", self.started, self.take_observation(), shared)
     }
 }
 
-fn destination_group(plan: &Plan, keys: &[Lookup], shared: &Shared) -> DestinationGroup {
-    let started = Instant::now();
-    let receiver = if shared.is_stopping()
-        || keys.iter().any(|key| {
-            !matches!(
-                key.peer,
-                SocketAddr::V4(peer) if peer.ip() == &plan.guest && peer.port() != 0
-            )
-        }) {
-        Err("unauthorized ingress peer or stopped ingress".into())
-    } else {
-        lock(&shared.bridge)
-            .as_ref()
-            .ok_or_else(|| "query_transport_closed: metadata bridge is closed".to_owned())
-            .and_then(|lane| lane.submit_group(keys))
-    };
-    let observations = receiver
-        .and_then(|rx| {
-            rx.recv_timeout(METADATA_WAIT_TIMEOUT)
-                .map_err(|error| match error {
-                    std::sync::mpsc::RecvTimeoutError::Timeout => {
-                        "query_transport_timeout".to_owned()
-                    }
-                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                        "query_transport_dispatch_closed".to_owned()
+/// One synchronous caller per UDP loop. Reuse its empty response channel
+/// only after consuming the exact reply. Timeout or enqueue failure drops
+/// both ends, so a late response can never authorize a subsequent packet.
+#[derive(Default)]
+struct UdpQueries {
+    reply: Option<(SyncSender<Observation>, Receiver<Observation>)>,
+}
+
+impl UdpQueries {
+    fn single(
+        &mut self,
+        key: Lookup,
+        shared: &Shared,
+        timeout: Duration,
+    ) -> Result<Observation, String> {
+        let (tx, rx) = self.reply.take().unwrap_or_else(|| mpsc::sync_channel(1));
+        submit_metadata(shared, |lanes| lanes.submit_datagram(key, tx.clone()))?;
+        let observation = wait_metadata(&rx, timeout, shared, "udp")?;
+        self.reply = Some((tx, rx));
+        Ok(observation)
+    }
+
+    fn lookup(&mut self, plan: &Plan, keys: &[Lookup], shared: &Shared) -> DestinationGroup {
+        let started = Instant::now();
+        let observations = if shared.is_stopping()
+            || keys
+                .iter()
+                .any(|key| key.protocol != "udp" || !valid_peer(plan, key.peer))
+        {
+            Err("unauthorized ingress peer or stopped ingress".into())
+        } else if let [key] = keys {
+            self.single(*key, shared, METADATA_WAIT_TIMEOUT)
+                .map(|obs| Observations::One(Some(obs)))
+        } else {
+            submit_metadata(shared, |lanes| lanes.submit_group(keys))
+                .and_then(|rx| wait_metadata(&rx, METADATA_WAIT_TIMEOUT, shared, "udp"))
+                .and_then(|obs| {
+                    if obs.len() == keys.len() {
+                        Ok(Observations::Batch(obs.into_iter()))
+                    } else {
+                        Err("query_transport_incomplete_group".to_owned())
                     }
                 })
-        })
-        .and_then(|observations| {
-            if observations.len() == keys.len() {
-                Ok(observations.into_iter())
-            } else {
-                Err("query_transport_incomplete_group".to_owned())
-            }
-        });
-    DestinationGroup {
-        started,
-        observations,
+        };
+        DestinationGroup {
+            started,
+            observations,
+        }
     }
 }
 
@@ -769,6 +784,7 @@ fn finish_observation(
     let result = observation
         .and_then(|obs| {
             lock(&shared.timing).observe(
+                protocol,
                 obs.started.saturating_duration_since(started),
                 obs.elapsed,
                 obs.batch,
@@ -808,6 +824,7 @@ fn finish_observation_v6(
     let result = observation
         .and_then(|obs| {
             lock(&shared.timing).observe(
+                protocol,
                 obs.started.saturating_duration_since(started),
                 obs.elapsed,
                 obs.batch,
@@ -1017,11 +1034,11 @@ fn admit_tcp(
 
 /// Ends the whole ingress worker when one half of it leaves, whichever way:
 /// a return, `?` or a panic. The other half then sees the stop and returns.
-struct StopOnExit<'a>(&'a Shared);
+struct StopOnExit<'a>(&'a dyn Fn());
 
 impl Drop for StopOnExit<'_> {
     fn drop(&mut self) {
-        self.0.request_stop();
+        (self.0)();
     }
 }
 
@@ -1038,7 +1055,7 @@ fn run(
 ) -> Result<(), String> {
     let relay = (Arc::clone(&plan), Arc::clone(&shared), runtime.clone());
     run_halves(
-        &shared,
+        || shared.request_stop(),
         || accept_tcp(&plan, &listener, &shared, runtime.as_ref()),
         move || relay_udp(relay.0, udp, relay.1, relay.2),
     )
@@ -1048,7 +1065,7 @@ fn run(
 /// returns the first failure: either half leaving stops the other, which
 /// then returns without one.
 fn run_halves(
-    shared: &Shared,
+    stop: impl Fn() + Sync,
     accept: impl FnOnce() -> Result<(), String> + Send,
     relay: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1056,12 +1073,12 @@ fn run_halves(
         let accepting = thread::Builder::new()
             .name("m1-accept".into())
             .spawn_scoped(scope, || {
-                let _stop = StopOnExit(shared);
+                let _stop = StopOnExit(&stop);
                 accept()
             })
             .map_err(|error| format!("start TCP accept worker: {error}"))?;
         let relayed = {
-            let _stop = StopOnExit(shared);
+            let _stop = StopOnExit(&stop);
             relay()
         };
         let accepted = accepting
@@ -1205,6 +1222,7 @@ fn relay_udp(
     };
     let mut flows: BTreeMap<SocketAddrV4, UdpFlow> = BTreeMap::new();
     let mut pump = UdpPump::new();
+    let mut queries = UdpQueries::default();
     let mut pending = Vec::with_capacity(UDP_BATCH);
     let mut keys = Vec::with_capacity(UDP_BATCH);
     // Dropped on every exit, including `?`: joins running setups.
@@ -1260,8 +1278,7 @@ fn relay_udp(
                 peer: SocketAddr::V4(peer),
             });
         }
-        let mut observations =
-            (!pending.is_empty()).then(|| destination_group(&plan, &keys, &shared));
+        let mut observations = (!pending.is_empty()).then(|| queries.lookup(&plan, &keys, &shared));
         for (slot, size, peer) in pending.drain(..) {
             let datagram = &pump.buffers[slot];
             let origin = match observations
@@ -1449,7 +1466,7 @@ fn relay_udp(
         if !pump.is_empty() {
             keys.clear();
             keys.extend(pump.keys());
-            let observations = destination_group(&plan, &keys, &shared);
+            let observations = queries.lookup(&plan, &keys, &shared);
             pump.forward(
                 &plan,
                 runtime.as_deref(),
@@ -1460,7 +1477,7 @@ fn relay_udp(
             );
         }
         if !made_progress && !shared.is_stopping() {
-            udp_pump::wait(&udp, &mut flows, &shared)?;
+            udp_pump::wait(&udp, &mut flows, &shared, chain_setups.poll_timeout())?;
         }
     }
     for flow in flows.values() {
@@ -1839,8 +1856,9 @@ fn start_chain_setup<K: Ord + Copy + Send + 'static>(
         return;
     }
     let chain_runtime = Arc::clone(runtime);
+    let timing = shared.udp_setup.clone();
     if let Err((stats, refused)) = setups.start(peer, origin, datagram, stats, move || {
-        chain_runtime.chain_udp(destination)
+        timing.measure(|| chain_runtime.chain_udp(destination))
     }) {
         stats.failed();
         if refused == Refused::Full {

@@ -32,6 +32,39 @@ pub(crate) struct Lookup {
     pub peer: SocketAddr,
 }
 
+/// Keep an isolated lookup inline all the way to the stdio worker. Both
+/// variants serialize to the same JSON array expected by the guest.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum LookupBatch {
+    One([Lookup; 1]),
+    Group(Vec<Lookup>),
+}
+
+impl LookupBatch {
+    pub(crate) fn push(&mut self, key: Lookup) {
+        match self {
+            Self::One([first]) => {
+                let mut keys = Vec::with_capacity(MAX_LOOKUPS);
+                keys.extend([*first, key]);
+                *self = Self::Group(keys);
+            }
+            Self::Group(keys) => keys.push(key),
+        }
+    }
+}
+
+impl std::ops::Deref for LookupBatch {
+    type Target = [Lookup];
+
+    fn deref(&self) -> &[Lookup] {
+        match self {
+            Self::One(keys) => keys,
+            Self::Group(keys) => keys,
+        }
+    }
+}
+
 /// Guest durations per physical batch, measured with a monotonic clock.
 /// `kernel_read_us` covers fresh Conntrack socket construction, one exact
 /// reply-tuple request per lookup with its envelope validation, decoding and
@@ -49,7 +82,7 @@ pub struct BatchOrigins {
 #[derive(Serialize)]
 struct Query {
     id: u64,
-    lookups: Vec<Lookup>,
+    lookups: LookupBatch,
 }
 
 #[cfg(any(windows, test))]
@@ -145,11 +178,35 @@ fn origin_allowed(plan: &Plan, origin: SocketAddr) -> bool {
     }
 }
 
+/// A local exit hint for the protection scheduler. A dead wsl.exe can
+/// mean the distribution restarted, but only a guest inspection can prove
+/// loss. Holding this handle never keeps the child or distribution alive.
+#[derive(Clone, Default)]
+pub(crate) struct HelperWatch {
+    restarts: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(windows)]
+    process: std::sync::Arc<std::sync::Mutex<std::sync::Weak<windows::Process>>>,
+}
+
+impl HelperWatch {
+    pub(crate) fn restarts(&self) -> u64 {
+        self.restarts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(any(windows, test))]
+    fn restarted(&self) {
+        self.restarts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A bounded, ordered, read-only stdio batch, never a guest service or listener.
 /// While the ingress runs, an idle lane keeps a live helper with empty requests
 /// ([`QueryBridge::keepalive`]); a helper that exited anyway (its deadline passed,
 /// the target stopped) is reaped, and the next query starts a fresh guarded batch.
 pub struct QueryBridge {
+    #[cfg(windows)]
+    watch: HelperWatch,
     #[cfg(windows)]
     plan: Plan,
     #[cfg(windows)]
@@ -159,11 +216,12 @@ pub struct QueryBridge {
 }
 
 impl QueryBridge {
-    pub fn open(plan: &Plan) -> Result<Self, String> {
+    pub fn open(plan: &Plan, watch: HelperWatch) -> Result<Self, String> {
         #[cfg(windows)]
         {
-            let transport = windows::Transport::open(plan)?;
+            let transport = windows::Transport::open(plan, &watch)?;
             Ok(Self {
+                watch,
                 plan: plan.clone(),
                 transport: Some(transport),
                 reopen_after: None,
@@ -171,77 +229,86 @@ impl QueryBridge {
         }
         #[cfg(not(windows))]
         {
-            let _ = plan;
+            let _ = (plan, watch);
             Err("unsupported_platform: Windows host required".into())
         }
     }
 
     /// A failed lookup keeps the batch usable. A transport failure discards it;
     /// only a subsequent request may reopen it, never replaying a sent request.
-    pub fn query_batch(&mut self, lookups: Vec<Lookup>) -> Result<BatchOrigins, String> {
+    pub fn query_batch(&mut self, lookups: LookupBatch) -> Result<BatchOrigins, String> {
         #[cfg(windows)]
         {
-            if lookups.is_empty()
-                || lookups.len() > MAX_LOOKUPS
-                || lookups.iter().any(|key| {
-                    !matches!(key.protocol, "tcp" | "udp")
-                        || !match key.peer {
-                            SocketAddr::V4(peer) => peer.ip() == &self.plan.guest,
-                            SocketAddr::V6(peer) => self
-                                .plan
-                                .ipv6
-                                .as_ref()
-                                .is_some_and(|ipv6| peer.ip() == &ipv6.guest),
-                        }
-                        || key.peer.port() == 0
-                })
-            {
-                return Err("query_lookup_invalid_batch".into());
-            }
-            if self.transport.as_ref().is_none_or(|batch| !batch.active()) {
-                if self
-                    .reopen_after
-                    .is_some_and(|deadline| std::time::Instant::now() < deadline)
-                {
-                    return Err("query_transport_reopen_cooldown".into());
-                }
-                self.close()?;
-                match windows::Transport::open(&self.plan) {
-                    Ok(transport) => {
-                        self.transport = Some(transport);
-                        self.reopen_after = None;
-                    }
-                    Err(error) => {
-                        self.reopen_after =
-                            Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
-                        return Err(error);
-                    }
-                }
-            }
-            let result = self
-                .transport
-                .as_mut()
-                .expect("a transport was opened above")
-                .query(lookups, &self.plan);
-            if result
-                .as_ref()
-                .is_err_and(|error| error.starts_with("query_transport_"))
-            {
-                // Keep a short backoff after a transport failure so a transient
-                // WSL helper crash does not freeze the target for half a minute.
-                self.reopen_after =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
-                if let Err(close_error) = self.close() {
-                    return Err(format!("{}; {close_error}", result.unwrap_err()));
-                }
-            }
-            result
+            self.query_batch_with(lookups, windows::Transport::open)
         }
         #[cfg(not(windows))]
         {
             let _ = lookups;
             Err("unsupported_platform: Windows host required".into())
         }
+    }
+
+    #[cfg(windows)]
+    fn query_batch_with(
+        &mut self,
+        lookups: LookupBatch,
+        reopen: impl FnOnce(&Plan, &HelperWatch) -> Result<windows::Transport, String>,
+    ) -> Result<BatchOrigins, String> {
+        if lookups.is_empty()
+            || lookups.len() > MAX_LOOKUPS
+            || lookups.iter().any(|key| {
+                !matches!(key.protocol, "tcp" | "udp")
+                    || !match key.peer {
+                        SocketAddr::V4(peer) => peer.ip() == &self.plan.guest,
+                        SocketAddr::V6(peer) => self
+                            .plan
+                            .ipv6
+                            .as_ref()
+                            .is_some_and(|ipv6| peer.ip() == &ipv6.guest),
+                    }
+                    || key.peer.port() == 0
+            })
+        {
+            return Err("query_lookup_invalid_batch".into());
+        }
+        if self.transport.as_ref().is_none_or(|batch| !batch.active()) {
+            if self
+                .reopen_after
+                .is_some_and(|deadline| std::time::Instant::now() < deadline)
+            {
+                return Err("query_transport_reopen_cooldown".into());
+            }
+            self.close()?;
+            match reopen(&self.plan, &self.watch) {
+                Ok(transport) => {
+                    self.transport = Some(transport);
+                    self.watch.restarted();
+                    self.reopen_after = None;
+                }
+                Err(error) => {
+                    self.reopen_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                    return Err(error);
+                }
+            }
+        }
+        let result = self
+            .transport
+            .as_mut()
+            .expect("a transport was opened above")
+            .query(lookups, &self.plan);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.starts_with("query_transport_"))
+        {
+            // Keep a short backoff after a transport failure so a transient
+            // WSL helper crash does not freeze the target for half a minute.
+            self.reopen_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+            if let Err(close_error) = self.close() {
+                return Err(format!("{}; {close_error}", result.unwrap_err()));
+            }
+        }
+        result
     }
 
     /// Keeps a live helper from reaching its idle deadline with an empty
@@ -253,9 +320,10 @@ impl QueryBridge {
         #[cfg(windows)]
         {
             let Some(transport) = self.transport.as_mut().filter(|batch| batch.active()) else {
+                self.close()?;
                 return Ok(false);
             };
-            let result = transport.query(Vec::new(), &self.plan);
+            let result = transport.query(LookupBatch::Group(Vec::new()), &self.plan);
             // No reopen cooldown: nothing waits on a keepalive, and the next
             // real lookup should simply start a fresh helper.
             if let Err(error) = &result
@@ -294,8 +362,8 @@ impl Drop for QueryBridge {
 #[cfg(windows)]
 mod windows {
     use super::{
-        BOOTSTRAP, BOOTSTRAP_LIMIT, BatchOrigins, Lookup, Plan, Query, REQUEST_LIMIT, Response,
-        read_response,
+        BOOTSTRAP, BOOTSTRAP_LIMIT, BatchOrigins, LookupBatch, Plan, Query, REQUEST_LIMIT,
+        Response, read_response,
     };
     use serde::Serialize;
     use std::io::{BufReader, Write};
@@ -318,9 +386,16 @@ mod windows {
         fn CancelSynchronousIo(thread: *mut std::ffi::c_void) -> i32;
     }
 
-    struct Process(Mutex<Child>);
+    pub(super) struct Process(Mutex<Child>);
 
     impl Process {
+        pub(super) fn exited(&self) -> bool {
+            // A close in progress already holds this lock. Never wait for it.
+            self.0
+                .try_lock()
+                .is_ok_and(|mut child| matches!(child.try_wait(), Ok(Some(_))))
+        }
+
         fn terminate(&self) -> Result<(), String> {
             let mut child = self.0.lock().unwrap_or_else(|error| error.into_inner());
             if matches!(child.try_wait(), Ok(Some(_))) {
@@ -358,7 +433,7 @@ mod windows {
     }
 
     impl Transport {
-        pub(super) fn open(plan: &Plan) -> Result<Self, String> {
+        pub(super) fn open(plan: &Plan, watch: &super::HelperWatch) -> Result<Self, String> {
             plan.target
                 .id
                 .strip_prefix('{')
@@ -393,7 +468,7 @@ mod windows {
             let directory = executable
                 .parent()
                 .ok_or("query_transport_invalid_wsl_path")?;
-            let mut child = Command::new(&executable)
+            let child = Command::new(&executable)
                 .current_dir(directory)
                 .args([
                     "--distribution-id",
@@ -416,6 +491,14 @@ mod windows {
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|error| format!("query_transport_start_failed: {error}"))?;
+            Self::from_child(child, initial, watch)
+        }
+
+        pub(super) fn from_child(
+            mut child: Child,
+            initial: Vec<u8>,
+            watch: &super::HelperWatch,
+        ) -> Result<Self, String> {
             let input = child.stdin.take().expect("piped stdin was requested");
             let output = child.stdout.take().expect("piped stdout was requested");
             let process = Arc::new(Process(Mutex::new(child)));
@@ -442,7 +525,11 @@ mod windows {
             };
             let ready = transport.receive(START_DEADLINE);
             match ready {
-                Ok(Response::Ready {}) => Ok(transport),
+                Ok(Response::Ready {}) => {
+                    *watch.process.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Arc::downgrade(&transport.process);
+                    Ok(transport)
+                }
                 Ok(Response::Fatal { error }) => {
                     Err(format!("query_transport_guard_failed: {error}"))
                 }
@@ -458,6 +545,9 @@ mod windows {
                     .worker
                     .as_ref()
                     .is_some_and(|worker| !worker.is_finished())
+                // The stdio worker can still be waiting for its next request
+                // after the child has exited. Do not spend a lookup on a dead pipe.
+                && !self.process.exited()
         }
 
         fn receive(&self, deadline: Duration) -> Result<Response, String> {
@@ -471,7 +561,7 @@ mod windows {
 
         pub(super) fn query(
             &mut self,
-            lookups: Vec<Lookup>,
+            lookups: LookupBatch,
             plan: &Plan,
         ) -> Result<BatchOrigins, String> {
             let count = lookups.len();

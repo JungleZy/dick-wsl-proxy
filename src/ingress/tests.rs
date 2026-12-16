@@ -453,10 +453,9 @@ fn udp_flow_keeps_source_for_multiple_and_empty_datagrams() {
     }
 }
 
-#[test]
-fn unavailable_metadata_never_falls_back_to_an_enumerated_origin() {
+fn metadata_plan() -> Plan {
     let guest = Ipv4Addr::new(172, 20, 0, 2);
-    let plan = Plan {
+    Plan {
         target: crate::host::Distro {
             id: "test-id".into(),
             name: "test-distro".into(),
@@ -472,7 +471,160 @@ fn unavailable_metadata_never_falls_back_to_an_enumerated_origin() {
         system_dns: None,
         cookie: 1,
         ipv6: None,
+    }
+}
+
+#[test]
+fn ipv4_udp_and_dns_rechecks_continue_while_tcp_lookup_is_stalled() {
+    use crate::query_bridge::{BatchOrigins, LookupBatch};
+    use std::sync::mpsc;
+    let plan = metadata_plan();
+    let peer = SocketAddrV4::new(plan.guest, 49152);
+    let origin = plan.origins[0];
+    let shared = Shared::new();
+    let (entered, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    *lock(&shared.bridge) = Some(MetadataLanes::fixture(
+        move |keys| {
+            assert_eq!(keys[0].protocol, "tcp");
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(6)).unwrap();
+            Err("query_transport_test".into())
+        },
+        move |keys| {
+            assert!(keys.iter().all(|key| key.protocol == "udp"));
+            assert_eq!(matches!(keys, LookupBatch::One(_)), keys.len() == 1);
+            Ok(BatchOrigins {
+                origins: vec![Some(origin.into()); keys.len()],
+                kernel_read_us: 1,
+                decode_lookup_us: 0,
+            })
+        },
+    ));
+    thread::scope(|scope| {
+        let tcp = scope.spawn(|| destination(&plan, "tcp", peer, &shared));
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let key = Lookup {
+            protocol: "udp",
+            peer: peer.into(),
+        };
+        let mut queries = UdpQueries::default();
+        let mut single = queries.lookup(&plan, &[key], &shared);
+        assert!(matches!(single.observations, Ok(Observations::One(_))));
+        assert_eq!(single.next(&plan, &shared), Ok(origin));
+        assert!(single.take_observation().is_err());
+        let mut group = queries.lookup(&plan, &[key; UDP_BATCH], &shared);
+        for _ in 0..UDP_BATCH {
+            assert_eq!(group.next(&plan, &shared), Ok(origin));
+        }
+        // The extra DNS response authorization is a single UDP query.
+        assert_eq!(destination(&plan, "udp", peer, &shared), Ok(origin));
+        release.send(()).unwrap();
+        assert_eq!(tcp.join().unwrap().unwrap_err(), "query_transport_test");
+    });
+    assert_eq!(lock(&shared.timing).snapshot()["batches"], 4);
+    let counters = lock(&shared.counters);
+    assert_eq!(counters.metadata_successes, UDP_BATCH as u64 + 2);
+    assert_eq!(counters.metadata_udp_failures, 0);
+    assert_eq!(counters.metadata_tcp_failures, 1);
+}
+
+#[test]
+fn single_udp_lookups_never_reuse_an_earlier_answer_or_skip_peer_checks() {
+    use crate::query_bridge::BatchOrigins;
+    let plan = metadata_plan();
+    let shared = Shared::new();
+    let peer = SocketAddrV4::new(plan.guest, 49152);
+    let origin = plan.origins[0];
+    let mut answers = [Some(origin.into()), None, Some(plan.ingress.into())].into_iter();
+    let key = Lookup {
+        protocol: "udp",
+        peer: peer.into(),
     };
+    *lock(&shared.bridge) = Some(MetadataLanes::udp_fixture(move |keys| {
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].peer, key.peer);
+        Ok(BatchOrigins {
+            origins: vec![answers.next().unwrap()],
+            kernel_read_us: 0,
+            decode_lookup_us: 0,
+        })
+    }));
+    let mut queries = UdpQueries::default();
+    let mut lookup = |key| queries.lookup(&plan, &[key], &shared).next(&plan, &shared);
+    assert_eq!(lookup(key), Ok(origin));
+    assert!(lookup(key).unwrap_err().contains("mapping_missing"));
+    assert!(lookup(key).unwrap_err().contains("no longer authorized"));
+    for invalid in [
+        Lookup {
+            protocol: "tcp",
+            ..key
+        },
+        Lookup {
+            peer: SocketAddrV4::new(plan.guest, 0).into(),
+            ..key
+        },
+        Lookup {
+            peer: "192.0.2.3:49152".parse().unwrap(),
+            ..key
+        },
+    ] {
+        assert!(lookup(invalid).unwrap_err().contains("unauthorized"));
+    }
+    shared.request_stop();
+    assert!(lookup(key).unwrap_err().contains("stopped"));
+    assert_eq!(lock(&shared.timing).snapshot()["batches"], 3);
+}
+
+#[test]
+fn a_late_udp_lookup_cannot_authorize_the_next_datagram_on_the_same_port() {
+    use crate::query_bridge::BatchOrigins;
+    let mut plan = metadata_plan();
+    let first = plan.origins[0];
+    let second = SocketAddrV4::new(plan.guest, 8443);
+    plan.origins.push(second);
+    let key = Lookup {
+        protocol: "udp",
+        peer: SocketAddrV4::new(plan.guest, 49152).into(),
+    };
+    let shared = Shared::new();
+    let (release, wait) = mpsc::channel();
+    let mut answers = [first, second].into_iter();
+    *lock(&shared.bridge) = Some(MetadataLanes::udp_fixture(move |_| {
+        let origin = answers.next().unwrap();
+        if origin == first {
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        Ok(BatchOrigins {
+            origins: vec![Some(origin.into())],
+            kernel_read_us: 0,
+            decode_lookup_us: 0,
+        })
+    }));
+    let mut queries = UdpQueries::default();
+    assert_eq!(
+        queries
+            .single(key, &shared, Duration::ZERO)
+            .err()
+            .as_deref(),
+        Some("query_transport_timeout")
+    );
+    assert!(queries.reply.is_none());
+    let timings = lock(&shared.timing).snapshot();
+    assert_eq!(timings["udp"]["timeouts"], 1);
+    assert_eq!(timings["tcp"]["timeouts"], 0);
+    release.send(()).unwrap();
+    assert_eq!(
+        queries.lookup(&plan, &[key], &shared).next(&plan, &shared),
+        Ok(second)
+    );
+    assert!(queries.reply.is_some());
+}
+
+#[test]
+fn unavailable_metadata_never_falls_back_to_an_enumerated_origin() {
+    let plan = metadata_plan();
+    let guest = plan.guest;
     let shared = Shared::new();
     let peer = SocketAddrV4::new(guest, 49152);
     for protocol in ["tcp", "udp"] {
@@ -495,7 +647,7 @@ fn unavailable_metadata_never_falls_back_to_an_enumerated_origin() {
     let now = Instant::now();
     flow.activity.sent(now);
     for _ in 0..2 {
-        let mut observations = destination_group(
+        let mut observations = UdpQueries::default().lookup(
             &plan,
             &[Lookup {
                 protocol: "udp",
@@ -1042,7 +1194,7 @@ fn idle_until_stopped(shared: &Shared) -> Result<(), String> {
 fn either_ingress_half_failing_stops_the_other_and_its_error_is_returned() {
     let shared = Shared::new();
     let result = run_halves(
-        &shared,
+        || shared.request_stop(),
         || idle_until_stopped(&shared),
         || Err("udp half failed".into()),
     );
@@ -1051,7 +1203,7 @@ fn either_ingress_half_failing_stops_the_other_and_its_error_is_returned() {
 
     let shared = Shared::new();
     let result = run_halves(
-        &shared,
+        || shared.request_stop(),
         || Err("accept half failed".into()),
         || idle_until_stopped(&shared),
     );
@@ -1060,7 +1212,7 @@ fn either_ingress_half_failing_stops_the_other_and_its_error_is_returned() {
     // A panicking accept half is an error for the worker, not a hang.
     let shared = Shared::new();
     let result = run_halves(
-        &shared,
+        || shared.request_stop(),
         || -> Result<(), String> { panic!("test accept half panic") },
         || idle_until_stopped(&shared),
     );
@@ -1095,7 +1247,7 @@ fn a_connection_is_accepted_while_the_udp_half_is_stuck() {
     thread::scope(|scope| {
         let worker = scope.spawn(move || {
             run_halves(
-                shared_ref,
+                || shared_ref.request_stop(),
                 || accept_tcp(plan_ref, listener_ref, shared_ref, None),
                 // Stuck, as on a metadata lookup that does not come back.
                 move || {
@@ -1123,4 +1275,145 @@ fn a_connection_is_accepted_while_the_udp_half_is_stuck() {
         assert_eq!(worker.join().unwrap(), Ok(()));
     });
     assert!(shared.is_stopping());
+}
+
+/// Run the real accept, relay, lookup and stop paths with loopback origins.
+/// No guest setup or port custodian is started. Keep both flows active at
+/// stop, including when a previous forwarding failure has to be reported.
+#[test]
+fn repeated_live_tcp_udp_shutdown_releases_every_owner() {
+    use crate::query_bridge::{BatchOrigins, LookupBatch};
+    let cycles = std::env::var("WSL_PROXY_TEST_CYCLES")
+        .ok()
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(8);
+    assert!((1..=1000).contains(&cycles));
+    let timeout = Some(Duration::from_secs(4));
+    let addr = (Ipv4Addr::LOCALHOST, 0);
+    let socket = || {
+        let s = UdpSocket::bind(addr).unwrap();
+        s.set_read_timeout(timeout).unwrap();
+        s
+    };
+    let tcp_origin = crate::loopback::Server::start(|mut peer| {
+        let mut bytes = [0; 4];
+        peer.read_exact(&mut bytes).unwrap();
+        peer.write_all(&bytes).unwrap();
+        // Keep the origin alive until stop interrupts the relay.
+        match peer.read(&mut bytes) {
+            Ok(0) => (),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("origin did not close: {other:?}"),
+        }
+    });
+    let udp_origin = socket();
+    let SocketAddr::V4(udp_target) = udp_origin.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let tcp_target = tcp_origin.address();
+    for round in 0..cycles {
+        let listener = TcpListener::bind(addr).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let SocketAddr::V4(tcp_addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let udp = socket();
+        let udp_addr = udp.local_addr().unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let plan = Arc::new(Plan {
+            guest: Ipv4Addr::LOCALHOST,
+            ingress: tcp_addr,
+            origins: vec![tcp_target, udp_target],
+            ..metadata_plan()
+        });
+        let shared = Arc::new(Shared::new());
+        let life = Arc::downgrade(&shared);
+        let queue_owner = Arc::new(());
+        let queues = Arc::downgrade(&queue_owner);
+        let fixture = |origin: SocketAddrV4| {
+            let owner = queue_owner.clone();
+            move |batch: LookupBatch| {
+                let _keep = &owner;
+                Ok(BatchOrigins {
+                    origins: vec![Some(origin.into()); batch.len()],
+                    kernel_read_us: 0,
+                    decode_lookup_us: 0,
+                })
+            }
+        };
+        *lock(&shared.bridge) = Some(MetadataLanes::fixture(
+            fixture(tcp_target),
+            fixture(udp_target),
+        ));
+        drop(queue_owner);
+        let state = shared.clone();
+        let worker = thread::spawn(move || run(plan, listener, udp, state, None));
+        let mut ingress = Ingress {
+            shared,
+            worker: Some(worker),
+            ipv6_worker: None,
+        };
+        let mut client = TcpStream::connect(tcp_addr).unwrap();
+        client.set_read_timeout(timeout).unwrap();
+        let payload = round.to_be_bytes();
+        client.write_all(&payload).unwrap();
+        let mut bytes = [0; 4];
+        client.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, payload);
+        let guest = socket();
+        guest.send_to(&payload, udp_addr).unwrap();
+        let (n, peer) = udp_origin.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..n], payload);
+        udp_origin.send_to(&bytes, peer).unwrap();
+        assert_eq!(guest.recv(&mut bytes).unwrap(), 4);
+        assert_eq!(bytes, payload);
+        let report = ingress.diagnostics();
+        assert_eq!(report["active_tcp"], 1);
+        assert_eq!(report["connections"]["active"].as_array().unwrap().len(), 2);
+        for protocol in ["tcp", "udp"] {
+            assert_eq!(report["metadata_lanes"][protocol]["queue_depth"], 0);
+        }
+        if round % 2 == 0 {
+            ingress
+                .shared
+                .record_failure("simulated forwarding failure".to_owned());
+            assert_eq!(ingress.stop().unwrap_err(), "simulated forwarding failure");
+        } else {
+            ingress.stop().unwrap();
+        }
+        assert!(ingress.worker.is_none());
+        assert!(queues.upgrade().is_none());
+        let stopped = ingress.diagnostics();
+        assert_eq!(stopped["active_tcp"], 0);
+        assert_eq!(stopped["active_dns_udp"], 0);
+        assert!(
+            stopped["connections"]["active"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(stopped["metadata_lanes"].is_null());
+        ingress.stop().unwrap();
+        drop(ingress);
+        assert!(life.upgrade().is_none());
+        drop(client);
+        drop(guest);
+        // The UDP listener must already be reusable, even on the error path.
+        drop(UdpSocket::bind(udp_addr).unwrap());
+        if (round + 1) % 10 == 0 {
+            println!("INGRESS_CYCLE {}", round + 1);
+            // The isolated Windows sampler acknowledges each snapshot before
+            // this process allocates sockets for the next iteration.
+            if std::env::var_os("WSL_PROXY_TEST_SAMPLE").is_some() {
+                std::io::stdout().flush().unwrap();
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "continue");
+            }
+        }
+    }
 }

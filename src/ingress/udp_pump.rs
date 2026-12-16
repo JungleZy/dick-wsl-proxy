@@ -1,11 +1,11 @@
 use super::{
-    BTreeMap, DestinationGroup, Ipv4Addr, Lookup, MAX_UDP, POLL_INTERVAL, Plan, Route, Shared,
-    SocketAddr, SocketAddrV4, UDP_BATCH, UdpFlow, UdpSocket, record_udp_retirement, route,
+    BTreeMap, DestinationGroup, Ipv4Addr, Lookup, MAX_UDP, Plan, Route, Shared, SocketAddr,
+    SocketAddrV4, UDP_BATCH, UdpFlow, UdpSocket, record_udp_retirement, route,
 };
 use std::{
     io,
     ops::Bound::{Excluded, Unbounded},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 struct PendingReply {
@@ -175,11 +175,12 @@ pub(super) fn wait(
     ingress: &UdpSocket,
     flows: &mut BTreeMap<SocketAddrV4, UdpFlow>,
     shared: &Shared,
+    timeout: Duration,
 ) -> Result<(), String> {
     let mut failed = [false; MAX_UDP];
     wait_ready(
-        None,
         ingress,
+        timeout,
         flows.values().map(|flow| flow.socket.as_raw_socket()),
         |index| failed[index] = true,
     )?;
@@ -199,15 +200,12 @@ pub(super) fn wait(
     Ok(())
 }
 
-/// Waits at most one poll interval until the listener, if given, the ingress
-/// socket or one of `origins` is readable. `failed` receives the position (in
-/// iteration order) of every origin socket that reported an error; a failed
-/// listener or ingress socket is an error for the whole worker. The IPv4
-/// worker accepts TCP on a thread of its own and passes no listener.
+/// Waits for UDP only. Both TCP listeners have dedicated accept loops.
+/// A failed origin retires that mapping, a failed ingress stops the worker.
 #[cfg(windows)]
 pub(super) fn wait_ready(
-    listener: Option<&super::TcpListener>,
     ingress: &UdpSocket,
+    timeout: Duration,
     origins: impl ExactSizeIterator<Item = std::os::windows::io::RawSocket>,
     mut failed: impl FnMut(usize),
 ) -> Result<(), String> {
@@ -219,18 +217,9 @@ pub(super) fn wait_ready(
     if origins.len() > MAX_UDP {
         return Err("ingress readiness wait exceeds the UDP flow limit".into());
     }
-    let mut descriptors = [WSAPOLLFD::default(); MAX_UDP + 2];
-    let mut count = 0;
-    for socket in listener
-        .map(AsRawSocket::as_raw_socket)
-        .into_iter()
-        .chain([ingress.as_raw_socket()])
-    {
-        descriptors[count].fd = socket as _;
-        count += 1;
-    }
-    // The listener and ingress socket come first, then the origins.
-    let own = count;
+    let mut descriptors = [WSAPOLLFD::default(); MAX_UDP + 1];
+    descriptors[0].fd = ingress.as_raw_socket() as _;
+    let mut count = 1;
     for socket in origins {
         descriptors[count].fd = socket as _;
         count += 1;
@@ -244,7 +233,7 @@ pub(super) fn wait_ready(
         WSAPoll(
             descriptors.as_mut_ptr(),
             count as u32,
-            POLL_INTERVAL.as_millis() as i32,
+            timeout.as_millis() as i32,
         )
     };
     if result == SOCKET_ERROR {
@@ -261,10 +250,10 @@ pub(super) fn wait_ready(
         if descriptor.revents & (POLLERR | POLLHUP) == 0 {
             continue;
         }
-        if index < own {
+        if index == 0 {
             return Err("ingress readiness wait found a failed listener".into());
         }
-        failed(index - own);
+        failed(index - 1);
     }
     Ok(())
 }
@@ -274,8 +263,9 @@ pub(super) fn wait(
     _ingress: &UdpSocket,
     _flows: &mut BTreeMap<SocketAddrV4, UdpFlow>,
     _shared: &Shared,
+    _timeout: Duration,
 ) -> Result<(), String> {
-    std::thread::sleep(POLL_INTERVAL);
+    std::thread::sleep(super::POLL_INTERVAL);
     Ok(())
 }
 
@@ -337,7 +327,7 @@ mod tests {
             .into_iter();
         DestinationGroup {
             started,
-            observations: Ok(observations),
+            observations: Ok(crate::ingress::Observations::Batch(observations)),
         }
     }
 

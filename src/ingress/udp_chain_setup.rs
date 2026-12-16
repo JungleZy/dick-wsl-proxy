@@ -91,6 +91,16 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
         }
     }
 
+    /// Incoming datagrams wake WSAPoll. Only a setup completion arrives on a
+    /// channel, so the short poll interval is needed only while one can finish.
+    pub(super) fn poll_timeout(&self) -> Duration {
+        if self.pending.is_empty() && self.ready.is_empty() {
+            Duration::from_millis(50)
+        } else {
+            super::POLL_INTERVAL
+        }
+    }
+
     /// Checked before a datagram opens a connection record for `peer`.
     pub(super) fn hold(&mut self, peer: K, origin: SocketAddr, now: Instant) -> Hold {
         if self
@@ -242,6 +252,7 @@ mod tests {
         let stats = Arc::new(FlowStats::new());
         let mut setups: ChainSetups<u16, u8> = ChainSetups::new();
         let (release, gate) = mpsc::channel::<()>();
+        let idle_wait = setups.poll_timeout();
         let started = Instant::now();
         setups
             .start(1, address(443), b"first", stats.begin("udp"), move || {
@@ -251,6 +262,7 @@ mod tests {
             .map_err(|(_, refused)| refused)
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(setups.poll_timeout() < idle_wait);
         let now = Instant::now();
         assert_eq!(setups.hold(1, address(443), now), Hold::Pending);
         assert_eq!(setups.hold(1, address(444), now), Hold::No);
@@ -264,6 +276,7 @@ mod tests {
 
         release.send(()).unwrap();
         let ready = wait_ready(&mut setups, now);
+        assert_eq!(setups.poll_timeout(), idle_wait);
         assert_eq!(ready.peer, 1);
         assert_eq!(ready.datagram, b"first");
         assert_eq!(ready.result, Ok(7));
