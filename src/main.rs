@@ -9,6 +9,8 @@ mod ingress;
 mod kernel;
 mod kernel_env;
 mod lease;
+#[cfg(test)]
+mod loopback;
 mod managed;
 mod managed_dns;
 mod plan;

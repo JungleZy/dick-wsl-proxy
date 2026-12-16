@@ -82,6 +82,9 @@ const IDLE_RECOVERY: Duration = Duration::from_secs(600);
 /// the readiness DNS probe waits. A slow target misjudged here only turns
 /// pipelining off for this takeover.
 const UNPROVEN_REPLY_WAIT: Duration = Duration::from_secs(4);
+/// Give a quiet pooled tunnel a bounded chance to start answering. Once
+/// the reply starts, its remaining bytes get the usual setup deadline.
+const POOLED_REPLY_WAIT: Duration = Duration::from_secs(4);
 
 /// How a residential handshake failed: refused or broken for real, or in a
 /// way that only shows the proxy could not take pipelined requests.
@@ -291,9 +294,16 @@ impl Dialer {
     }
 
     /// A chain to `dest`: on a pooled tunnel when one is alive, otherwise a
-    /// fresh one. The single deadline covers every handshake.
+    /// fresh one. A silent pooled tunnel cannot spend the fresh setup budget.
     pub(super) fn chain(self: &Arc<Self>, target: &ChainTarget) -> Result<TcpStream, String> {
-        let deadline = Instant::now() + SETUP_TIMEOUT;
+        self.chain_with_pooled_timeout(target, SETUP_TIMEOUT)
+    }
+
+    fn chain_with_pooled_timeout(
+        self: &Arc<Self>,
+        target: &ChainTarget,
+        pooled_timeout: Duration,
+    ) -> Result<TcpStream, String> {
         self.record_demand(Instant::now());
         if matches!(target, ChainTarget::Name(..)) {
             self.stats.by_name.fetch_add(1, Ordering::Relaxed);
@@ -301,6 +311,7 @@ impl Dialer {
         let pooled = self.take();
         self.refill();
         if let Some((mut stream, idle)) = pooled {
+            let deadline = Instant::now() + pooled_timeout;
             match pooled_connect(&mut stream, target, &self.residential, deadline) {
                 Ok(()) => {
                     self.stats.hits.fetch_add(1, Ordering::Relaxed);
@@ -322,7 +333,8 @@ impl Dialer {
             }
         }
         self.stats.fresh.fetch_add(1, Ordering::Relaxed);
-        self.fresh(target, deadline).and_then(finish)
+        self.fresh(target, Instant::now() + SETUP_TIMEOUT)
+            .and_then(finish)
     }
 
     fn fresh(&self, target: &ChainTarget, deadline: Instant) -> Result<TcpStream, String> {
@@ -574,23 +586,7 @@ impl Dialer {
                     .unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
             }
         }
-        let pooled = match built {
-            Ok(stream) if !self.closed.load(Ordering::Acquire) => {
-                let target = self.target(Instant::now());
-                let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                if pool.len() < target {
-                    pool.push(Pooled {
-                        id,
-                        stream,
-                        since: Instant::now(),
-                    });
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
+        let pooled = built.is_ok_and(|stream| self.store_prepared(id, stream));
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
         if !pooled {
             return;
@@ -610,6 +606,22 @@ impl Dialer {
         if expired {
             self.refill();
         }
+    }
+
+    fn store_prepared(&self, id: u64, stream: TcpStream) -> bool {
+        let target = self.target(Instant::now());
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        // close() clears the pool under this same lock. A dial finishing
+        // concurrently must never put a socket back after that clear.
+        if self.closed.load(Ordering::Acquire) || pool.len() >= target {
+            return false;
+        }
+        pool.push(Pooled {
+            id,
+            stream,
+            since: Instant::now(),
+        });
+        true
     }
 
     /// Sleeps until pooled tunnel `id` reaches its idle limit or the dialer
@@ -805,22 +817,25 @@ fn pooled_connect(
     residential: &Residential,
     deadline: Instant,
 ) -> Result<(), PooledFailure> {
-    if residential.protocol() == Protocol::Http {
-        let request = http_connect::request(target, residential);
-        if send(stream, &request.0, deadline).is_err() {
-            return Err(PooledFailure::Closed);
-        }
-        let mut first = [0; 1];
-        receive(stream, &mut first, deadline).map_err(|_| PooledFailure::Unanswered)?;
+    let first_deadline = deadline.min(Instant::now() + POOLED_REPLY_WAIT);
+    let http = residential.protocol() == Protocol::Http;
+    let sent = if http {
+        send(
+            stream,
+            &http_connect::request(target, residential).0,
+            first_deadline,
+        )
+    } else {
+        let request = target_request(target).map_err(PooledFailure::Failed)?;
+        send(stream, &request, first_deadline)
+    };
+    sent.map_err(|_| PooledFailure::Closed)?;
+    let mut first = [0; 1];
+    receive(stream, &mut first, first_deadline).map_err(|_| PooledFailure::Unanswered)?;
+    if http {
         return http_connect::reply_rest(stream, first[0], deadline)
             .map_err(|refusal| PooledFailure::Failed(refusal.message()));
     }
-    let request = target_request(target).map_err(PooledFailure::Failed)?;
-    if send(stream, &request, deadline).is_err() {
-        return Err(PooledFailure::Closed);
-    }
-    let mut first = [0; 1];
-    receive(stream, &mut first, deadline).map_err(|_| PooledFailure::Unanswered)?;
     if first[0] != 5 {
         return Err(PooledFailure::Failed(
             "SOCKS5 CONNECT rejected or malformed".into(),
@@ -878,6 +893,7 @@ fn finish(stream: TcpStream) -> Result<TcpStream, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loopback::Server;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, Shutdown, TcpListener};
 
@@ -925,10 +941,21 @@ mod tests {
         Some([&header[..], &bytes].concat())
     }
 
+    fn first_hop(residential: Server) -> Server {
+        Server::start(move |mut stream| {
+            assert_eq!(read_exact::<3>(&mut stream), [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            read_exact::<10>(&mut stream);
+            let target = TcpStream::connect(residential.address()).unwrap();
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            relay(stream, target);
+        })
+    }
+
     /// A first hop that tunnels every connection to `residential`, and a
     /// residential proxy that records whether each CONNECT arrived together
     /// with the credentials ("fresh") or later on an idle tunnel ("pooled").
-    fn proxies() -> (SocketAddrV4, Arc<Mutex<Vec<&'static str>>>) {
+    fn proxies() -> (Server, Arc<Mutex<Vec<&'static str>>>) {
         let (first, log, _) = proxies_with_requests();
         (first, log)
     }
@@ -936,65 +963,41 @@ mod tests {
     /// `proxies`, also keeping each CONNECT request the residential side read.
     #[allow(clippy::type_complexity)]
     fn proxies_with_requests() -> (
-        SocketAddrV4,
+        Server,
         Arc<Mutex<Vec<&'static str>>>,
         Arc<Mutex<Vec<Vec<u8>>>>,
     ) {
-        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let residential = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let first_endpoint = local(&first);
-        let residential_endpoint = local(&residential);
-        thread::spawn(move || {
-            for stream in first.incoming() {
-                let mut stream = stream.unwrap();
-                thread::spawn(move || {
-                    assert_eq!(read_exact::<3>(&mut stream), [5, 1, 0]);
-                    stream.write_all(&[5, 0]).unwrap();
-                    read_exact::<10>(&mut stream);
-                    let target = TcpStream::connect(residential_endpoint).unwrap();
-                    stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
-                    relay(stream, target);
-                });
-            }
-        });
         let log = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&log);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let keep = Arc::clone(&requests);
-        thread::spawn(move || {
-            for stream in residential.incoming() {
-                let mut stream = stream.unwrap();
-                let record = Arc::clone(&record);
-                let keep = Arc::clone(&keep);
-                thread::spawn(move || {
-                    assert_eq!(read_exact::<3>(&mut stream), [5, 1, 2]);
-                    stream.write_all(&[5, 2]).unwrap();
-                    read_exact::<31>(&mut stream);
-                    stream.set_nonblocking(true).unwrap();
-                    thread::sleep(Duration::from_millis(50));
-                    let mut peek = [0];
-                    let together = stream.peek(&mut peek).is_ok_and(|n| n > 0);
-                    stream.set_nonblocking(false).unwrap();
-                    stream.write_all(&[1, 0]).unwrap();
-                    let mut header = [0; 4];
-                    if stream.read_exact(&mut header).is_err() {
-                        return; // A pooled tunnel closed unused.
-                    }
-                    let Some(request) = read_target(&mut stream, header) else {
-                        return;
-                    };
-                    keep.lock().unwrap().push(request);
-                    record
-                        .lock()
-                        .unwrap()
-                        .push(if together { "fresh" } else { "pooled" });
-                    stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
-                    let mut rest = Vec::new();
-                    let _ = stream.read_to_end(&mut rest);
-                });
+        let residential = Server::start(move |mut stream| {
+            assert_eq!(read_exact::<3>(&mut stream), [5, 1, 2]);
+            stream.write_all(&[5, 2]).unwrap();
+            read_exact::<31>(&mut stream);
+            stream.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let mut peek = [0];
+            let together = stream.peek(&mut peek).is_ok_and(|n| n > 0);
+            stream.set_nonblocking(false).unwrap();
+            stream.write_all(&[1, 0]).unwrap();
+            let mut header = [0; 4];
+            if stream.read_exact(&mut header).is_err() {
+                return; // A pooled tunnel closed unused.
             }
+            let Some(request) = read_target(&mut stream, header) else {
+                return;
+            };
+            keep.lock().unwrap().push(request);
+            record
+                .lock()
+                .unwrap()
+                .push(if together { "fresh" } else { "pooled" });
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
         });
-        (first_endpoint, log, requests)
+        (first_hop(residential), log, requests)
     }
 
     fn settings(max: usize) -> PoolSettings {
@@ -1022,7 +1025,7 @@ mod tests {
         let (first_hop, log) = proxies();
         // The fixture points the credential at port 1; route the first hop's
         // CONNECT to the fake residential proxy whatever it names.
-        let dialer = dialer(first_hop);
+        let dialer = dialer(first_hop.address());
         let destination = SocketAddr::V4("192.0.2.1:443".parse().unwrap());
         drop(dialer.chain(&ChainTarget::Address(destination)).unwrap());
         wait_for_pool(&dialer, 2);
@@ -1040,7 +1043,7 @@ mod tests {
     #[test]
     fn a_taken_tunnel_does_not_keep_its_pool_thread_until_the_idle_limit() {
         let (first_hop, _log) = proxies();
-        let dialer = dialer(first_hop);
+        let dialer = dialer(first_hop.address());
         let destination = SocketAddr::V4("192.0.2.1:443".parse().unwrap());
         drop(dialer.chain(&ChainTarget::Address(destination)).unwrap());
         wait_for_pool(&dialer, 2);
@@ -1070,7 +1073,7 @@ mod tests {
     #[test]
     fn a_name_target_is_sent_as_a_domain_connect_fresh_and_pooled() {
         let (first_hop, log, requests) = proxies_with_requests();
-        let dialer = dialer(first_hop);
+        let dialer = dialer(first_hop.address());
         let target = ChainTarget::Name("media.example.com".into(), 443);
         drop(dialer.chain(&target).unwrap());
         wait_for_pool(&dialer, 2);
@@ -1141,6 +1144,115 @@ mod tests {
         let (taken, _) = dialer.take().unwrap();
         assert_eq!(taken.local_addr().unwrap().port(), good_port);
         assert!(dialer.take().is_none());
+    }
+
+    #[test]
+    fn closing_during_refill_discards_even_a_successful_late_tunnel() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dialer = dialer(local(&listener));
+        dialer.record_demand(Instant::now());
+        let client = TcpStream::connect(local(&listener)).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        dialer.close();
+        assert!(!dialer.store_prepared(1, client));
+        assert!(dialer.pool.lock().unwrap().is_empty());
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_broken_pooled_connect_recovers_on_a_fresh_tunnel() {
+        let (proxy, log) = proxies();
+        let dialer = dialer_with_target(proxy.address(), 0);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = TcpStream::connect(local(&listener)).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        dialer.pool.lock().unwrap().push(Pooled {
+            id: 1,
+            stream,
+            since: Instant::now(),
+        });
+        let target = ChainTarget::Address("192.0.2.1:443".parse().unwrap());
+        let expected = target_request(&target).unwrap();
+        let closed = thread::spawn(move || {
+            assert_eq!(read_exact::<10>(&mut peer).as_slice(), expected);
+            // Disconnect after accepting CONNECT, before replying.
+        });
+        drop(dialer.chain(&target).unwrap());
+        closed.join().unwrap();
+        assert_eq!(dialer.report()["unanswered_on_connect"], 1);
+        assert_eq!(*log.lock().unwrap(), ["fresh"]);
+        assert_eq!(dialer.in_flight.load(Ordering::Acquire), 0);
+        dialer.close();
+    }
+
+    fn insert_pooled_peer(dialer: &Dialer) -> TcpStream {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = TcpStream::connect(local(&listener)).unwrap();
+        let peer = listener.accept().unwrap().0;
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        dialer.pool.lock().unwrap().push(Pooled {
+            id: 1,
+            stream,
+            since: Instant::now() - Duration::from_secs(1),
+        });
+        peer
+    }
+
+    #[test]
+    fn a_silent_pooled_connect_leaves_a_fresh_setup_budget_for_both_protocols() {
+        let target = ChainTarget::Address("192.0.2.1:443".parse().unwrap());
+        let (socks, socks_log) = proxies();
+        let (http, http_log) = http_proxies("200 Connection established");
+        let residential =
+            crate::credential::http_fixture(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1));
+        for dialer in [
+            dialer_with_target(socks.address(), 0),
+            Arc::new(Dialer::new(http.address(), residential, settings(0))),
+        ] {
+            let mut peer = insert_pooled_peer(&dialer);
+            let expected = if dialer.residential.protocol() == Protocol::Http {
+                http_connect::request(&target, &dialer.residential)
+                    .0
+                    .to_vec()
+            } else {
+                target_request(&target).unwrap()
+            };
+            // Leave the peer open and silent until the actual pooled read times out.
+            let stream = dialer
+                .chain_with_pooled_timeout(&target, Duration::from_millis(120))
+                .unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).unwrap();
+            assert_eq!(received, expected);
+            assert_eq!(dialer.report()["unanswered_on_connect"], 1);
+            assert_eq!(dialer.report()["stale_on_connect"], 0);
+            assert_eq!(dialer.idle_limit(), POOL_IDLE);
+            drop(stream);
+            dialer.close();
+        }
+        assert_eq!(*socks_log.lock().unwrap(), ["fresh"]);
+        assert_eq!(http_log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_started_pooled_reply_is_never_replayed_on_a_new_chain() {
+        let (proxy, log) = proxies();
+        let dialer = dialer_with_target(proxy.address(), 0);
+        let target = ChainTarget::Address("192.0.2.1:443".parse().unwrap());
+        for reply in [vec![5], vec![5, 5, 0, 1]] {
+            let mut peer = insert_pooled_peer(&dialer);
+            let responder = thread::spawn(move || {
+                read_exact::<10>(&mut peer);
+                peer.write_all(&reply).unwrap();
+            });
+            assert!(dialer.chain(&target).is_err());
+            responder.join().unwrap();
+        }
+        assert_eq!(dialer.report()["unanswered_on_connect"], 0);
+        assert!(log.lock().unwrap().is_empty());
+        dialer.close();
     }
 
     #[test]
@@ -1367,55 +1479,30 @@ mod tests {
     /// before the client says anything. Each entry records whether the
     /// tunnel had sat idle before its CONNECT ("pooled") or not ("fresh").
     #[allow(clippy::type_complexity)]
-    fn http_proxies(
-        status: &'static str,
-    ) -> (SocketAddrV4, Arc<Mutex<Vec<(&'static str, String)>>>) {
-        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let residential = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let first_endpoint = local(&first);
-        let residential_endpoint = local(&residential);
-        thread::spawn(move || {
-            for stream in first.incoming() {
-                let mut stream = stream.unwrap();
-                thread::spawn(move || {
-                    assert_eq!(read_exact::<3>(&mut stream), [5, 1, 0]);
-                    stream.write_all(&[5, 0]).unwrap();
-                    read_exact::<10>(&mut stream);
-                    let target = TcpStream::connect(residential_endpoint).unwrap();
-                    stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
-                    relay(stream, target);
-                });
-            }
-        });
+    fn http_proxies(status: &'static str) -> (Server, Arc<Mutex<Vec<(&'static str, String)>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&log);
-        thread::spawn(move || {
-            for stream in residential.incoming() {
-                let mut stream = stream.unwrap();
-                let record = Arc::clone(&record);
-                thread::spawn(move || {
-                    let opened = Instant::now();
-                    let mut header = Vec::new();
-                    let mut byte = [0];
-                    while !header.ends_with(b"\r\n\r\n") {
-                        if stream.read_exact(&mut byte).is_err() {
-                            return; // A pooled tunnel closed unused.
-                        }
-                        header.push(byte[0]);
-                    }
-                    let waited = opened.elapsed() >= Duration::from_millis(100);
-                    record.lock().unwrap().push((
-                        if waited { "pooled" } else { "fresh" },
-                        String::from_utf8(header).unwrap(),
-                    ));
-                    let reply = format!("HTTP/1.1 {status}\r\n\r\nbanner");
-                    stream.write_all(reply.as_bytes()).unwrap();
-                    let mut rest = Vec::new();
-                    let _ = stream.read_to_end(&mut rest);
-                });
+        let residential = Server::start(move |mut stream| {
+            let opened = Instant::now();
+            let mut header = Vec::new();
+            let mut byte = [0];
+            while !header.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() {
+                    return; // A pooled tunnel closed unused.
+                }
+                header.push(byte[0]);
             }
+            let waited = opened.elapsed() >= Duration::from_millis(100);
+            record.lock().unwrap().push((
+                if waited { "pooled" } else { "fresh" },
+                String::from_utf8(header).unwrap(),
+            ));
+            let reply = format!("HTTP/1.1 {status}\r\n\r\nbanner");
+            stream.write_all(reply.as_bytes()).unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
         });
-        (first_endpoint, log)
+        (first_hop(residential), log)
     }
 
     fn http_dialer(first_hop: SocketAddrV4) -> Arc<Dialer> {
@@ -1427,7 +1514,7 @@ mod tests {
     #[test]
     fn an_http_proxy_gets_an_authenticated_connect_fresh_and_on_a_pooled_tunnel() {
         let (first_hop, log) = http_proxies("200 Connection established");
-        let dialer = http_dialer(first_hop);
+        let dialer = http_dialer(first_hop.address());
         let target = ChainTarget::Name("media.example.com".into(), 443);
         let mut stream = dialer.chain(&target).unwrap();
         let mut banner = [0; 6];
@@ -1460,12 +1547,16 @@ mod tests {
     #[test]
     fn an_http_refusal_is_final_and_says_why() {
         let (first_hop, _) = http_proxies("407 Proxy Authentication Required");
-        let dialer = http_dialer(first_hop);
+        let dialer = http_dialer(first_hop.address());
         let target = ChainTarget::Address("192.0.2.1:443".parse().unwrap());
         let error = dialer.chain(&target).err().unwrap();
         assert_eq!(error, "residential HTTP proxy authentication rejected");
+        dialer.close();
         let (first_hop, _) = http_proxies("502 Bad Gateway");
-        let error = http_dialer(first_hop).probe_connect(&target).err().unwrap();
+        let error = http_dialer(first_hop.address())
+            .probe_connect(&target)
+            .err()
+            .unwrap();
         assert_eq!(error, "residential HTTP CONNECT refused with status 502");
     }
 }
