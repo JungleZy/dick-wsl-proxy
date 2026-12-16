@@ -269,3 +269,10 @@ Windows Rust 优化构建单独对比了 12,642 组外形、缩放和动画位�
 - 自动化测试用 256 条各计 32 KiB 的有效 TXT 应答填满缓存，写入一条计 64 KiB 的应答后，淘汰最早到期的两条，仍占 8 MiB。小应答另测 4096 条上限。内核测试用模拟证据、模拟命令和模拟写入覆盖已加载、内建、冷启动加载和模块缺失，未在真实 WSL 中加载模块或启动接管。
 
 同一工作区在 Windows MSVC 下通过 `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 和 `cargo test --locked --workspace`。Rust 557 项通过、5 项按设置忽略，Windows Python 134 项通过。
+
+## 2026-12-16 Windows 重新开机后的接管记录
+
+- 接管成功时，在对应环境的 `m3-operation-<scope>.json` 中随操作提交一起写入 Windows 的 [BootId](https://learn.microsoft.com/windows-hardware/design/device-experiences/oem-hvci-enablement) 和实例的 `cookie`。客机规则使用的 `Plan` 保持原样。读取不到启动编号时仍可接管，下次保留人工恢复流程。
+- 桌面后台、命令行会话和前台接管在持有控制器锁、启动保护检查之前，逐个核对环境。只有 Windows 启动编号增大、操作已完成、接管记录的发行版 GUID 和实例标记匹配、发行版仍注册、端口持有进程已退出，才沿用停止流程递增操作代次并清理旧记录。命令行传入的代次在清理前核对。单独的状态查询和安装器的维护检查不清理记录。
+- 清理只处理 Windows 上的记录，不调用 WSL。环境回到「未接管」，用户按需重新启动接管，之前的流量可能直连。同一次开机中后台崩溃、只重启 WSL 或发行版、缺少启动编号、操作中断等情形仍保留恢复记录。若后台在新的或无法确认的开机期间要重新写入断网规则，先撤销原来的开机标记，避免下次启动误删这些规则的归属记录。
+- 同一工作区在 Windows MSVC 下通过 `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings` 和 `cargo test --locked --workspace`。Rust 561 项通过、5 项按设置忽略。新增测试用临时目录中的接管记录模拟启动编号变化，覆盖按环境清理、再次启动、旧记录、端口状态不明、清理中途归属变化和恢复时重新断网。未重启 Windows 或中断实际接管。
