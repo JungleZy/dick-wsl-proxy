@@ -1,14 +1,17 @@
 """Pure tests for the explicit kernel preparation helper.
 
 These run without WSL: they cover the fixed module contract, the parsing of
-kernel evidence, and the bounded failure reasons. The real load path is
-exercised on the Windows side against an actual distribution.
+kernel evidence, and the preparation flow with simulated guest commands.
 """
 
+import io
+import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kernel_env
@@ -55,7 +58,6 @@ class Autoload(unittest.TestCase):
     def test_rewriting_a_different_file_leaves_no_backup(self):
         # Decision 15: only the two files and the enable link, never a
         # .bak copy beside them.
-        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "modules-load.d", "wsl-proxy.conf")
             os.makedirs(os.path.dirname(path))
@@ -96,6 +98,70 @@ class ModuleState(unittest.TestCase):
         self.assertIsNone(kernel_env.module_state("xt_cgroup", set()))
 
 
+class NftCompat(unittest.TestCase):
+    def prepare(self, *, present=False, builtin=False, available=True):
+        # Only nft_compat may need loading. Do not touch the host kernel or files.
+        loaded = set(kernel_env.MODULES)
+        if not present:
+            loaded.remove("nft_compat")
+        commands = []
+
+        def run(argv):
+            commands.append(argv)
+            if not available:
+                return 1, "module missing"
+            if argv == ["modprobe", "nft_compat"]:
+                loaded.add("nft_compat")
+            return 0, ""
+
+        def read(path):
+            if path.endswith("/osrelease"):
+                return "test-kernel"
+            if path.endswith("/modules.builtin") and builtin:
+                return "kernel/net/netfilter/nft_compat.ko\n"
+            if path.endswith("_tables_names"):
+                return "filter\nnat\n"
+            return ""
+
+        output = io.StringIO()
+        with (
+            patch.object(kernel_env.os, "geteuid", return_value=0, create=True),
+            patch.object(kernel_env.os, "readlink", return_value="net:[123]"),
+            patch.object(kernel_env.os.path, "isdir", side_effect=lambda path: path.rsplit("/", 1)[-1] in loaded),
+            patch.object(kernel_env.shutil, "which", return_value="modprobe"),
+            patch.object(kernel_env, "read_text", side_effect=read),
+            patch.object(kernel_env, "run", side_effect=run),
+            patch.object(kernel_env, "write_autoload", side_effect=lambda modules: {"modules": modules}),
+            patch.object(kernel_env, "write_boot_unit", return_value={}),
+            redirect_stdout(output),
+        ):
+            kernel_env.main()
+        return json.loads(output.getvalue()), commands
+
+    def test_cold_module_is_checked_loaded_and_persisted(self):
+        result, commands = self.prepare()
+        self.assertEqual(commands, [["modprobe", "-n", "nft_compat"], ["modprobe", "nft_compat"]])
+        self.assertEqual(result["modules_added"], ["nft_compat"])
+        self.assertFalse(result["modules_failed"])
+        self.assertIn("nft_compat", result["autoload"]["modules"])
+
+    def test_unavailable_module_is_reported_and_not_persisted(self):
+        result, commands = self.prepare(available=False)
+        self.assertEqual(commands, [["modprobe", "-n", "nft_compat"]])
+        self.assertEqual(result["modules_failed"], [
+            {"module": "nft_compat", "reason": "not_available:module missing"}
+        ])
+        self.assertNotIn("nft_compat", result["autoload"]["modules"])
+
+    def test_builtin_or_loaded_module_is_not_loaded_again(self):
+        for state in ("present", "builtin"):
+            with self.subTest(state=state):
+                result, commands = self.prepare(**{state: True})
+                self.assertEqual(commands, [])
+                self.assertIn("nft_compat", result["modules_before"])
+                self.assertFalse(result["modules_failed"])
+
+
 class Reasons(unittest.TestCase):
     def test_reasons_are_bounded_and_single_line(self):
         self.assertEqual(kernel_env.printable("a\nb\tc"), "a b c")
@@ -117,6 +183,7 @@ class Contract(unittest.TestCase):
             "ip6_tables",
             "ip6table_filter",
             "ip6table_nat",
+            "nft_compat",
             "xt_cgroup",
             "xt_connmark",
             "xt_conntrack",

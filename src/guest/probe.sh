@@ -129,6 +129,13 @@ fi
 observe tooling.iptables_legacy iptables-legacy --version
 observe tooling.ip6tables_legacy ip6tables-legacy --version
 observe tooling.nft nft --version
+# Every kernel operation execs this absolute path, including the first
+# post-restart check. Refuse a missing interpreter before changing timezone.
+if [ -f /usr/bin/python3 ] && [ -x /usr/bin/python3 ]; then
+    emit tooling.python3 ok present
+else
+    emit tooling.python3 failed 'missing or not executable'
+fi
 firewall_save() {
     # No table argument: do not ask xtables to load any missing table/module.
     saved=$("$1" 2>&1) || { printf '%s' "$saved"; return 1; }
@@ -160,7 +167,7 @@ observe kernel.tables_v4 cat /proc/net/ip_tables_names
 observe kernel.matches_v6 cat /proc/net/ip6_tables_matches
 observe kernel.targets_v6 cat /proc/net/ip6_tables_targets
 observe kernel.tables_v6 cat /proc/net/ip6_tables_names
-for module in xt_cgroup nf_conntrack nf_nat iptable_nat ip6table_nat; do
+for module in xt_cgroup nft_compat nf_conntrack nf_nat iptable_nat ip6table_nat; do
     if [ -d "/sys/module/$module" ]; then emit "kernel.module.$module" ok present
     else emit "kernel.module.$module" failed 'not observed in /sys/module'; fi
 done
@@ -184,7 +191,7 @@ else
 fi
 if [ -r /proc/config.gz ] && command -v zcat >/dev/null 2>&1; then
     if config=$(zcat /proc/config.gz 2>&1); then
-        value=$(printf '%s\n' "$config" | awk '/^(CONFIG_(CGROUPS|CGROUP_NET_CLASSID|NETFILTER_XT_MATCH_CGROUP|NF_CONNTRACK|NF_NAT|IP_NF_IPTABLES|IP_NF_NAT|IP6_NF_IPTABLES|IP6_NF_NAT)=|# CONFIG_(CGROUPS|NETFILTER_XT_MATCH_CGROUP|NF_CONNTRACK|NF_NAT) is not set)/')
+        value=$(printf '%s\n' "$config" | awk '/^(CONFIG_(CGROUPS|CGROUP_NET_CLASSID|NETFILTER_XT_MATCH_CGROUP|NFT_COMPAT|NF_CONNTRACK|NF_NAT|IP_NF_IPTABLES|IP_NF_NAT|IP6_NF_IPTABLES|IP6_NF_NAT)=|# CONFIG_(CGROUPS|NETFILTER_XT_MATCH_CGROUP|NFT_COMPAT|NF_CONNTRACK|NF_NAT) is not set)/')
         emit kernel.config ok "$value"
     else emit kernel.config failed "$config"; fi
 else

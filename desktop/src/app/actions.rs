@@ -887,6 +887,7 @@ impl Desktop {
     pub(crate) fn prompt_kernel_prepare(
         &mut self,
         pending: PendingPrepare,
+        blockers: &[String],
         cx: &mut Context<Self>,
     ) {
         let PendingPrepare {
@@ -896,7 +897,15 @@ impl Desktop {
             port,
         } = pending;
         let target_name = self.environment_display_name(&target);
-        self.notice = format!("预检未通过：{target_name} 的内核缺少所需能力。");
+        let reason = if blockers
+            .iter()
+            .any(|item| item == super::backend::NFT_COMPAT_UNVERIFIED)
+        {
+            format!("无法确认 {target_name} 的内核已启用写入接管规则所需的 nft_compat。")
+        } else {
+            format!("预检发现 {target_name} 缺少所需的内核能力。")
+        };
+        self.notice = reason.clone();
         self.error = true;
         self.confirmation = Some(Confirmation {
             kind: Kind::PrepareKernel,
@@ -907,7 +916,7 @@ impl Desktop {
                 "confirm":true
             }),
             message: format!(
-                "预检发现 {target_name} 缺少所需的内核能力（例如 xt_cgroup、ip6table_nat）。是否现在加载发行版里已有的模块、创建空的 filter/nat 表，并写入开机配置（/etc/modules-load.d/wsl-proxy.conf 和一个注册空表的 systemd oneshot），让以后 WSL 启动时自动准备好？这些文件会保留在发行版里，可手工删除；不安装软件包，也不启动接管。"
+                "{reason}是否现在加载发行版已有的模块、注册空的 filter/nat 表，并设置开机自动加载？程序会写入 /etc/modules-load.d/wsl-proxy.conf 和一个注册空表的 systemd 服务。这些文件会保留在发行版里，可手工删除。此操作不会安装软件包或启动接管。"
             ),
             exit: false,
             queue: Vec::new(),

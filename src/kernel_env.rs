@@ -3,8 +3,8 @@
 //! Preflight stays read-only and never loads modules. This module is the only
 //! path that changes the shared WSL kernel for that purpose: it loads module
 //! files already shipped with the target, registers empty legacy tables, and
-//! records what it saw. It never installs packages, writes persistent
-//! configuration, unloads modules or touches rules.
+//! records what it saw. It configures boot-time loading and registration
+//! without installing packages, unloading modules or rewriting rules.
 
 use crate::host::Distro;
 use serde::{Deserialize, Serialize};
@@ -19,13 +19,14 @@ const TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Fixed set of modules the takeover rules need. Kept in the same order as
 /// `guest/kernel_env.py`; the guest response is rejected if it differs.
-pub const REQUIRED_MODULES: [&str; 14] = [
+pub const REQUIRED_MODULES: [&str; 15] = [
     "ip_tables",
     "iptable_filter",
     "iptable_nat",
     "ip6_tables",
     "ip6table_filter",
     "ip6table_nat",
+    "nft_compat",
     "xt_cgroup",
     "xt_connmark",
     "xt_conntrack",
@@ -581,6 +582,25 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn nft_compat_is_required_in_the_guest_contract_and_accepted_in_preparation_reports() {
+        let mut previous = sample();
+        previous["modules_required"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|name| name != "nft_compat");
+        assert!(interpret(&previous.to_string()).is_err());
+
+        let mut loaded = sample();
+        loaded["modules_added"] = json!(["nft_compat", "xt_cgroup"]);
+        loaded["autoload"]["modules"] = json!(["iptable_nat", "nft_compat", "xt_cgroup"]);
+        assert_eq!(accept(&loaded).modules_added[0], "nft_compat");
+
+        let mut missing = sample();
+        missing["modules_failed"] = json!([{"module":"nft_compat","reason":"not_available"}]);
+        assert_eq!(accept(&missing).modules_failed[0].module, "nft_compat");
     }
 
     #[test]

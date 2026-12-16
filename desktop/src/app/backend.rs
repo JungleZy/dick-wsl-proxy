@@ -583,7 +583,13 @@ pub(crate) fn blocker_text(blocker: &str) -> String {
         "tooling.ip6tables_legacy_missing_or_unsuitable" => {
             "目标里没有可用的 ip6tables-legacy：请在目标里安装 iptables 包".into()
         }
+        "tooling.python3_missing" => {
+            "目标里缺少可执行的 /usr/bin/python3，请安装 Python 3 后重试".into()
+        }
         "tooling.nft_missing" => "目标里没有 nft 命令：请在目标里安装 nftables 包".into(),
+        NFT_COMPAT_UNVERIFIED => {
+            "未确认内核已启用 nft_compat，无法写入接管规则。请准备内核环境，若仍失败请检查目标发行版是否提供与当前内核匹配的模块".into()
+        }
         KERNEL_RELEASE_UNVERIFIED => {
             "目标的 WSL 内核低于 6.18.58.1：请在「设置 › WSL 平台」里升级 WSL".into()
         }
@@ -636,6 +642,7 @@ pub(crate) fn preflight_failure(blockers: &[String], port: Option<u16>) -> Strin
 /// The preflight blocker for a target WSL kernel older than the one
 /// cross-distribution isolation was verified on (decision 01).
 pub(crate) const KERNEL_RELEASE_UNVERIFIED: &str = "kernel.release_unverified";
+pub(crate) const NFT_COMPAT_UNVERIFIED: &str = "capability.kernel.module.nft_compat.unverified";
 
 /// What to tell the user when the preflight refused the target's kernel:
 /// nothing in the distribution can fix it, only a newer WSL.
@@ -690,13 +697,25 @@ pub(crate) fn kernel_prepare_notice(value: &Value) -> (String, bool) {
         })
         .sum::<usize>();
     let blockers = value["blockers"].as_array().map_or(0, Vec::len);
-    let mut message = if added == 0 && tables == 0 {
+    let mut message = if failed > 0 || blockers > 0 || value["inspection_error"].is_string() {
+        format!("已尝试准备内核环境，新增 {added} 个模块、{tables} 个空表。")
+    } else if added == 0 && tables == 0 {
         "内核环境已就绪，无需新增模块或空表。".to_owned()
     } else {
         format!("内核环境已准备：新增 {added} 个模块、{tables} 个空表。")
     };
     if failed > 0 {
         message.push_str(&format!("{failed} 个模块不可用，请检查目标内核模块。"));
+    }
+    if preparation["modules_failed"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["module"] == "nft_compat"))
+        || value["blockers"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == NFT_COMPAT_UNVERIFIED))
+    {
+        message.push_str(&blocker_text(NFT_COMPAT_UNVERIFIED));
+        message.push('。');
     }
     let autoload_error = preparation["autoload"]["error"].as_str().is_some()
         || preparation["boot_unit"]["error"].as_str().is_some();
@@ -717,7 +736,8 @@ pub(crate) fn kernel_prepare_notice(value: &Value) -> (String, bool) {
         return (message, true);
     }
     match blockers {
-        0 => message.push_str("可以启动接管了。"),
+        0 if failed == 0 => message.push_str("可以启动接管了。"),
+        0 => {}
         blockers => message.push_str(&format!(
             "仍有 {blockers} 项检查没通过，再点一次「启动接管」时会逐项说明。"
         )),
@@ -1058,6 +1078,25 @@ mod tests {
             "host_port_unavailable".into()
         ]));
         assert!(!kernel_gap(&[]));
+    }
+
+    #[test]
+    fn nft_compat_offers_preparation_once_and_a_failure_never_claims_readiness() {
+        let gap = [super::NFT_COMPAT_UNVERIFIED.to_owned()];
+        assert!(offer_kernel_prepare(Some(Kind::Start), false, &gap));
+        assert!(!offer_kernel_prepare(Some(Kind::Start), true, &gap));
+        assert!(preflight_failure(&gap, None).contains("nft_compat"));
+        for report in [
+            json!({"preparation":{"ok":true, "modules_failed":[{"module":"nft_compat","reason":"not_available"}]}, "blockers":[]}),
+            json!({"preparation":{"ok":true, "modules_failed":[]}, "blockers":gap}),
+        ] {
+            let (message, error) = kernel_prepare_notice(&report);
+            assert!(error && message.contains("nft_compat"), "{message}");
+            assert!(
+                !message.contains("已就绪") && !message.contains("可以启动"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

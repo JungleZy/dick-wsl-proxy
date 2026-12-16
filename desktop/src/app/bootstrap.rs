@@ -1488,7 +1488,7 @@ impl Desktop {
                             .pending_prepare
                             .take()
                             .expect("pending was checked above");
-                        self.prompt_kernel_prepare(pending, cx);
+                        self.prompt_kernel_prepare(pending, &blockers, cx);
                     } else {
                         self.pending_prepare = None;
                         let notice = if let Some(notice) =
@@ -1526,7 +1526,7 @@ impl Desktop {
                             cx,
                         );
                         if self.reading {
-                            self.notice = "内核能力已就绪，正在重新预检…".into();
+                            self.notice = "已完成内核准备，正在重新预检…".into();
                         }
                     }
                 } else {

@@ -306,6 +306,9 @@ fn snapshot(
     if !get("tooling.nft").starts_with("nftables ") {
         blockers.push("tooling.nft_missing".into());
     }
+    if get("tooling.python3") != "present" {
+        blockers.push("tooling.python3_missing".into());
+    }
     if get("kernel.conntrack_readable").is_empty() {
         blockers.push("capability.kernel.conntrack_readable.unverified".into());
     }
@@ -314,6 +317,7 @@ fn snapshot(
             "kernel.module.xt_cgroup",
             "CONFIG_NETFILTER_XT_MATCH_CGROUP=y",
         ),
+        ("kernel.module.nft_compat", "CONFIG_NFT_COMPAT=y"),
         ("kernel.module.nf_conntrack", "CONFIG_NF_CONNTRACK=y"),
         ("kernel.module.nf_nat", "CONFIG_NF_NAT=y"),
         ("kernel.module.iptable_nat", "CONFIG_IP_NF_NAT=y"),
@@ -530,6 +534,85 @@ mod tests {
         );
         // Not a capability: preparing the kernel cannot clear it.
         assert!(!KERNEL_RELEASE_UNVERIFIED.starts_with("capability."));
+    }
+
+    #[test]
+    fn guest_python_is_required_before_a_restart() {
+        for (status, value, blocked) in [
+            ("failed", "present", true),
+            ("ok", "missing", true),
+            ("ok", "present", false),
+        ] {
+            let evidence = BTreeMap::from([(
+                "tooling.python3".into(),
+                Observation {
+                    status: status.into(),
+                    value: value.into(),
+                },
+            )]);
+            let report = snapshot("WSLProxyLab-Target", evidence).unwrap();
+            assert_eq!(
+                report
+                    .blockers
+                    .iter()
+                    .any(|b| b == "tooling.python3_missing"),
+                blocked
+            );
+        }
+    }
+
+    #[test]
+    fn nft_compat_requires_loaded_or_builtin_evidence_before_takeover() {
+        const BLOCKER: &str = "capability.kernel.module.nft_compat.unverified";
+        let observed = |status: &str, value: &str| Observation {
+            status: status.into(),
+            value: value.into(),
+        };
+        for (module, config, blocked) in [
+            (None, None, true),
+            (Some(observed("ok", "present")), None, false),
+            (
+                Some(observed("ok", "present")),
+                Some(observed("ok", "CONFIG_NFT_COMPAT=m")),
+                false,
+            ),
+            (
+                Some(observed("failed", "present")),
+                Some(observed("ok", "CONFIG_NFT_COMPAT=m")),
+                true,
+            ),
+            (
+                None,
+                Some(observed("ok", "CONFIG_NF_TABLES=y\nCONFIG_NFT_COMPAT=y")),
+                false,
+            ),
+            (None, Some(observed("failed", "CONFIG_NFT_COMPAT=y")), true),
+            (None, Some(observed("ok", "CONFIG_NFT_COMPAT=m")), true),
+            (
+                None,
+                Some(observed("ok", "# CONFIG_NFT_COMPAT is not set")),
+                true,
+            ),
+        ] {
+            let mut evidence = BTreeMap::new();
+            if let Some(module) = module {
+                evidence.insert("kernel.module.nft_compat".into(), module);
+            }
+            if let Some(config) = config {
+                evidence.insert("kernel.config".into(), config);
+            }
+            let report = snapshot("WSLProxyLab-Target", evidence).unwrap();
+            assert_eq!(report.blockers.iter().any(|b| b == BLOCKER), blocked);
+        }
+        // Keep the embedded read-only script in sync with the evidence keys above.
+        assert!(SCRIPT.lines().any(|line| line.starts_with("for module in ")
+            && line.split_whitespace().any(|name| name == "nft_compat")));
+        assert!(
+            SCRIPT
+                .lines()
+                .any(|line| line.contains("^(CONFIG_") && line.contains("|NFT_COMPAT|"))
+        );
+        assert!(!SCRIPT.contains("modprobe"));
     }
 
     #[test]

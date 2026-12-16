@@ -144,8 +144,8 @@ The SHA-256 checksum shows the file is intact; it does not identify the publishe
 - systemd as PID 1.
 - `nft` (the `nftables` package): the rules go into this instance's own nft tables (decision 41), and the preflight reports `tooling.nft_missing` without it. Environments the app creates get it installed; for an existing distribution run `apt install nftables` yourself.
 - `iptables-nft` and `ip6tables-nft`: used to find and remove rules an older version wrote into the shared tables. The preflight still checks for `iptables-legacy` and `ip6tables-legacy`; the Ubuntu `iptables` package ships both.
-- Kernel capabilities: `xt_cgroup`, `nf_conntrack`, `nf_nat`, `iptable_nat`, `ip6table_nat`, and IPv4/IPv6 REJECT; the nft writes also need `nft_compat` (a module in the WSL kernel), which the preflight does not check yet. After a cold start, missing modules can be loaded from the distribution; see below.
-- `/usr/bin/python3`. Note that the preflight does not check this yet; a target without it fails only after the timezone change and restart.
+- The kernel needs `xt_cgroup`, `nft_compat`, `nf_conntrack`, `nf_nat`, `iptable_nat`, `ip6table_nat`, and IPv4/IPv6 REJECT. Preflight checks for `/sys/module/nft_compat` or the built-in kernel setting `CONFIG_NFT_COMPAT=y`. With `CONFIG_NFT_COMPAT=m`, the module must be loaded first. See the cold-start instructions below.
+- An executable `/usr/bin/python3`. The preflight checks this path before the timezone change and restart.
 - Timezone data under `/usr/share/zoneinfo`, and basic tools such as `awk`, `od`, `sha256sum` and `ip`.
 
 ## Installation

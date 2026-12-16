@@ -144,8 +144,8 @@ SHA-256 校验值只能证明文件完整，不能证明是谁发布的。v0.1.1
 - systemd 是 PID 1。
 - 有 `nft`（`nftables` 包）：规则写进本实例自己的 nft 表（决策 41），预检缺它时报 `tooling.nft_missing`；程序新建的环境会自动装上，已有的发行版要自己 `apt install nftables`。
 - 有 `iptables-nft` 和 `ip6tables-nft`：用来找出并删除旧版本写在共用表里的规则。预检目前仍检查 `iptables-legacy` 和 `ip6tables-legacy`；Ubuntu 的 `iptables` 包两套都带。
-- 内核能力：`xt_cgroup`、`nf_conntrack`、`nf_nat`、`iptable_nat`、`ip6table_nat`，以及 IPv4、IPv6 的 REJECT；nft 写入还要 `nft_compat`（WSL 内核以模块提供），这一项预检还没有检查。冷启动后缺这些模块时，可以让程序加载发行版里已有的模块，见下文。
-- 有 `/usr/bin/python3`。注意：预检目前不检查这一项，缺了要到改完时区、重启目标之后才会失败。
+- 内核需要支持 `xt_cgroup`、`nft_compat`、`nf_conntrack`、`nf_nat`、`iptable_nat`、`ip6table_nat` 和 IPv4、IPv6 的 REJECT。预检通过 `/sys/module/nft_compat` 或内核配置 `CONFIG_NFT_COMPAT=y` 确认 nft 兼容层已启用。仅有 `CONFIG_NFT_COMPAT=m` 时还要先加载模块。冷启动后的准备步骤见下文。
+- 有可执行的 `/usr/bin/python3`。预检会在改时区和重启目标前检查这个路径。
 - 有 `/usr/share/zoneinfo` 时区数据，以及 `awk`、`od`、`sha256sum`、`ip` 等基础命令。
 
 ## 安装

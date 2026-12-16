@@ -1,11 +1,8 @@
 """Explicit preparation of the shared WSL kernel before a takeover.
 
-The desktop runs this once, on the operator's request, when a cold WSL kernel
-has no registered legacy netfilter tables or cgroup match. It only loads
-module files that are already shipped with the running distribution and
-registers empty legacy filter/nat tables. It never installs packages, writes
-persistent configuration, adds or removes rules, or unloads a module. Every
-command is fixed here; no request data crosses the boundary.
+On the operator's request, load modules shipped with the distribution,
+register empty legacy tables and configure these steps for future boots.
+No packages are installed, rules changed or modules unloaded.
 """
 
 import json
@@ -26,6 +23,7 @@ MODULES = (
     "ip6_tables",
     "ip6table_filter",
     "ip6table_nat",
+    "nft_compat",
     "xt_cgroup",
     "xt_connmark",
     "xt_conntrack",
@@ -42,9 +40,7 @@ TABLES = (
     ("v6", "/proc/net/ip6_tables_names", "ip6tables-legacy", ("filter", "nat")),
 )
 
-# The one persistent file this helper writes: systemd-modules-load runs it at
-# every boot of this distribution, so a new WSL VM starts with the modules
-# already loaded. Removing the file stops that; nothing else is persisted.
+# systemd-modules-load reads this file at every boot of this distribution.
 AUTOLOAD = "/etc/modules-load.d/wsl-proxy.conf"
 AUTOLOAD_HEADER = (
     "# Written by wsl-proxyctl: kernel capabilities the WSL takeover needs.\n"
