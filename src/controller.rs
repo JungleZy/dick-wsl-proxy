@@ -151,6 +151,12 @@ impl RecoveryRound {
                 record.pending.is_none() && record.generation == self.generation
             })
     }
+
+    /// Both callers hold the controller lock and just rechecked ownership.
+    pub(crate) fn block(&self) -> Result<kernel::Blocked, String> {
+        transition::before_recovery_block(&self.scope)?;
+        kernel::block(&self.plan, &[])
+    }
 }
 
 /// Whether what a recovery round observed calls for a block.
@@ -509,7 +515,7 @@ impl Session {
                 ..Watch::default()
             };
         }
-        self.record_block(kernel::block(&round.plan, &[]))
+        self.record_block(round.block())
     }
 
     /// Where the block of the recorded takeover stands, for its status.

@@ -8,6 +8,7 @@ use crate::{host, plan::Plan};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,6 +24,17 @@ pub struct Record {
     pub generation: u64,
     #[serde(deserialize_with = "required_option")]
     pub pending: Option<Intent>,
+    /// Only a successfully committed start can provide this evidence. Keep
+    /// host metadata out of the immutable Plan used to identify guest rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_boot: Option<ActiveBoot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveBoot {
+    pub windows_boot_id: NonZeroU32,
+    pub cookie: NonZeroU32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +74,9 @@ where
 }
 
 fn validate(record: &Record) -> Result<(), String> {
+    if record.active_boot.is_some() && (record.generation == 0 || record.pending.is_some()) {
+        return Err("transition_invalid_active_boot".into());
+    }
     let Some(intent) = &record.pending else {
         return Ok(());
     };
@@ -404,6 +419,7 @@ fn begin_at(
             .generation
             .checked_add(1)
             .ok_or("transition_generation_exhausted")?,
+        active_boot: None,
         pending: Some(Intent {
             kind,
             stage: if kind == Kind::Start {
@@ -454,7 +470,6 @@ pub fn advance(scope: &str, expected: &Record, stage: Stage) -> Result<Record, S
 }
 
 fn finish_at(path: &Path, expected: &Record) -> Result<Record, String> {
-    validate(expected)?;
     if expected
         .pending
         .as_ref()
@@ -462,10 +477,20 @@ fn finish_at(path: &Path, expected: &Record) -> Result<Record, String> {
     {
         return Err("transition_old_not_restored".into());
     }
+    settle_at(path, expected, None)
+}
+
+fn settle_at(
+    path: &Path,
+    expected: &Record,
+    active_boot: Option<ActiveBoot>,
+) -> Result<Record, String> {
+    validate(expected)?;
     let actual = load_at(path)?;
     let next = Record {
         generation: expected.generation,
         pending: None,
+        active_boot,
     };
     if actual == next {
         return Ok(next);
@@ -477,21 +502,100 @@ fn finish_at(path: &Path, expected: &Record) -> Result<Record, String> {
     Ok(next)
 }
 
-fn abandon_at(path: &Path, expected: &Record) -> Result<Record, String> {
-    validate(expected)?;
-    let actual = load_at(path)?;
-    let next = Record {
-        generation: expected.generation,
-        pending: None,
+fn commit_start_at(
+    path: &Path,
+    expected: &Record,
+    boot: Option<NonZeroU32>,
+) -> Result<Record, String> {
+    let Some(Intent {
+        kind: Kind::Start,
+        new: Some(plan),
+        ..
+    }) = &expected.pending
+    else {
+        return Err("transition_start_required".into());
     };
-    if actual == next {
-        return Ok(next);
+    let cookie = NonZeroU32::new(plan.cookie).ok_or("transition_invalid_cookie")?;
+    settle_at(
+        path,
+        expected,
+        boot.map(|windows_boot_id| ActiveBoot {
+            windows_boot_id,
+            cookie,
+        }),
+    )
+}
+
+pub fn commit_start(scope: &str, expected: &Record) -> Result<Record, String> {
+    commit_start_at(&journal(scope)?, expected, host::windows_boot_id())
+}
+
+/// Reuse the stop transaction, including its new generation, when Windows
+/// has already destroyed the old VM and no port custodian survived. Never
+/// skip a pending operation or release a different instance's journal.
+fn expire_in(
+    directory: &Path,
+    scope: &str,
+    expected: &Record,
+    boot: Option<NonZeroU32>,
+    can_release: impl FnOnce(&Plan) -> Result<bool, String>,
+) -> Result<Option<(String, u64)>, String> {
+    use crate::controller::journal;
+    let (Some(active), Some(current)) = (expected.active_boot, boot) else {
+        return Ok(None);
+    };
+    if expected.pending.is_some() || current <= active.windows_boot_id {
+        return Ok(None);
     }
-    if actual != *expected {
-        return Err("transition_stale_record".into());
+    let Some(plan) = journal::load_in(directory, scope)? else {
+        return Ok(None);
+    };
+    if active.cookie.get() != plan.cookie || !can_release(&plan)? {
+        return Ok(None);
     }
-    persist(path, expected, &next)?;
-    Ok(next)
+    let path = directory.join(format!("{FILE_PREFIX}{scope}.json"));
+    let releasing = begin_at(&path, expected, Kind::Stop, Some(&plan), None)?;
+    journal::forget_in(directory, &plan)?;
+    let restored = advance_at(&path, &releasing, Stage::OldRestored)?;
+    let idle = finish_at(&path, &restored)?;
+    Ok(Some((plan.target.name, idle.generation)))
+}
+
+pub fn expire_previous_boot(
+    scope: &str,
+    expected: &Record,
+    can_release: impl FnOnce(&Plan) -> Result<bool, String>,
+) -> Result<Option<(String, u64)>, String> {
+    expire_in(
+        &host::state_dir()?,
+        scope,
+        expected,
+        host::windows_boot_id(),
+        can_release,
+    )
+}
+
+/// A recovery block can install *new* rules after an earlier reboot could
+/// not be confirmed. Do not let a later retry forget those rules.
+pub fn before_recovery_block(scope: &str) -> Result<(), String> {
+    before_recovery_block_at(&journal(scope)?, host::windows_boot_id())
+}
+
+fn before_recovery_block_at(path: &Path, boot: Option<NonZeroU32>) -> Result<(), String> {
+    let record = load_at(path)?;
+    if record.pending.is_some() {
+        return Err("transition_pending_intent".into());
+    }
+    if let Some(active) = record.active_boot
+        && Some(active.windows_boot_id) != boot
+    {
+        settle_at(path, &record, None)?;
+    }
+    Ok(())
+}
+
+fn abandon_at(path: &Path, expected: &Record) -> Result<Record, String> {
+    settle_at(path, expected, None)
 }
 
 /// Clears an intent at any stage, keeping its generation. Only the explicit

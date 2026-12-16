@@ -69,7 +69,7 @@ fn custodian_round(
     if !round.current() {
         return;
     }
-    let outcome = kernel::block(round.plan(), &[]).map(|blocked| blocked.bridges);
+    let outcome = round.block().map(|blocked| blocked.bridges);
     if last.as_ref() == Some(&outcome) {
         return;
     }
@@ -141,7 +141,66 @@ struct Cli {
     command: Command,
 }
 
-fn run(command: Command) -> Result<u8, Failure> {
+/// Reconcile before the first recovery check can install rules in the new
+/// VM. A failure for one environment leaves its normal recovery path intact.
+fn reconcile_after_boot(
+    controller: &controller::Controller,
+    store: Option<&std::path::Path>,
+    mut requested: Option<(String, &mut u64)>,
+) {
+    let scopes = match transition::scopes() {
+        Ok(scopes) => scopes,
+        Err(error) => {
+            eprintln!("读取接管记录失败（{error}）");
+            return;
+        }
+    };
+    for scope in scopes {
+        let result = transition::load(&scope).and_then(|op| {
+            if op.active_boot.is_none() {
+                return Ok(None);
+            }
+            controller.session(&scope).lock().expire_previous_boot(&op)
+        });
+        let (level, message, target, generation) = match result {
+            Ok(None) => continue,
+            Ok(Some((name, generation))) => {
+                if let Some((target, expected)) = &mut requested
+                    && *target == scope
+                {
+                    **expected = generation;
+                }
+                (
+                    "info",
+                    "Windows 已重新启动，上次接管已结束。可以重新启动接管。".to_owned(),
+                    Some(name),
+                    Some(generation),
+                )
+            }
+            Err(error) => (
+                "warning",
+                format!("未能确认上次接管已结束，保留恢复记录（{scope}，{error}）"),
+                None,
+                None,
+            ),
+        };
+        if let Some(path) = store {
+            let _ = desktop_store::append_runtime_log(
+                path,
+                level,
+                "lifecycle",
+                &message,
+                generation.map(|_| "idle"),
+                target.as_deref(),
+                generation,
+            );
+        } else {
+            eprintln!("{message}");
+        }
+    }
+}
+
+fn run(mut command: Command) -> Result<u8, Failure> {
     if matches!(command, Command::Rpc) {
         use std::io::Read;
         const LIMIT: u64 = 1024 * 1024;
@@ -254,6 +313,7 @@ fn run(command: Command) -> Result<u8, Failure> {
     transition::migrate_legacy().map_err(|e| Failure::new("controller_error", e))?;
     if matches!(command, Command::Daemon) {
         let store = desktop_store::path().ok();
+        reconcile_after_boot(&controller, store.as_deref(), None);
         let watch = ProtectionWatch::spawn(controller.sessions.clone(), store.clone())?;
         if let Some(path) = &store {
             let _ = desktop_store::append_runtime_log(
@@ -284,14 +344,37 @@ fn run(command: Command) -> Result<u8, Failure> {
         served.map_err(|e| Failure::new("daemon_failed", e))?;
         return Ok(0);
     }
-    // Refuse a foreground start before changing the guest if monitoring
-    // cannot be started. One-shot commands never need a scheduler.
-    let watch = matches!(
+    // If a foreground start supplied a generation, check it before
+    // reconciliation and carry forward only our own stop of that target.
+    let needs_watch = matches!(
         command,
         Command::Session | Command::Start { .. } | Command::StartScoped { .. }
-    )
-    .then(|| ProtectionWatch::spawn(controller.sessions.clone(), None))
-    .transpose()?;
+    );
+    let mut requested = None;
+    if let Command::Start {
+        target,
+        expected_generation: Some(generation),
+        ..
+    }
+    | Command::StartScoped {
+        target,
+        expected_generation: Some(generation),
+        ..
+    } = &mut command
+    {
+        let scope = command::scope_of(&controller, Some(target))?;
+        controller::lifecycle::checked(&scope, Some(*generation))
+            .map_err(|e| Failure::new("controller_error", e))?;
+        requested = Some((scope, generation));
+    }
+    // Refuse a foreground start before changing the guest if monitoring
+    // cannot be started. One-shot commands never need a scheduler.
+    let watch = needs_watch
+        .then(|| {
+            reconcile_after_boot(&controller, None, requested);
+            ProtectionWatch::spawn(controller.sessions.clone(), None)
+        })
+        .transpose()?;
     if matches!(command, Command::Session) {
         command::dispatch(Command::Status, &controller)?;
     } else {

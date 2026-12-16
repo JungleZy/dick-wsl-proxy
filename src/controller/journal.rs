@@ -11,7 +11,10 @@ pub(crate) const FILE_PREFIX: &str = "m1-active-";
 const LEGACY_FILE_NAME: &str = "m1-active.json";
 
 fn journal(scope: &str) -> Result<PathBuf, String> {
-    Ok(host::state_dir()?.join(format!("{FILE_PREFIX}{scope}.json")))
+    Ok(journal_in(&host::state_dir()?, scope))
+}
+fn journal_in(directory: &Path, scope: &str) -> PathBuf {
+    directory.join(format!("{FILE_PREFIX}{scope}.json"))
 }
 fn read_regular(path: &Path) -> Result<Option<File>, String> {
     let mut opts = OpenOptions::new();
@@ -52,7 +55,10 @@ fn load_at(path: &Path) -> Result<Option<Plan>, String> {
     Ok(Some(plan))
 }
 pub fn load(scope: &str) -> Result<Option<Plan>, String> {
-    let plan = load_at(&journal(scope)?)?;
+    load_in(&host::state_dir()?, scope)
+}
+pub(crate) fn load_in(directory: &Path, scope: &str) -> Result<Option<Plan>, String> {
+    let plan = load_at(&journal_in(directory, scope))?;
     if let Some(plan) = &plan
         && crate::transition::scope(&plan.target.id)? != scope
     {
@@ -103,9 +109,12 @@ pub(super) fn persist(plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 pub(super) fn forget(plan: &Plan) -> Result<(), String> {
+    forget_in(&host::state_dir()?, plan)
+}
+pub(crate) fn forget_in(directory: &Path, plan: &Plan) -> Result<(), String> {
     let scope = crate::transition::scope(&plan.target.id)?;
-    if load(&scope)?.as_ref() != Some(plan) {
+    if load_in(directory, &scope)?.as_ref() != Some(plan) {
         return Err("journal_ownership_changed".into());
     }
-    fs::remove_file(journal(&scope)?).map_err(|e| format!("journal_remove:{e}"))
+    fs::remove_file(journal_in(directory, &scope)).map_err(|e| format!("journal_remove:{e}"))
 }

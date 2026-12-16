@@ -107,6 +107,21 @@ pub fn checked(scope: &str, expected: Option<u64>) -> Result<Record, String> {
 }
 
 impl Session {
+    /// Run under the controller lock, before starting protection checks or
+    /// accepting a new takeover. No guest calls, including for stopped distros.
+    pub fn expire_previous_boot(&mut self, op: &Record) -> Result<Option<(String, u64)>, String> {
+        if self.live.is_some() || op.active_boot.is_none() {
+            return Ok(None);
+        }
+        let expired = transition::expire_previous_boot(&self.scope, op, |p| {
+            Ok(registration_present(p)? && !lease::alive(p)?)
+        })?;
+        if let Some((name, _)) = &expired {
+            self.last_target = Some(name.clone());
+        }
+        Ok(expired)
+    }
+
     pub fn status(&self) -> Result<Value, String> {
         let op = transition::load(&self.scope)?;
         let owner = journal::load(&self.scope)?;
@@ -236,7 +251,9 @@ impl Session {
     ) -> Result<(), String> {
         let result = self.activate(p, runtime, window);
         // If any guest mutation is still possible, activate has kept its owner journal.
-        if result.is_ok() || (journal::load(&self.scope)?.is_none() && self.live.is_none()) {
+        if result.is_ok() {
+            transition::commit_start(&self.scope, record)?;
+        } else if journal::load(&self.scope)?.is_none() && self.live.is_none() {
             transition::finish(&self.scope, record)?;
         }
         result
@@ -270,7 +287,7 @@ impl Session {
         if owner.is_some() {
             journal::forget(&plan)?;
         }
-        if record.pending.is_some() {
+        if record.pending.is_some() || record.active_boot.is_some() {
             transition::abandon(&self.scope, &record)?;
         }
         self.live = None;

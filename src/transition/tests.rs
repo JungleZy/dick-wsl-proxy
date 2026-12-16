@@ -61,6 +61,145 @@ fn start(path: &Path) -> Record {
     .unwrap()
 }
 
+const TARGET: &str = "00000000-0000-0000-0000-000000000001";
+
+fn save_owner(dir: &TempDir, owner: &Plan) {
+    let scope = scope(&owner.target.id).unwrap();
+    let path = dir.0.join(format!("m1-active-{scope}.json"));
+    fs::write(path, serde_json::to_vec(owner).unwrap()).unwrap();
+}
+
+#[test]
+fn a_later_windows_boot_retires_only_the_completed_takeover_and_allows_restart() {
+    use crate::controller::journal::load_in;
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let pending = start(&path);
+    save_owner(&dir, &plan(1));
+    save_owner(&dir, &plan(2));
+    let boot = NonZeroU32::new(41);
+    let later = NonZeroU32::new(42);
+    let active = commit_start_at(&path, &pending, boot).unwrap();
+    assert_eq!(load_at(&path).unwrap(), active);
+    assert_eq!(commit_start_at(&path, &pending, boot).unwrap(), active);
+
+    let expired = expire_in(&dir.0, TARGET, &active, later, |_| Ok(true)).unwrap();
+    assert_eq!(expired, Some((plan(1).target.name, 2)));
+    assert_eq!(load_in(&dir.0, TARGET).unwrap(), None);
+    let other = scope(&plan(2).target.id).unwrap();
+    assert_eq!(load_in(&dir.0, &other).unwrap(), Some(plan(2)));
+    let idle = load_at(&path).unwrap();
+    assert_eq!(
+        idle,
+        Record {
+            generation: 2,
+            ..Record::default()
+        }
+    );
+    assert_eq!(
+        expire_in(&dir.0, TARGET, &idle, later, |_| panic!("idle")).unwrap(),
+        None
+    );
+    assert_eq!(start(&path).generation, 3);
+}
+
+#[test]
+fn uncertain_boot_or_ownership_preserves_the_recovery_records() {
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let pending = start(&path);
+    save_owner(&dir, &plan(1));
+    let boot = NonZeroU32::new(41);
+    let later = NonZeroU32::new(42);
+    let active = commit_start_at(&path, &pending, boot).unwrap();
+    let legacy: Record = serde_json::from_str(r#"{"generation":1,"pending":null}"#).unwrap();
+    let unchanged = |record, current| {
+        assert_eq!(
+            expire_in(&dir.0, TARGET, record, current, |_| panic!(
+                "no boot evidence"
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(load_at(&path).unwrap(), active);
+    };
+    unchanged(&pending, later);
+    unchanged(&legacy, later);
+    unchanged(&active, None);
+    unchanged(&active, boot);
+    unchanged(&active, NonZeroU32::new(40));
+    for evidence in [Ok(false), Err("lease_open_event".to_owned())] {
+        assert_eq!(
+            expire_in(&dir.0, TARGET, &active, later, |_| evidence.clone()),
+            evidence.map(|_| None)
+        );
+        assert_eq!(load_at(&path).unwrap(), active);
+    }
+    let other = Plan {
+        cookie: 2,
+        ..plan(1)
+    };
+    save_owner(&dir, &other);
+    unchanged(&active, later);
+    assert_eq!(
+        crate::controller::journal::load_in(&dir.0, TARGET).unwrap(),
+        Some(other)
+    );
+}
+
+#[test]
+fn failed_reboot_cleanup_keeps_the_changed_journal_and_rejects_a_stale_retry() {
+    let dir = TempDir::new();
+    let path = dir.journal();
+    save_owner(&dir, &plan(1));
+    let active = commit_start_at(&path, &start(&path), NonZeroU32::new(1)).unwrap();
+    let boot = NonZeroU32::new(2);
+    let changed = Plan {
+        cgroup_root: "1:3".into(),
+        ..plan(1)
+    };
+    let attempt = || {
+        expire_in(&dir.0, TARGET, &active, boot, |_| {
+            save_owner(&dir, &changed);
+            Ok(true)
+        })
+    };
+    assert_eq!(attempt().unwrap_err(), "journal_ownership_changed");
+    let interrupted = load_at(&path).unwrap();
+    assert_eq!(
+        interrupted.pending.as_ref().unwrap().stage,
+        Stage::ReleasingOld
+    );
+    assert_eq!(interrupted.active_boot, None);
+    assert_eq!(attempt().unwrap_err(), "transition_stale_record");
+    assert_eq!(load_at(&path).unwrap(), interrupted);
+    assert_eq!(
+        crate::controller::journal::load_in(&dir.0, TARGET).unwrap(),
+        Some(changed)
+    );
+}
+
+#[test]
+fn recovery_rules_in_a_new_or_unknown_boot_cannot_be_forgotten_on_retry() {
+    for current in [None, NonZeroU32::new(42)] {
+        let dir = TempDir::new();
+        let path = dir.journal();
+        save_owner(&dir, &plan(1));
+        let boot = NonZeroU32::new(41);
+        let active = commit_start_at(&path, &start(&path), boot).unwrap();
+        before_recovery_block_at(&path, boot).unwrap();
+        assert_eq!(load_at(&path).unwrap(), active);
+        before_recovery_block_at(&path, current).unwrap();
+        let record = load_at(&path).unwrap();
+        assert_eq!(record.generation, active.generation);
+        assert_eq!(record.active_boot, None);
+        assert_eq!(
+            expire_in(&dir.0, TARGET, &record, NonZeroU32::new(42), |_| Ok(true)).unwrap(),
+            None
+        );
+    }
+}
+
 #[test]
 fn legacy_absence_and_bootstrap_are_durable_idle_then_pending() {
     let dir = TempDir::new();
@@ -91,6 +230,7 @@ fn stale_generation_and_pending_intent_cannot_be_overwritten() {
     );
     let same_generation_idle = Record {
         generation: pending.generation,
+        active_boot: None,
         pending: None,
     };
     assert_eq!(
@@ -198,6 +338,7 @@ fn generation_overflow_does_not_change_disk() {
     let path = dir.journal();
     let exhausted = Record {
         generation: u64::MAX,
+        active_boot: None,
         pending: None,
     };
     fs::write(&path, serde_json::to_vec(&exhausted).unwrap()).unwrap();
@@ -236,6 +377,7 @@ fn corrupt_incomplete_and_invalid_states_are_refused() {
     ] {
         let record = Record {
             generation,
+            active_boot: None,
             pending: Some(Intent {
                 kind,
                 stage,
@@ -255,6 +397,7 @@ fn missing_nullable_intent_fields_are_not_treated_as_null() {
     for (kind, field) in [(Kind::Start, "old"), (Kind::Stop, "new")] {
         let record = Record {
             generation: 1,
+            active_boot: None,
             pending: Some(Intent {
                 kind,
                 stage: if kind == Kind::Start {
@@ -318,6 +461,7 @@ fn failed_atomic_bootstrap_does_not_publish_or_consume_generation() {
     let idle = Record::default();
     let pending = Record {
         generation: 1,
+        active_boot: None,
         pending: Some(Intent {
             kind: Kind::Start,
             stage: Stage::StartingNew,
@@ -342,6 +486,7 @@ fn atomic_failure_preserves_prior_state_and_cleans_temporary() {
     let pending = start(&path);
     let idle = Record {
         generation: pending.generation,
+        active_boot: None,
         pending: None,
     };
     let error = persist_with(&path, &pending, &idle, |_, _| {
@@ -363,6 +508,7 @@ fn ambiguous_commit_requires_reload_and_never_replays_stale_expected() {
     let idle = Record::default();
     let pending = Record {
         generation: 1,
+        active_boot: None,
         pending: Some(Intent {
             kind: Kind::Start,
             stage: Stage::StartingNew,

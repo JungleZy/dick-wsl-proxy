@@ -41,6 +41,27 @@ pub fn elevated() -> bool {
     }
 }
 
+/// Windows' successful boot counter. A missing counter is never evidence of
+/// a restart. Wall-clock times can move while the same WSL VM is running.
+pub fn windows_boot_id() -> Option<std::num::NonZeroU32> {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
+                KEY_READ | KEY_WOW64_64KEY,
+            )
+            .ok()?;
+        std::num::NonZeroU32::new(key.get_value("BootId").ok()?)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(not(windows))]
 pub fn wsl_executable() -> Result<std::path::PathBuf, String> {
     Err("unsupported_platform: Windows host required".into())
