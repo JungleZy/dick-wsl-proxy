@@ -121,6 +121,8 @@ The residential server, username and password are kept in `desktop.sqlite` next 
 **7. Process exit does not mean the network is restored.**
 Closing the window, killing a process or a controller crash does not restore direct routing; the rules keep blocking. You must stop explicitly; see [Stopping and recovery](#stopping-and-recovery).
 
+**Start the takeover again after restarting Windows or shutting down and powering back on.** Once the backend confirms that the restart ended the previous takeover, the environment is idle. Starting the desktop app at login leaves the proxy off. Programs in the distribution may connect directly until you start the takeover.
+
 A distribution can lose its rules when it restarts, including after an idle shutdown or `wsl --shutdown`. **New connections may go direct until the block takes effect.** The backend checks each environment independently about every 30 seconds. It checks sooner if the lookup process exits, the target stops running or a check fails. The check and rule installation can take time, so there is no fixed upper bound on this interval.
 
 When the backend confirms a restart or missing rules, it marks the environment as needing recovery and tries to block new outbound connections except loopback. It also blocks traffic forwarded by Docker bridges recorded during the takeover. Unseen bridges remain outside this block. If the target is stopped, the backend waits for it to run again. While the backend is down, the process holding the ingress ports performs periodic checks. Click **Restore** to restore direct routing.
@@ -441,6 +443,12 @@ The policy is a JSON file of at most 1 MiB; unknown fields are rejected. Minimal
 
 - Desktop: **Stop** at the top right of the details or on the environment list or a home card, or stop it under **Start or stop takeover** in the tray menu, or **Stop all takeovers**. Once the stop succeeds, the distribution is shut down.
 - CLI: send `{"command":"stop"}` in the original session.
+
+**Windows shut down or restarted during a takeover**
+
+The next time the desktop backend starts, it checks each environment separately. Once it confirms that the previous takeover ended, you can click **Start** without clicking **Restore** first. The check leaves running and stopped distributions as they are. The CLI also runs the check before `session`, `start` and `start-scoped`. Running `status` alone is read-only.
+
+Recovery is still required for older records without a Windows boot ID, an unconfirmed Windows restart, or an interrupted start or stop. Follow the recovery prompts if only the distribution restarted, you ran `wsl --shutdown`, or the backend crashed.
 
 **Window closed, backend still running**
 
