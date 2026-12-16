@@ -10,7 +10,7 @@ use super::drafts::{
     names_target, profile_changed, residential_configured, residential_value, save_request,
     saved_fake_ip, saved_residential_protocol, saved_residential_text,
 };
-use super::model::{Confirmation, EnvironmentEditor, Field, PendingPrepare};
+use super::model::{Confirmation, EnvironmentEditor, Field, Page, PendingPrepare};
 use super::state::Desktop;
 use super::views::MessageDialog;
 use std::path::Path;
@@ -22,6 +22,31 @@ type LimitField<'a> = (
     std::ops::RangeInclusive<u64>,
     &'static str,
 );
+
+const DEFAULT_DISTRIBUTION: &str = "Ubuntu-24.04";
+const DEFAULT_USER: &str = "dev";
+
+/// 已安装的组件不能从编辑表单卸载。初始值也用于判断用户是否勾选了新组件。
+pub(crate) fn installed_components(features: &Value) -> [bool; 3] {
+    [
+        features["zsh"] == true,
+        features["chrome"] == true,
+        features["chinese"] == true || features["input_method"] == true,
+    ]
+}
+
+pub(crate) const UNKNOWN_TRAFFIC: &str = "后台状态未确认，暂时无法判断应用的联网方式";
+
+fn traffic_hint(phase: Option<&str>) -> Option<&'static str> {
+    match phase {
+        Some("forwarding_managed") => None,
+        Some("idle") => Some("这个环境没在接管，应用直连上网"),
+        Some("recovery_required") => Some("这个环境需要恢复，应用可能上不了网"),
+        Some("forwarding_scoped") => Some("这个环境正在诊断，应用的联网方式未确认"),
+        Some("unknown") => Some(UNKNOWN_TRAFFIC),
+        _ => Some("环境状态未确认，暂时无法判断应用的联网方式"),
+    }
+}
 
 fn valid_environment_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -412,6 +437,44 @@ impl Desktop {
         }
     }
 
+    /// 离开表单时还要保护创建参数和组件选择。它们不参与住宅代理的单独保存。
+    pub(crate) fn drafts_before_leaving(&self, cx: &App) -> Unsaved {
+        // 第一次收到配置之前，空输入框和带默认值的配置不同。沿用编辑事件记录的状态。
+        let mut unsaved = self.unsaved;
+        let components = [
+            self.environment_zsh,
+            self.environment_chrome,
+            self.environment_chinese,
+        ];
+        unsaved.environment |= match self.environment_editor {
+            Some(EnvironmentEditor::Create) => {
+                let f = &self.fields;
+                components != [true; 3]
+                    || f.environment_distribution.value(cx) != DEFAULT_DISTRIBUTION
+                    || f.environment_username.value(cx) != DEFAULT_USER
+                    || [
+                        &f.environment_name,
+                        &f.environment_hostname,
+                        &f.environment_install,
+                        &f.environment_password,
+                    ]
+                    .iter()
+                    .any(|field| !field.value(cx).is_empty())
+                    || self.residential_protocol_draft != saved_residential_protocol(&Value::Null)
+                    || self
+                        .residential_inputs()
+                        .iter()
+                        .any(|(field, _)| !field.value(cx).is_empty())
+            }
+            Some(EnvironmentEditor::Edit) => self
+                .environment_detail
+                .as_ref()
+                .is_some_and(|detail| components != installed_components(&detail["features"])),
+            None => false,
+        };
+        unsaved
+    }
+
     /// 编辑了某一页的输入框：重算各页的未保存状态；改的是保存失败那一页时，
     /// 标签从「保存失败」回到「有未保存修改」。
     pub(crate) fn input_edited(&mut self, scope: Option<SaveScope>, cx: &App) {
@@ -547,7 +610,16 @@ impl Desktop {
         let Some(confirmation) = self.confirmation.as_ref() else {
             return;
         };
-        let message = confirmation.message.clone();
+        let drafts = if confirmation.exit {
+            self.drafts_before_leaving(cx)
+        } else {
+            Unsaved::default()
+        };
+        let draft_pages = drafts.pages();
+        let mut message = confirmation.message.clone();
+        if let Some(pages) = &draft_pages {
+            message.push_str(&format!("\n\n{pages}有未保存的修改，退出后会丢失。"));
+        }
         let kernel_prompt = confirmation.kind == Kind::PrepareKernel;
         let nft_prompt = confirmation.kind == Kind::InstallNftables;
         let (title, ok_text) = if kernel_prompt {
@@ -555,7 +627,14 @@ impl Desktop {
         } else if nft_prompt {
             ("安装 nftables".to_owned(), "安装并继续")
         } else if confirmation.exit {
-            ("退出 WSL Proxy".to_owned(), "停止接管并退出")
+            (
+                "退出 WSL Proxy".to_owned(),
+                if draft_pages.is_some() {
+                    "放弃修改，停止接管并退出"
+                } else {
+                    "停止接管并退出"
+                },
+            )
         } else {
             // 标题写具体动作和环境名，按钮写动作本身（决策 48）。
             let name = confirmation.request["target"]
@@ -571,6 +650,7 @@ impl Desktop {
         .on_cancel(move |_, cx| {
             cancel_view.update(cx, |this, cx| {
                 this.confirmation = None;
+                this.return_to_drafts(drafts, cx);
                 if kernel_prompt {
                     this.pending_prepare = None;
                     this.notice = "已取消加载内核能力；缺少这些能力时无法启动接管。".into();
@@ -584,6 +664,11 @@ impl Desktop {
                 cx.notify();
             });
         });
+        let spec = if draft_pages.is_some() {
+            spec.cancel_text("返回编辑").danger()
+        } else {
+            spec
+        };
         window.open_dialog(cx, move |dialog, _, cx| {
             spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
@@ -1195,20 +1280,45 @@ impl Desktop {
         self.request_stop_and_exit(cx);
     }
 
+    fn return_to_drafts(&mut self, drafts: Unsaved, cx: &mut Context<Self>) {
+        let page = match self.page {
+            Page::Environment if drafts.environment => return,
+            Page::Policy if drafts.policy => return,
+            Page::Settings if drafts.settings => return,
+            _ if drafts.environment => Page::Environment,
+            _ if drafts.policy => Page::Policy,
+            _ if drafts.settings => Page::Settings,
+            _ => return,
+        };
+        self.open_page(page, cx);
+    }
+
     /// 空闲时的退出确认框。
     pub(crate) fn open_exit_confirm_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let drafts = self.drafts_before_leaving(cx);
+        let pages = drafts.pages();
         let view = cx.entity().clone();
-        let spec = MessageDialog::confirm("exit", "退出 WSL Proxy", "退出", move |_, cx| {
+        let action = if pages.is_some() {
+            "放弃修改并退出"
+        } else {
+            "退出"
+        };
+        let mut spec = MessageDialog::confirm("exit", "退出 WSL Proxy", action, move |_, cx| {
             view.update(cx, |this, cx| this.exit_confirmed(cx));
         });
+        let mut message = "会关闭后台、状态岛和应用窗口，程序完全退出。".to_owned();
+        if let Some(pages) = pages {
+            message.push_str(&format!("\n\n{pages}有未保存的修改，退出后会丢失。"));
+            let view = cx.entity().clone();
+            spec = spec
+                .cancel_text("返回编辑")
+                .danger()
+                .on_cancel(move |_, cx| {
+                    view.update(cx, |this, cx| this.return_to_drafts(drafts, cx));
+                });
+        }
         window.open_dialog(cx, move |dialog, _, cx| {
-            spec.render(
-                dialog,
-                div()
-                    .text_sm()
-                    .child("会关闭后台、状态岛和应用窗口，程序完全退出。"),
-                cx,
-            )
+            spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
@@ -1340,8 +1450,7 @@ impl Desktop {
             );
             return;
         }
-        // The first environment that is fully taken over; the connections
-        // page offers one button per environment when there are several.
+        // 只有一个完整接管的环境时直接检测。多个目标由连接页菜单选择。
         let Some(scope) = self
             .owned_sessions()
             .into_iter()
@@ -1489,16 +1598,16 @@ impl Desktop {
         self.fields.environment_hostname.set_value("", window, cx);
         self.fields
             .environment_distribution
-            .set_value("Ubuntu-24.04", window, cx);
+            .set_value(DEFAULT_DISTRIBUTION, window, cx);
         self.environment_distribution_select
             .update(cx, |state, cx| {
-                state.set_selected_value(&"Ubuntu-24.04", window, cx);
+                state.set_selected_value(&DEFAULT_DISTRIBUTION, window, cx);
             });
         self.fields.environment_install.set_value("", window, cx);
         self.fields.environment_backup.set_value("", window, cx);
         self.fields
             .environment_username
-            .set_value("dev", window, cx);
+            .set_value(DEFAULT_USER, window, cx);
         self.fields.environment_password.set_value("", window, cx);
         self.fields.environment_timezone.set_value("", window, cx);
         self.environment_backup_target = None;
@@ -1527,7 +1636,7 @@ impl Desktop {
         self.fields.environment_hostname.set_value("", window, cx);
         self.fields
             .environment_distribution
-            .set_value("Ubuntu-24.04", window, cx);
+            .set_value(DEFAULT_DISTRIBUTION, window, cx);
         self.fields.environment_install.set_value("", window, cx);
         self.fields.environment_backup.set_value("", window, cx);
         self.fields.environment_username.set_value("", window, cx);
@@ -1557,8 +1666,7 @@ impl Desktop {
             return;
         }
         if self.environment_editor.is_some() {
-            // 表单开着时换环境：没改过就直接关掉表单；改过住宅代理先问（决策 47）。
-            if self.unsaved.contains(SaveScope::Environment) {
+            if self.drafts_before_leaving(cx).environment {
                 self.prompt_leave_editor(name, window, cx);
                 return;
             }
@@ -1579,19 +1687,44 @@ impl Desktop {
         );
     }
 
-    /// 编辑表单里住宅代理有没保存的修改时换环境：「保存 / 丢弃 / 取消」三选一（决策 47）。
+    /// 新增环境必须显式提交，切换时只允许继续填写或放弃。编辑时另有保存选项。
     /// 保存后留在表单里，存好了再点别的环境；丢弃则关掉表单、打开点的那个环境。
     fn prompt_leave_editor(&mut self, next: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.environment_editor == Some(EnvironmentEditor::Create) {
+            let view = cx.entity().clone();
+            let spec = MessageDialog::confirm(
+                "environment-discard-create",
+                "放弃新增环境的草稿？",
+                "放弃草稿",
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.environment_cancel(window, cx);
+                        this.environment_view(next.clone(), window, cx);
+                    });
+                },
+            )
+            .cancel_text("继续填写")
+            .danger();
+            window.open_dialog(cx, move |dialog, _, cx| {
+                spec.render(
+                    dialog,
+                    div().text_sm().child("切换环境会清空已填写的内容。"),
+                    cx,
+                )
+            });
+            return;
+        }
         let current = self
             .environment_edit_target
             .as_deref()
             .map(|target| self.environment_display_name(target))
             .unwrap_or_else(|| "这个环境".to_owned());
+        let message = format!("保存后可再次切换环境。丢弃修改将直接打开 {next}。");
         let save_view = cx.entity().clone();
         let discard_view = save_view.clone();
         let spec = MessageDialog::confirm(
             "environment-leave",
-            format!("{current} 的住宅代理还没保存"),
+            format!("{current} 有未保存的修改"),
             "保存",
             move |window, cx| {
                 save_view.update(cx, |this, cx| this.environment_submit(window, cx));
@@ -1604,9 +1737,6 @@ impl Desktop {
                 this.environment_view(next, window, cx);
             });
         });
-        let message = format!(
-            "{current} 的住宅代理改了还没保存。保存后再点别的环境；丢弃修改则直接打开点的那个环境。"
-        );
         window.open_dialog(cx, move |dialog, _, cx| {
             spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
@@ -1691,23 +1821,10 @@ impl Desktop {
         cx.notify();
     }
 
-    /// 应用窗口里的流量提示：这个环境没有在接管时，应用直连上网。和后台实际接管的
-    /// 目标比，不是和环境页正在看的那个比。
+    /// 没有环境 ID 或后台状态未确认时，不能推断应用的实际联网方式。
     pub(crate) fn environment_traffic_hint(&self, name: &str) -> Option<&'static str> {
-        let id = self
-            .distributions
-            .iter()
-            .find(|distro| {
-                distro["name"]
-                    .as_str()
-                    .is_some_and(|listed| listed.eq_ignore_ascii_case(name))
-            })
-            .and_then(|distro| distro["id"].as_str());
-        match id.map(|id| self.phase_for(id)) {
-            Some("forwarding_managed") => None,
-            Some("recovery_required") => Some("这个环境需要恢复，应用可能上不了网"),
-            _ => Some("这个环境没在接管，应用直连上网"),
-        }
+        let id = self.distro_id(name);
+        traffic_hint(id.as_deref().map(|id| self.phase_for(id)))
     }
 
     /// 应用列表所属环境有没有 WSLg。只在确定不可用时返回 `false`；没读到（旧后台、
@@ -2243,7 +2360,7 @@ impl Desktop {
 
     /// 保存编辑表单要不要重装组件：勾选的组件有没装好的，或者 systemd 没在运行。
     /// 没读到环境详情时按要重装算。
-    fn edit_needs_reinstall(&self) -> bool {
+    pub(crate) fn edit_needs_reinstall(&self) -> bool {
         use super::environment_facts::{ComponentState, Systemd, chinese, chrome, systemd, zsh};
         let Some(features) = self
             .environment_detail
@@ -2339,7 +2456,37 @@ fn confirmation_wording(kind: Kind, name: Option<String>, more: usize) -> (Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, confirmation_wording};
+    use super::{Kind, confirmation_wording, installed_components, traffic_hint};
+    use serde_json::json;
+
+    #[test]
+    fn only_a_confirmed_idle_environment_is_called_direct() {
+        assert!(traffic_hint(Some("idle")).unwrap().contains("直连上网"));
+        assert!(traffic_hint(Some("forwarding_managed")).is_none());
+        for phase in [
+            None,
+            Some("unknown"),
+            Some("forwarding_scoped"),
+            Some("recovery_required"),
+            Some("future_phase"),
+        ] {
+            let hint = traffic_hint(phase).unwrap();
+            assert!(!hint.contains("直连上网"), "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn editing_starts_from_installed_components_including_legacy_input_methods() {
+        assert_eq!(
+            installed_components(&json!({"zsh":true, "input_method":true})),
+            [true, false, true]
+        );
+        assert_eq!(
+            installed_components(&json!({"chrome":true, "chinese":true})),
+            [false, true, true]
+        );
+        assert_eq!(installed_components(&json!({})), [false; 3]);
+    }
 
     #[test]
     fn confirmations_name_the_action_and_the_environment() {

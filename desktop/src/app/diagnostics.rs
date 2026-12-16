@@ -1,5 +1,6 @@
 //! 连接页（连接记录、出口复核、诊断导出）和常驻底栏的现场观测（流量、DNS、转发线程）。
 use std::collections::{BTreeSet, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,6 +8,7 @@ use gpui_kit::base::Selectable as _;
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonGroup},
+    menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::{prelude::*, *};
 use serde_json::{Value, json};
@@ -282,6 +284,14 @@ pub(crate) fn summed_rates(sessions: &[Value]) -> Option<(f64, f64)> {
     ))
 }
 
+#[derive(Hash)]
+struct ProbeTarget {
+    scope: String,
+    name: String,
+    selected: bool,
+    busy: bool,
+}
+
 /// 能检测公网出口的环境：完整接管（forwarding_managed）的会话。
 fn probe_candidates(sessions: &[Value]) -> Vec<&Value> {
     sessions
@@ -317,12 +327,6 @@ impl Desktop {
             json!({"command":"probe_exit","expected_generation":generation,"target":scope}),
             cx,
         );
-    }
-
-    /// 只有最近一次快照有效、且后台确实在转发时才返回转发观测，避免把过期数据当成实时值。
-    pub(crate) fn forwarding(&self) -> Option<&Value> {
-        let forwarding = &self.status()["forwarding"];
-        (self.status_valid && forwarding.is_object()).then_some(forwarding)
     }
 
     /// 状态栏左侧图标组的后两个：DNS 和转发线程，只有图标，含义放在悬停提示里。
@@ -484,13 +488,17 @@ impl Desktop {
     }
 
     fn exit_fact(&self) -> Stateful<Div> {
-        // 每个环境有自己的出口检测结果。卡片显示最近检测的那个，悬停提示列出全部环境。
-        let exits = latest_exits(if self.status_valid {
-            &self.sessions
-        } else {
-            &[]
-        });
-        let several = self.owned_sessions().len() > 1 || exits.len() > 1;
+        // 单环境只显示该环境的检测结果，未检测时不能借用别的环境的结果。
+        let selected = self.connection_environment.as_deref();
+        let exits = latest_exits(
+            if self.status_valid {
+                &self.sessions
+            } else {
+                &[]
+            },
+            selected,
+        );
+        let several = selected.is_some() || self.owned_sessions().len() > 1 || exits.len() > 1;
         let (label, value, color, tooltip): (String, String, u32, &'static str) =
             if let Some((name, exit)) = exits.first() {
                 let now = SystemTime::now()
@@ -510,15 +518,19 @@ impl Desktop {
                 (label, exit_summary(exit), color, tooltip)
             } else {
                 (
-                    "公网出口".into(),
-                    "未检测".into(),
+                    selected.map_or_else(|| "公网出口".into(), |name| format!("公网出口 · {name}")),
+                    if self.status_valid {
+                        "未检测".into()
+                    } else {
+                        "状态未确认".into()
+                    },
                     MUTED,
                     "在接管中的环境上点「检测公网出口」检测一次；结果只代表该次观测。",
                 )
             };
         let tip = exits
             .iter()
-            .fold(Tip::new("公网出口"), |tip, (name, exit)| {
+            .fold(Tip::new(label.clone()), |tip, (name, exit)| {
                 tip.row(name.clone(), exit_summary(exit))
             })
             .note(tooltip);
@@ -597,6 +609,87 @@ impl Desktop {
         names.into_iter().collect()
     }
 
+    fn probe_button(&self, cx: &Context<Self>) -> AnyElement {
+        let sessions = if self.status_valid {
+            self.sessions.as_slice()
+        } else {
+            &[]
+        };
+        let targets: Vec<_> = probe_candidates(sessions)
+            .into_iter()
+            .filter_map(|session| {
+                let scope = session["scope"].as_str()?;
+                let name = Self::session_name(session);
+                let selected = self.connection_environment.as_ref() == Some(&name);
+                Some(ProbeTarget {
+                    scope: scope.to_owned(),
+                    name,
+                    selected,
+                    busy: self.target_progress(scope).is_some(),
+                })
+            })
+            .collect();
+        let locked = self.locked() || self.environment_task.is_some();
+        if targets.len() <= 1 {
+            let mut button = Button::new("probe-exit").label("检测公网出口").small();
+            if let Some(ProbeTarget {
+                scope, name, busy, ..
+            }) = targets.into_iter().next()
+            {
+                button = button
+                    .disabled(locked || busy)
+                    .tooltip(if locked || busy {
+                        "请等待当前操作完成。".to_owned()
+                    } else {
+                        format!("检测 {name} 实际的公网出口，结果只代表该次观测。")
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.probe_session(&scope, cx)));
+            } else {
+                button = button
+                    .disabled(true)
+                    .tooltip("只有接管中的环境可以检测公网出口。");
+            }
+            return button.into_any_element();
+        }
+        // 菜单展开时会缓存内容，候选目标、筛选或忙碌状态变化时关掉旧菜单。
+        let mut key = DefaultHasher::new();
+        targets.hash(&mut key);
+        let button = Button::new(("probe-exit", key.finish()))
+            .label("检测出口")
+            .dropdown_caret(true)
+            .small();
+        if locked {
+            return button
+                .disabled(true)
+                .tooltip("请等待当前操作完成。")
+                .into_any_element();
+        }
+        let desktop = cx.weak_entity();
+        button
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let mut menu = menu
+                    .accessibility_label("选择要检测公网出口的环境")
+                    .max_w(px(600.))
+                    .max_h(px(400.))
+                    .scrollable(true);
+                for target in &targets {
+                    let desktop = desktop.clone();
+                    let scope = target.scope.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(target.name.clone())
+                            .checked(target.selected)
+                            .disabled(target.busy)
+                            .on_click(move |_, _, cx| {
+                                let _ =
+                                    desktop.update(cx, |this, cx| this.probe_session(&scope, cx));
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn connection_page(&self, _window: &Window, cx: &Context<Self>) -> Div {
         let locked = self.locked();
         let history = &self.connection_history;
@@ -618,108 +711,54 @@ impl Desktop {
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "—".into())
         };
-        let udp_color = match self.udp_state_label() {
+        let (udp, source) = self.udp_summary();
+        let udp_label = source.map_or_else(
+            || "全局 UDP".to_owned(),
+            |name| format!("全局 UDP · {name}"),
+        );
+        let udp_color = match udp {
             "经代理链" => TEAL,
             "未接管" => MUTED,
             _ => RUST,
         };
 
-        // 每个完整接管中的环境一个检测按钮；只有一个或没有时还是一个「复核公网出口」。
-        let candidates = if self.status_valid {
-            probe_candidates(&self.sessions)
-        } else {
-            Vec::new()
-        };
-        let several = candidates.len() > 1;
-        let current = candidates.len() == 1 && candidates[0]["scope"] == self.status()["scope"];
-        let probe_locked = locked || self.environment_task.is_some();
-        let probe_buttons = if current {
-            // 只有一个、且就是当前那个接管：走原来的检测（托盘也用它）。
-            vec![
-                self.button(
-                    "probe-exit",
-                    "检测公网出口",
-                    UiAction::Probe,
-                    probe_locked
-                        || self
-                            .target_progress(candidates[0]["scope"].as_str().unwrap_or_default())
-                            .is_some(),
-                    cx,
-                )
-                .tooltip("检测目标发行版实际的公网出口；只有接管中可用，结果只代表该次观测。")
-                .small(),
-            ]
-        } else if candidates.is_empty() {
-            vec![
-                Button::new(("probe-exit", 0usize))
-                    .label("检测公网出口")
-                    .disabled(true)
-                    .tooltip("检测环境实际的公网出口；只有接管中的环境可用，结果只代表该次观测。")
-                    .small(),
-            ]
-        } else {
-            candidates
-                .iter()
-                .enumerate()
-                .map(|(index, session)| {
-                    let name = Self::session_name(session);
-                    let scope = session["scope"].as_str().unwrap_or_default().to_owned();
-                    let (label, tooltip) = if several {
-                        (
-                            format!("检测出口 · {name}"),
-                            format!("检测 {name} 实际的公网出口；结果只代表该次观测。"),
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_3()
+            .child(self.probe_button(cx))
+            .child(
+                ButtonGroup::new("connection-actions")
+                    .child(
+                        self.button("export", "导出脱敏诊断", UiAction::Export, locked, cx)
+                            .tooltip("导出全部环境的状态，密码等敏感信息已去掉。")
+                            .small(),
+                    )
+                    .child(
+                        self.button(
+                            "reset-dns-aliases",
+                            "重置 DNS 别名",
+                            UiAction::ResetDnsAliases,
+                            // 别名记录是全部环境共用的：所有环境都空闲时才能重置。
+                            locked || !self.status_valid || !self.owned_sessions().is_empty(),
+                            cx,
                         )
-                    } else {
-                        (
-                            "检测公网出口".to_owned(),
-                            format!(
-                                "检测 {name} 实际的公网出口；只有接管中可用，结果只代表该次观测。"
-                            ),
-                        )
-                    };
-                    Button::new(("probe-exit", index))
-                        .label(label)
-                        .disabled(probe_locked || self.target_progress(&scope).is_some())
-                        .tooltip(tooltip)
-                        .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.probe_session(&scope, cx);
-                        }))
-                })
-                .collect()
-        };
-        let header = div().flex().items_center().justify_end().gap_3().child(
-            ButtonGroup::new("connection-actions")
-                .children(probe_buttons)
-                .child(
-                    self.button("export", "导出脱敏诊断", UiAction::Export, locked, cx)
-                        .tooltip("导出全部环境的状态，密码等敏感信息已去掉。")
+                        .tooltip("只在提示 DNS 别名号段已用完时使用；需要先停止全部环境的接管。")
                         .small(),
-                )
-                .child(
-                    self.button(
-                        "reset-dns-aliases",
-                        "重置 DNS 别名",
-                        UiAction::ResetDnsAliases,
-                        // 别名记录是全部环境共用的：所有环境都空闲时才能重置。
-                        locked || !self.status_valid || !self.owned_sessions().is_empty(),
-                        cx,
                     )
-                    .tooltip("只在提示 DNS 别名号段已用完时使用；需要先停止全部环境的接管。")
-                    .small(),
-                )
-                .child(
-                    self.button(
-                        "reveal",
-                        "打开报告位置",
-                        UiAction::Reveal,
-                        self.export_path.is_none(),
-                        cx,
-                    )
-                    .icon(design_icon("folder", 15., MUTED))
-                    .small(),
-                ),
-        );
+                    .child(
+                        self.button(
+                            "reveal",
+                            "打开报告位置",
+                            UiAction::Reveal,
+                            self.export_path.is_none(),
+                            cx,
+                        )
+                        .icon(design_icon("folder", 15., MUTED))
+                        .small(),
+                    ),
+            );
 
         let failed_total = history.failed_total;
         let facts = div()
@@ -736,7 +775,14 @@ impl Desktop {
                     INK
                 },
             ))
-            .child(fact("UDP", self.udp_state_label(), udp_color))
+            .child(
+                fact(udp_label.clone(), udp, udp_color)
+                    .id("connection-udp")
+                    .flex_grow(1.5)
+                    .tooltip(move |window, cx| {
+                        super::components::text_tip(udp_label.clone(), window, cx)
+                    }),
+            )
             .child(self.exit_fact());
 
         let mut banners = Vec::new();
@@ -1100,11 +1146,12 @@ fn performance_lines(session: &Value) -> Option<Vec<String>> {
 }
 
 /// 各环境最近一次的出口检测结果，按检测时间从新到旧。
-fn latest_exits(sessions: &[Value]) -> Vec<(String, &Value)> {
+fn latest_exits<'a>(sessions: &'a [Value], selected: Option<&str>) -> Vec<(String, &'a Value)> {
     let mut exits = sessions
         .iter()
         .filter(|session| session["recent_exit"].is_object())
         .map(|session| (Desktop::session_name(session), &session["recent_exit"]))
+        .filter(|(name, _)| selected.is_none_or(|selected| name == selected))
         .collect::<Vec<_>>();
     exits.sort_by_key(|(_, exit)| std::cmp::Reverse(exit["checked_unix_seconds"].as_u64()));
     exits
@@ -1306,12 +1353,21 @@ mod tests {
             [Some("env-a")]
         );
         assert_eq!(
-            latest_exits(&sessions)
+            latest_exits(&sessions, None)
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>(),
             ["Env-B", "Env-A"]
         );
+    }
+
+    #[test]
+    fn a_filtered_exit_never_borrows_another_environments_newer_result() {
+        let sessions = two_sessions();
+        let exits = latest_exits(&sessions, Some("Env-A"));
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].1["ip"], "203.0.113.7");
+        assert!(latest_exits(&sessions, Some("Env-C")).is_empty());
     }
 
     fn page(ids: std::ops::RangeInclusive<i64>, has_more: bool) -> serde_json::Value {

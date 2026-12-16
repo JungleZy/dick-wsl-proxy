@@ -210,7 +210,7 @@ impl Desktop {
             exit_matches: exit["matches_residential"].as_bool(),
             dns_managed: status["dns_managed"] == true,
             dns_latency_ms: status["startup_verified"]["dns_latency_ms"].as_f64(),
-            udp: self.udp_state_label(),
+            udp: self.udp_summary().0,
             active_tcp: status["forwarding"]["active_tcp"].as_u64(),
             apps: self.island_apps_state(),
             launching: self.island_launching.clone(),
@@ -235,8 +235,8 @@ impl Desktop {
                     .child(empty_note("后台状态未确认，暂停采样。")),
             );
         }
-        let forwarding = self.forwarding();
-        let idle = forwarding.is_none();
+        let routes = route_counts(&self.sessions);
+        let idle = routes.is_none();
         let active = self
             .live_connections
             .iter()
@@ -338,7 +338,7 @@ impl Desktop {
                         .child(status_dot(INK))
                         .child("下行"),
                 )
-                .children(forwarding.map(route_section)),
+                .children(routes.map(route_section)),
         )
     }
 
@@ -412,27 +412,35 @@ impl Desktop {
         chart_card(TITLE, CAPTION, list)
     }
 
-    /// Non-whitelisted application UDP. Managed takeover starts even when the
-    /// startup UDP probe fails; such UDP is then refused (never sent direct) for
-    /// the session. System DNS on port 53 is managed separately. With several
-    /// environments the worst one is shown (decision 44).
-    pub(crate) fn udp_state_label(&self) -> &'static str {
+    /// 全局 UDP 始终显示最差状态，发生异常时同时标明来源。
+    pub(crate) fn udp_summary(&self) -> (&'static str, Option<String>) {
         if !self.status_valid {
-            return "未知";
+            return ("未知", None);
         }
-        let rank = |label: &str| match label {
-            "需要恢复" => 4,
-            "已阻断" => 3,
-            "未确认" => 2,
-            "经代理链" => 1,
-            _ => 0,
-        };
-        self.owned_sessions()
-            .into_iter()
-            .map(udp_state)
-            .max_by_key(|label| rank(label))
-            .unwrap_or("未接管")
+        worst_udp(&self.sessions)
     }
+}
+
+fn worst_udp(sessions: &[Value]) -> (&'static str, Option<String>) {
+    let rank = |label: &str| match label {
+        "需要恢复" => 4,
+        "已阻断" => 3,
+        "未确认" => 2,
+        "经代理链" => 1,
+        _ => 0,
+    };
+    sessions
+        .iter()
+        .filter(|session| session["phase"] != "idle")
+        .map(|session| (udp_state(session), session))
+        .max_by_key(|(label, _)| rank(label))
+        .map(|(label, session)| {
+            (
+                label,
+                (rank(label) > 1).then(|| Desktop::session_name(session)),
+            )
+        })
+        .unwrap_or(("未接管", None))
 }
 
 /// 一个在接管或需要恢复的环境的应用 UDP 走向。
@@ -450,21 +458,33 @@ fn udp_state(session: &Value) -> &'static str {
     }
 }
 
-/// 本次接管以来各路由的判定次数：一条按占比分段的横条，加图例和悬停明细。
-fn route_section(forwarding: &Value) -> Stateful<Div> {
-    let counters = &forwarding["counters"];
-    let count = |tcp: &str, udp: &str| {
-        counters[tcp].as_u64().unwrap_or_default() + counters[udp].as_u64().unwrap_or_default()
-    };
-    // 「双跳」和连接页的路由名称一致。
+/// 先合并所有转发环境的计数再计算占比。没有转发与刚开始转发、计数为零分开显示。
+fn route_counts(sessions: &[Value]) -> Option<[u128; 4]> {
+    sessions
+        .iter()
+        .filter(|s| s["forwarding"].is_object())
+        .map(|s| {
+            let counters = &s["forwarding"]["counters"];
+            let count = |key: &str| u128::from(counters[key].as_u64().unwrap_or_default());
+            [
+                count("direct_tcp") + count("direct_udp"),
+                count("chain_tcp") + count("chain_udp"),
+                count("dns_tcp") + count("dns_udp"),
+                count("rejected_tcp") + count("rejected_udp"),
+            ]
+        })
+        .reduce(|a, b| std::array::from_fn(|i| a[i] + b[i]))
+}
+
+fn route_section([direct, chain, dns, rejected]: [u128; 4]) -> Stateful<Div> {
     let counts = [
-        ("直连", count("direct_tcp", "direct_udp"), ROUTE_DIRECT),
-        ("双跳", count("chain_tcp", "chain_udp"), TEAL),
-        ("DNS", count("dns_tcp", "dns_udp"), AMBER),
-        ("拒绝", count("rejected_tcp", "rejected_udp"), RUST),
+        ("直连", direct, ROUTE_DIRECT),
+        ("双跳", chain, TEAL),
+        ("DNS", dns, AMBER),
+        ("拒绝", rejected, RUST),
     ];
-    let total = counts.iter().map(|(_, count, _)| count).sum::<u64>();
-    let share = |count: u64| {
+    let total = direct + chain + dns + rejected;
+    let share = |count: u128| {
         if total == 0 {
             0.
         } else {
@@ -474,7 +494,7 @@ fn route_section(forwarding: &Value) -> Stateful<Div> {
     let tip = counts
         .iter()
         .fold(
-            Tip::new("路由判定（本次接管以来）"),
+            Tip::new("路由判定（各环境本次接管以来的合计）"),
             |tip, (label, count, _)| tip.row(*label, format!("{count} 次")),
         )
         .note("TCP 每条连接计一次，UDP 每个数据报计一次")
@@ -554,4 +574,35 @@ fn event_time(occurred_at: &str) -> &str {
         .get(5..)
         .filter(|_| occurred_at.len() == 19)
         .unwrap_or(occurred_at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{route_counts, worst_udp};
+    use serde_json::json;
+
+    #[test]
+    fn route_counts_combine_tcp_and_udp_from_all_environments() {
+        let sessions = [
+            json!({"forwarding":{"counters":{"direct_tcp":32,"chain_tcp":392}}}),
+            json!({"forwarding":{"counters":{"direct_udp":1,"chain_udp":3,"dns_tcp":2,"rejected_udp":4}}}),
+            json!({"phase":"idle"}),
+        ];
+        assert_eq!(route_counts(&sessions), Some([33, 395, 2, 4]));
+        assert_eq!(route_counts(&sessions[2..]), None);
+        assert_eq!(route_counts(&[json!({"forwarding":{}})]), Some([0; 4]));
+    }
+
+    #[test]
+    fn udp_warning_names_the_environment_responsible_for_it() {
+        let sessions = [
+            json!({"phase":"forwarding_managed","active_target":"Env-A","startup_verified":{"udp_supported":true}}),
+            json!({"phase":"forwarding_managed","active_target":"Env-B","startup_verified":{"udp_supported":false}}),
+            json!({"phase":"recovery_required","recorded_target":"Env-C"}),
+        ];
+        assert_eq!(worst_udp(&sessions), ("需要恢复", Some("Env-C".into())));
+        assert_eq!(worst_udp(&sessions[..2]), ("已阻断", Some("Env-B".into())));
+        assert_eq!(worst_udp(&sessions[..1]), ("经代理链", None));
+        assert_eq!(worst_udp(&[]), ("未接管", None));
+    }
 }

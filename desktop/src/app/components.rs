@@ -13,6 +13,37 @@ use super::theme::{
     STATUS_OFF, STATUS_OK, STATUS_WARN, SUCCESS_BG, SURFACE_SOFT, WARNING_BG, app_rgb as rgb,
 };
 
+/// Tab 进入一行或它的按钮时，只滚到该行可见。排序、筛选后用最新位置。
+pub(crate) fn scroll_item_focus(
+    id: impl Into<ElementId>,
+    position: usize,
+    scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> FocusHandle {
+    struct Item {
+        focus: FocusHandle,
+        position: std::cell::Cell<usize>,
+        _subscription: Subscription,
+    }
+    let item = window.use_keyed_state(id, cx, |window, cx| {
+        let focus = cx.focus_handle().tab_stop(true);
+        let scroll = scroll.clone();
+        let subscription = cx.on_focus_in(&focus, window, move |item: &mut Item, _, cx| {
+            scroll.scroll_to_item(item.position.get());
+            cx.notify();
+        });
+        Item {
+            focus,
+            position: position.into(),
+            _subscription: subscription,
+        }
+    });
+    let item = item.read(cx);
+    item.position.set(position);
+    item.focus.clone()
+}
+
 /// 提示的种类，决定 [`alert`] 的颜色和图标。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AlertTone {
@@ -101,7 +132,11 @@ pub(crate) fn badge(label: impl Into<SharedString>, color: u32, background: u32)
         )
 }
 
-pub(crate) fn fact(label: &'static str, value: impl Into<SharedString>, color: u32) -> Div {
+pub(crate) fn fact(
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    color: u32,
+) -> Div {
     div()
         .flex()
         .flex_col()
@@ -116,7 +151,8 @@ pub(crate) fn fact(label: &'static str, value: impl Into<SharedString>, color: u
                 .text_sm()
                 .font_weight(FontWeight::NORMAL)
                 .text_color(rgb(MUTED))
-                .child(label),
+                .truncate()
+                .child(label.into()),
         )
         .child(
             div()

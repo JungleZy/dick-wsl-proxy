@@ -2002,7 +2002,7 @@ impl Desktop {
             Command::Logs => self.open_page(Page::Logs, cx),
             // 「停止全部接管」：每个在接管或需要恢复的环境都停（decision 40）。
             Command::Stop => {
-                self.page = Page::Overview;
+                self.select_page(Page::Overview);
                 self.prompt_stop_all(window, cx);
             }
             // 托盘或状态岛上已经确认过：直接停，主窗口不出来（决策 48）。
@@ -2032,7 +2032,7 @@ impl Desktop {
                 }
             }
             Command::Abandon => {
-                self.page = Page::Overview;
+                self.select_page(Page::Overview);
                 if let Some(scope) = self.gone_scope() {
                     self.prepare_for(Kind::Abandon, scope, window, cx);
                 } else {
@@ -2042,9 +2042,9 @@ impl Desktop {
                     );
                 }
             }
-            // 多个环境在完整接管时不替用户挑：打开连接页，那里每个环境一个检测按钮。
+            // 多个环境在完整接管时不替用户挑：打开连接页，从「检测出口」菜单选择环境。
             Command::Probe => {
-                self.page = Page::Connection;
+                self.select_page(Page::Connection);
                 let managed = self
                     .owned_sessions()
                     .iter()
@@ -2291,10 +2291,11 @@ impl Desktop {
             self.refresh_environment_apps(cx);
         }
         if let Some(features) = value.get("features") {
-            self.environment_zsh = features["zsh"].as_bool().unwrap_or(false);
-            self.environment_chrome = features["chrome"].as_bool().unwrap_or(false);
-            self.environment_chinese = features["chinese"].as_bool().unwrap_or(false)
-                || features["input_method"].as_bool().unwrap_or(false);
+            [
+                self.environment_zsh,
+                self.environment_chrome,
+                self.environment_chinese,
+            ] = super::actions::installed_components(features);
             self.fields.environment_timezone.set_value(
                 features["timezone"].as_str().unwrap_or_default(),
                 window,
@@ -2324,7 +2325,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let unsaved = self.unsaved;
+        let unsaved = self.drafts_before_leaving(cx);
         self.accept_record(result);
         for scope in unsaved.clean_pages() {
             self.load_saved_fields(scope, window, cx);

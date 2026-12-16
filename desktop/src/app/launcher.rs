@@ -108,6 +108,7 @@ pub(crate) fn tiles(listed: &serde_json::Value) -> Option<Vec<AppTile>> {
 /// 后台还没报告进度时 `percent` 是 `None`。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Upgrade {
+    pub(crate) environment: String,
     pub(crate) percent: Option<u8>,
     pub(crate) stage: String,
     pub(crate) detail: String,
@@ -129,6 +130,7 @@ pub(crate) struct Snapshot {
     pub(crate) launching: Option<String>,
     pub(crate) result: Option<Result<String, String>>,
     pub(crate) traffic: Option<&'static str>,
+    pub(crate) disconnected: bool,
     /// 主题会变：主界面切换主题后快照不同，窗口跟着重画。
     pub(crate) dark: bool,
     /// 底色不透明度（百分比），设置里拖动时窗口跟着重画。
@@ -173,6 +175,7 @@ impl Desktop {
             launching: self.environment_launching.clone(),
             result: self.environment_launch_result.clone(),
             traffic,
+            disconnected: !self.status_valid,
             dark: super::theme::is_dark(),
             opacity: super::opacity::percent(),
             hidden,
@@ -194,12 +197,14 @@ impl Desktop {
             .and_then(|progress| progress.marker.clone());
         Some(match marker {
             Some((percent, stage, detail)) => Upgrade {
+                environment: task.name.clone(),
                 percent: Some(percent),
                 stage,
                 detail,
                 seconds,
             },
             None => Upgrade {
+                environment: task.name.clone(),
                 percent: None,
                 stage: "等待后台报告进度".into(),
                 detail: String::new(),
@@ -346,9 +351,11 @@ fn upgrade_strip(upgrade: &Upgrade) -> Div {
                 .justify_between()
                 .gap_2()
                 .child(
-                    div()
-                        .text_sm()
-                        .child(format!("升级软件包 · {}", upgrade.stage)),
+                    super::components::truncated(
+                        "launcher-upgrade-target",
+                        format!("{} · 升级软件包 · {}", upgrade.environment, upgrade.stage),
+                    )
+                    .text_sm(),
                 )
                 .children(upgrade.percent.map(|percent| {
                     div()
@@ -491,14 +498,16 @@ fn skeleton_grid() -> Div {
 /// 一个格子：上面大图标，下面应用名（最多两行）。整格可点；右键可以隐藏（或取消
 /// 隐藏）、放到桌面（决策 52）。
 fn app_tile(
-    index: usize,
+    tile_id: SharedString,
+    focus: FocusHandle,
     app: &AppTile,
-    launching: Option<&str>,
-    placing: Option<&str>,
-    hidden: bool,
+    snapshot: &Snapshot,
     disabled: bool,
     desktop: WeakEntity<Desktop>,
 ) -> AnyElement {
+    let launching = snapshot.launching.as_deref();
+    let placing = snapshot.placing.as_deref();
+    let hidden = snapshot.hidden.contains(&app.id);
     let starting = launching == Some(app.id.as_str());
     let placed = placing == Some(app.id.as_str());
     let icon = match app.icon.clone() {
@@ -521,8 +530,16 @@ fn app_tile(
     };
     let tip = app.name.clone();
     let tile = div()
-        .id(("launcher-app", index))
+        .id(tile_id)
+        .role(Role::Button)
+        .aria_label(app.name.clone())
+        .track_focus(&focus)
+        // 菜单锚点在焦点格子底边内侧。移交焦点后格子高度必须保持不变。
+        .border_1()
+        .border_color(rgba(0))
+        .focus_visible(|style| style.bg(rgb(HOVER)).border_color(rgb(ACCENT)))
         .w(px(TILE))
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .items_center()
@@ -549,11 +566,18 @@ fn app_tile(
     } else {
         let id = app.id.clone();
         let desktop = desktop.clone();
+        let launch = move |cx: &mut App| {
+            let _ = desktop.update(cx, |desktop, cx| desktop.environment_launch(id.clone(), cx));
+        };
+        let launch_key = launch.clone();
         tile.cursor_pointer()
             .hover(|style| style.bg(rgb(HOVER)))
-            .on_click(move |_, _, cx| {
-                let _ =
-                    desktop.update(cx, |desktop, cx| desktop.environment_launch(id.clone(), cx));
+            .on_click(move |_, _, cx| launch(cx))
+            .on_key_down(move |event, _, cx| {
+                if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    launch_key(cx);
+                }
             })
     };
     // 放到桌面要请后台查启动命令：有启动或放到桌面在进行时不能点。
@@ -587,7 +611,7 @@ fn app_tile(
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = &self.snapshot;
         let environment = snapshot.environment.as_deref();
         let launching = snapshot.launching.as_deref();
@@ -662,27 +686,40 @@ impl Render for Launcher {
             .child(refresh)
             .into_any_element();
 
+        let scroll = window
+            .use_keyed_state("launcher-grid-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
         let body = if let Some(error) = snapshot.error.as_ref() {
             note(format!("读取失败：{error}"), AMBER)
         } else if let Some(apps) = snapshot.apps.as_ref() {
-            let shown: Vec<(usize, &AppTile)> = apps
+            let shown = apps
                 .iter()
-                .enumerate()
-                .filter(|(_, app)| self.show_hidden || !snapshot.hidden.contains(&app.id))
-                .collect();
+                .filter(|app| self.show_hidden || !snapshot.hidden.contains(&app.id));
             if apps.is_empty() {
                 note("没有图形应用", MUTED)
-            } else if shown.is_empty() {
+            } else if !self.show_hidden && hidden_count == apps.len() {
                 note("应用都已隐藏", MUTED)
             } else {
-                let mut grid = div().flex().flex_wrap().gap_1();
-                for (index, app) in shown {
+                let mut grid = div().flex().flex_wrap().content_start().gap_1();
+                for (position, app) in shown.enumerate() {
+                    let tile_id = SharedString::from(format!(
+                        "launcher-app:{}:{}",
+                        environment.unwrap_or_default(),
+                        app.id
+                    ));
+                    let focus = super::components::scroll_item_focus(
+                        tile_id.clone(),
+                        position,
+                        &scroll,
+                        window,
+                        cx,
+                    );
                     grid = grid.child(app_tile(
-                        index,
+                        tile_id,
+                        focus,
                         app,
-                        launching,
-                        placing,
-                        snapshot.hidden.contains(&app.id),
+                        snapshot,
                         disabled,
                         weak.clone(),
                     ));
@@ -697,11 +734,12 @@ impl Render for Launcher {
             note("点右上角读取", MUTED)
         };
 
-        // 顶部最多一行状态：启动结果优先，其次缺 WSLg，再次流量直连。
+        // 失联时保留联网方式未确认的提醒，避免被之前的启动结果遮住。
         let status = match snapshot.result.as_ref() {
             Some(Ok(message)) => Some(note(message.clone(), TEAL)),
             Some(Err(message)) => Some(note(message.clone(), RUST)),
             None if !snapshot.graphics => Some(note("WSLg 不可用", AMBER)),
+            None if snapshot.disconnected => None,
             None => snapshot.traffic.map(|message| note(message, AMBER)),
         };
 
@@ -715,6 +753,31 @@ impl Render for Launcher {
             .bg(translucent(PAPER, snapshot.opacity))
             .child(title_bar(environment, refresh, snapshot.opacity))
             .children(snapshot.upgrade.as_ref().map(upgrade_strip))
+            .when(snapshot.disconnected, |body| {
+                let weak = weak.clone();
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .pt_2()
+                        .child(note(super::actions::UNKNOWN_TRAFFIC, AMBER))
+                        .child(
+                            Button::new("launcher-reconnect")
+                                .label("重新连接")
+                                .small()
+                                .disabled(snapshot.busy)
+                                .when(snapshot.busy, |button| {
+                                    button.tooltip("请等待当前操作完成，或先退出环境编辑。")
+                                })
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak
+                                        .update(cx, |desktop, cx| desktop.refresh_or_reconnect(cx));
+                                }),
+                        ),
+                )
+            })
             .children(status.map(|status| div().px_3().pt_2().child(status)))
             // 有隐藏的应用时，给一个开关把它们列出来，右键可以取消隐藏。
             .when(hidden_count > 0, |window| {
@@ -737,13 +800,12 @@ impl Render for Launcher {
                 )
             })
             .child(
-                div()
-                    .id("launcher-scroll")
+                body.id("launcher-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_2()
-                    .child(body),
+                    .track_scroll(&scroll)
+                    .p_2(),
             )
     }
 }

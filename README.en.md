@@ -243,6 +243,8 @@ The desktop UI is in Chinese; the labels above are translations.
 | Logs | Run log with search and All / Errors / Warnings filters |
 | Settings | Network and DNS, forwarding limits, desktop (start at login, status island, system notifications, opacity of the island and the apps window), WSL platform, about (update check and upgrade, rerun the guided tour) |
 
+When several environments are under takeover, use **Check exit** (检测出口) on **Connections** to choose one. Filtering by environment also filters the public exit result. The global UDP indicator still covers all environments and identifies the source of a warning.
+
 On **Connections**, click **Forwarding performance** (转发性能) to see measurements for each environment's current takeover. TCP and UDP each report lookup latency, queue depth, timeouts, helper restarts, proxy setup latency and failure rate. DNS shows the fresh cache hit rate, cache usage, capacity evictions and occupied slots on each route. When direct DoH is configured, it also shows consecutive failures, skipped attempts and recovery status. P95 shows an upper bound covering at least 95% of samples. A dash means there are no samples yet or the metric is unavailable.
 
 ### Tray and closing the window
@@ -312,7 +314,7 @@ These tasks and package upgrades run one at a time in the background. The Enviro
 
 ### Installed apps window
 
-**Apps** at the top right of the environment details opens the "Installed apps" window, which lists the environment's graphical apps; click one to launch it as the default user. While the environment is not taken over, the top of the window warns that apps will connect directly.
+**Apps** at the top right of the environment details opens the "Installed apps" window, which lists the environment's graphical apps; click one to launch it as the default user. Press Tab to select an app, Enter or Space to launch it, and Shift+F10 to open its context menu. The window warns about direct connections when the backend confirms the environment is idle. If the backend disconnects, click **Reconnect** to check the status again.
 
 - Right-click an app: **Hide** stops listing it; **Put on desktop** creates a Windows desktop shortcut that launches it through WSL's own `wslg.exe`, with no console window.
 - The upgrade icon in its title bar runs `apt-get update` and `apt-get -y upgrade` as root in the environment right away, shows the stage and progress, and writes the result at the top of the window. It also works during a takeover, downloading through that environment's takeover.

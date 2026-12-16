@@ -66,7 +66,7 @@ pub(crate) const STEPS: &[Step] = &[
         title: "打开环境里的应用",
         body: &[
             "选中环境后点详情右上角的「应用」，打开「已安装应用」窗口：列出这个环境里的图形应用，点一下以默认用户启动。窗口可以和主窗口并排当启动器用，跟着环境页正在看的环境切换。",
-            "右键应用可以「隐藏」，或者「放到桌面」建一个快捷方式；窗口标题栏的升级图标会在环境里用 apt 升级软件包。",
+            "按 Tab 选择应用，按 Enter 或空格启动。右键或 Shift+F10 可隐藏应用、创建桌面快捷方式。标题栏的升级按钮会在环境里用 apt 升级软件包。",
             "环境没在接管时，从这里启动的应用会直连上网。只有一个环境在接管时，屏幕顶部的状态岛也会列出它的应用。",
         ],
     },
@@ -84,7 +84,7 @@ pub(crate) const STEPS: &[Step] = &[
         title: "查看连接",
         body: &[
             "这里列出正在进行和已经结束的连接，看得到每条走的是直连还是代理。",
-            "页面上还可以检测公网出口、导出脱敏诊断。",
+            "多个环境同时接管时，点「检测出口」选择目标。全局 UDP 会标出状态异常的环境。这里也可以导出脱敏诊断。",
         ],
     },
     Step {
@@ -128,7 +128,23 @@ pub(crate) fn moved(current: usize, forward: bool) -> Option<usize> {
     }
 }
 
+/// 手动切页跟随对应的介绍。同页的连续步骤保留当前进度。
+fn step_for_page(current: usize, page: Page) -> usize {
+    if STEPS[current].page == page {
+        return current;
+    }
+    STEPS
+        .iter()
+        .position(|step| step.page == page)
+        .unwrap_or(current)
+}
+
 impl Desktop {
+    pub(crate) fn select_page(&mut self, page: Page) {
+        self.page = page;
+        self.onboarding = self.onboarding.map(|step| step_for_page(step, page));
+    }
+
     /// 从第一步开始引导；「设置 › 关于」里的按钮也调它。
     pub(crate) fn start_onboarding(&mut self, cx: &mut Context<Self>) {
         self.show_onboarding_step(0, cx);
@@ -275,8 +291,25 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{STEPS, moved};
+    use super::{STEPS, moved, step_for_page};
     use crate::app::model::Page;
+
+    #[test]
+    fn manual_navigation_matches_the_page_and_preserves_same_page_steps() {
+        for (index, step) in STEPS.iter().enumerate() {
+            assert_eq!(step_for_page(index, step.page), index);
+        }
+        for page in [
+            Page::Overview,
+            Page::Environment,
+            Page::Settings,
+            Page::Policy,
+            Page::Logs,
+            Page::Connection,
+        ] {
+            assert!(STEPS[step_for_page(1, page)].page == page);
+        }
+    }
 
     #[test]
     fn walks_forward_and_ends_after_last_step() {

@@ -663,7 +663,7 @@ impl Desktop {
                 .compact()
                 .tooltip(format!("{label}：到「设置 › 关于」升级"))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.page = super::model::Page::Settings;
+                    this.select_page(super::model::Page::Settings);
                     cx.notify();
                 }))
                 .into_any_element(),

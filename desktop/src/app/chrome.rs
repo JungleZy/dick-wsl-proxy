@@ -90,7 +90,6 @@ impl Desktop {
                 cx.listener(move |this, _, window, cx| match action.clone() {
                     UiAction::List => this.send(Kind::List, json!({"command":"list"}), cx),
                     UiAction::Save(scope) => this.save(scope, cx),
-                    UiAction::Probe => this.probe(cx),
                     UiAction::PrepareFor(kind, target) => {
                         this.prepare_for(kind, target, window, cx)
                     }

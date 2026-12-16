@@ -431,7 +431,6 @@ pub(crate) enum UiAction {
     List,
     /// 只保存这一页的输入。
     Save(super::drafts::SaveScope),
-    Probe,
     /// 停止或放弃某一个环境的接管（scope 或注册表 GUID）。
     PrepareFor(Kind, String),
     /// 启动某一个环境的接管（注册表 GUID）。

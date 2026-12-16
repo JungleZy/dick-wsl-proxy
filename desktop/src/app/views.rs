@@ -3,7 +3,7 @@
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonGroup, ButtonVariants as _},
     checkbox::Checkbox,
     dialog::{Dialog, DialogEntrance, DialogFooter},
     group_box::GroupBoxVariant,
@@ -35,6 +35,16 @@ use super::theme::{
     RADIUS_CONTROL, RULE, RUST, SELECTED_BG, SIDEBAR_BG, SUCCESS_BG, SURFACE, SURFACE_SOFT, TEAL,
     WARNING_BG, app_rgb as rgb,
 };
+
+fn platform_distribution_count(report: Option<&Value>) -> String {
+    let Some(all) = report.and_then(|value| value["distributions"].as_array()) else {
+        return "未读取".into();
+    };
+    match report.and_then(|value| value["wsl1"].as_array()) {
+        Some(wsl1) => format!("{} 个（{} 个 WSL1）", all.len(), wsl1.len()),
+        None => format!("{} 个", all.len()),
+    }
+}
 
 const LOG_ROW_HEIGHT: f32 = 54.;
 /// 首页环境卡片底条四周的留白：卡片的圆角和底条的圆角同心（12 − 6 = 6）。
@@ -106,6 +116,7 @@ pub(crate) struct MessageDialog {
     ok_icon: &'static str,
     danger: bool,
     cancel: bool,
+    cancel_text: &'static str,
     on_ok: DialogCallback,
     on_cancel: DialogCallback,
     /// 「取消」和确认按钮之间的第三个按钮（默认样式），例如「丢弃修改」。
@@ -132,6 +143,7 @@ impl MessageDialog {
             ok_icon: "check",
             danger: false,
             cancel: true,
+            cancel_text: "取消",
             on_ok: Rc::new(on_ok),
             on_cancel: Rc::new(|_, _| {}),
             secondary: None,
@@ -162,6 +174,11 @@ impl MessageDialog {
             cancel: false,
             ..Self::confirm(id, title, ok_text, on_close)
         }
+    }
+
+    pub(crate) fn cancel_text(mut self, text: &'static str) -> Self {
+        self.cancel_text = text;
+        self
     }
 
     /// 取消、按 Esc 时执行。
@@ -206,7 +223,7 @@ impl MessageDialog {
             footer = footer.child(
                 Button::new(SharedString::from(format!("{}-cancel", self.id)))
                     .icon(design_icon("close", 15., MUTED))
-                    .label("取消")
+                    .label(self.cancel_text)
                     .when(self.danger, |button| button.track_focus(&focus))
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
@@ -493,7 +510,7 @@ impl Desktop {
 
     /// 切到某一页，并像从侧栏进入一样读这一页需要的数据。侧栏、首页主按钮和托盘菜单共用。
     pub(crate) fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.page = page;
+        self.select_page(page);
         match page {
             Page::Overview => self.refresh_events(cx),
             // 切到环境页不自动读详情：读详情要在发行版里跑检查，没启动的会被拉起来。
@@ -1126,6 +1143,11 @@ impl Desktop {
     }
 
     fn environment_editor_card(&self, creating: bool, locked: bool, cx: &Context<Self>) -> Div {
+        let installed = self
+            .environment_detail
+            .as_ref()
+            .map(|detail| super::actions::installed_components(&detail["features"]))
+            .unwrap_or_default();
         // 字段区可滚动，底部的「创建并设置 / 取消」固定在卡片底部：窗口高 708 时
         // 这张表单放不下全部字段，之前用 h_full 把内容裁掉、又没有滚动区，按钮看不到。
         // 字段列不能被滚动区压缩：压缩后内容会被裁掉而滚动区认为没有溢出，
@@ -1297,7 +1319,7 @@ impl Desktop {
                                     Checkbox::new("env-install-zsh")
                                         .label("安装 zsh")
                                         .checked(self.environment_zsh)
-                                        .disabled(locked || (!creating && self.environment_zsh))
+                                        .disabled(locked || (!creating && installed[0]))
                                         .on_click(cx.listener(|this, checked, _, cx| {
                                             this.environment_zsh = *checked;
                                             cx.notify();
@@ -1315,7 +1337,7 @@ impl Desktop {
                                     Checkbox::new("env-install-chrome")
                                         .label("安装 Chrome")
                                         .checked(self.environment_chrome)
-                                        .disabled(locked || (!creating && self.environment_chrome))
+                                        .disabled(locked || (!creating && installed[1]))
                                         .on_click(cx.listener(|this, checked, _, cx| {
                                             this.environment_chrome = *checked;
                                             cx.notify();
@@ -1333,7 +1355,7 @@ impl Desktop {
                                     Checkbox::new("env-install-chinese")
                                         .label("中文输入法")
                                         .checked(self.environment_chinese)
-                                        .disabled(locked || (!creating && self.environment_chinese))
+                                        .disabled(locked || (!creating && installed[2]))
                                         .on_click(cx.listener(|this, checked, _, cx| {
                                             this.environment_chinese = *checked;
                                             cx.notify();
@@ -1342,18 +1364,25 @@ impl Desktop {
                         ),
                 ),
         );
-        if !creating {
-            body = body
-                .child(alert(
-                    "environment-edit-restart",
-                    AlertTone::Warning,
-                    EDIT_RESTART_WARNING,
-                ))
-                .child(alert(
+        if !creating && self.edit_needs_reinstall() {
+            body = body.child(alert(
+                "environment-edit-restart",
+                AlertTone::Warning,
+                EDIT_RESTART_WARNING,
+            ));
+            if self.environment_chrome || self.environment_chinese {
+                body = body.child(alert(
                     "environment-edit-language",
                     AlertTone::Warning,
                     EDIT_LANGUAGE_NOTE,
                 ));
+            }
+        } else if !creating && self.unsaved.environment {
+            body = body.child(
+                div()
+                    .text_color(rgb(MUTED))
+                    .child("仅保存住宅代理，下次启动该环境的接管时生效。"),
+            );
         }
         let action_bar = ButtonGroup::new("environment-editor-actions")
             .child(
@@ -1619,7 +1648,12 @@ impl Desktop {
         .accessibility_label("其他环境操作")
         .dropdown_caret(true)
         .small()
-        .ghost();
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(rgb(INK).into())
+                .hover(rgb(HOVER).into())
+                .active(rgb(SELECTED_BG).into()),
+        );
         if let Some(reason) = disabled_reason(self.locked(), None) {
             return button.disabled(true).tooltip(reason).into_any_element();
         }
@@ -1819,9 +1853,22 @@ impl Desktop {
                             .gap_2()
                             .flex_1()
                             .min_w_0()
-                            .child(self.environment_icon(&base_path))
-                            .child(truncated("environment-detail-name", name.clone()).text_sm())
-                            .child(status),
+                            // 左栏拉宽时，状态标记整组换到名称下面，三个操作始终在右上角。
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_auto()
+                                    .min_w(px(130.))
+                                    .child(self.environment_icon(&base_path))
+                                    .child(
+                                        truncated("environment-detail-name", name.clone())
+                                            .text_sm(),
+                                    ),
+                            )
+                            .child(status.flex_shrink_0()),
                     )
                     .child(
                         // 文字按钮组：外面自己画一圈边框，按钮用透明底，启动保留主色填充。
@@ -2342,17 +2389,42 @@ impl Desktop {
         )
     }
 
-    fn environment_page(&self, cx: &Context<Self>) -> Div {
+    fn environment_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let locked = self.locked();
         let controls_locked = self.management_locked() || self.environment_editor.is_some();
         let selected = self.environment_selected.as_deref();
-        let mut rows = div().flex().flex_col().gap_2();
-        for (index, distro) in self.ordered_distributions() {
+        let scroll = window
+            .use_keyed_state("environment-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let mut rows = div()
+            .id("environment-rows")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&scroll);
+        for (position, (index, distro)) in self.ordered_distributions().into_iter().enumerate() {
             let id = text(distro, "id", "");
             let name = text(distro, "name", "未命名发行版");
             let version = distro["version"].as_u64().unwrap_or_default();
             let target = self.phase_for(&id) != "idle" && self.phase_for(&id) != "unknown";
             let active = selected == Some(name.as_str()) || selected == Some(id.as_str());
+            if active {
+                // 仅在新选中或排序位置改变时定位，不能在每次后台刷新时抢回滚动条。
+                window.use_keyed_state(("environment-active", position), cx, |_, _| {
+                    scroll.scroll_to_item(position);
+                });
+            }
+            let focus = super::components::scroll_item_focus(
+                ("environment-focus", index),
+                position,
+                &scroll,
+                window,
+                cx,
+            );
             let row_name = name.clone();
             let view_name = row_name.clone();
             let row_background = if active {
@@ -2369,7 +2441,6 @@ impl Desktop {
             } else {
                 RULE
             };
-            // 每行只显示状态；启动、停止和住宅代理都在这个环境的详情里。
             // 每行右边直接是这个环境的启停按钮；按钮不置灰，不能启动时点了说明原因。
             let target_control = if version != 2 {
                 badge("WSL 1 不支持", RUST, super::theme::DANGER_BG).into_any_element()
@@ -2387,11 +2458,9 @@ impl Desktop {
                 div()
                     .id(("environment-row", index))
                     .role(Role::Button)
-                    .aria_label("查看环境详情")
-                    // `tab_stop` 只是一个标记：元素可聚焦（有焦点句柄）才进 Tab 顺序。
-                    // 没有 `focusable()` 时键盘到不了这一行，也就打不开详情。
-                    .focusable()
-                    .tab_stop(true)
+                    .aria_label(format!("查看 {name} 的详情"))
+                    .track_focus(&focus)
+                    .flex_shrink_0()
                     .focus_visible(|style| style.border_1().border_color(rgb(ACCENT)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.environment_view(view_name.clone(), window, cx);
@@ -2409,7 +2478,18 @@ impl Desktop {
                     .border_1()
                     .border_color(rgb(row_border))
                     .rounded(px(RADIUS_CARD))
-                    // 普通行悬停用中性灰；蓝底只留给当前目标和正在查看的行，免得悬停像被设成目标。
+                    .when(active, |row| {
+                        row.relative().child(
+                            div()
+                                .absolute()
+                                .left(px(3.))
+                                .top(px(13.))
+                                .bottom(px(13.))
+                                .w(px(3.))
+                                .rounded_full()
+                                .bg(rgb(PRIMARY)),
+                        )
+                    })
                     .when(!active && !target, |row| {
                         row.hover(|style| style.bg(rgb(HOVER)))
                     })
@@ -2509,6 +2589,7 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_shrink_0()
                     .gap_2()
                     .child(card_header("WSL 环境", ""))
                     .child(top_actions),
@@ -2589,10 +2670,10 @@ impl Desktop {
         div().flex().flex_col().h_full().min_h_0().child(columns)
     }
 
-    fn page_content(&self, window: &Window, cx: &Context<Self>) -> Div {
+    fn page_content(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         match self.page {
             Page::Overview => self.overview(cx),
-            Page::Environment => self.environment_page(cx),
+            Page::Environment => self.environment_page(window, cx),
             Page::Policy => self.policy_page(),
             Page::Connection => self.connection_page(window, cx),
             Page::Logs => self.logs_page(window, cx),
@@ -2661,6 +2742,7 @@ impl Desktop {
                         .child(log.source),
                 )
         };
+        let searching = !self.fields.log_search.value(cx).is_empty();
         let rows = if self.logs.is_empty() {
             div()
                 .w_full()
@@ -2677,6 +2759,8 @@ impl Desktop {
                     SharedString::from("正在读取运行日志…")
                 } else if let Some(error) = &self.logs_error {
                     format!("读取运行日志失败：{error}").into()
+                } else if searching {
+                    "没有符合条件的日志。".into()
                 } else if self.log_filter == LogFilter::Errors {
                     "暂无错误记录。".into()
                 } else if self.log_filter == LogFilter::Warnings {
@@ -2767,6 +2851,20 @@ impl Desktop {
                         .gap_2()
                         .mb_3()
                         .child(search)
+                        .when(searching || self.log_filter != LogFilter::All, |row| {
+                            row.child(
+                                Button::new("log-clear")
+                                    .label("清空筛选")
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.log_filter = LogFilter::All;
+                                        this.fields.log_search.set_value("", window, cx);
+                                        this.refresh_logs(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(div().flex_1())
                         .child(
                             self.button(
@@ -2848,12 +2946,7 @@ impl Desktop {
             .and_then(|report| report["defaults"]["distribution"].as_str())
             .unwrap_or("未读取")
             .to_owned();
-        let distributions = report
-            .and_then(|report| report["distributions"].as_array())
-            .map_or(0, Vec::len);
-        let wsl1 = report
-            .and_then(|report| report["wsl1"].as_array())
-            .map_or(0, Vec::len);
+        let distributions = platform_distribution_count(report);
         let elevated = report.and_then(|report| report["elevated"].as_bool());
         let checked = self.wsl_platform_at.map(|at| elapsed_label(at, "检查"));
         let checks = report
@@ -2977,10 +3070,7 @@ impl Desktop {
                             .min_w(px(260.))
                             .child(key_value("默认版本", default_version))
                             .child(key_value("默认发行版", default_distribution))
-                            .child(key_value(
-                                "发行版",
-                                format!("{distributions} 个（{wsl1} 个 WSL1）"),
-                            ))
+                            .child(key_value("发行版", distributions))
                             .child(key_value(
                                 "权限",
                                 match elevated {
@@ -3128,6 +3218,19 @@ impl Desktop {
             SaveScope::Policy => "save-policy",
             _ => "settings-save",
         };
+        let reason = disabled_reason(self.locked(), None).or_else(|| {
+            if self.profile_path.is_none() {
+                Some("尚未读取配置库，请先连接后台")
+            } else if scope == SaveScope::Settings
+                && self.profile_exists
+                && !self.unsaved.settings
+                && !self.failed_saves.contains(scope)
+            {
+                Some("网络与 DNS、转发限制没有未保存的修改")
+            } else {
+                None
+            }
+        });
         div()
             .flex()
             .flex_shrink_0()
@@ -3139,16 +3242,24 @@ impl Desktop {
             .bg(rgb(SURFACE))
             .border_t_1()
             .border_color(rgb(RULE))
+            .when(scope == SaveScope::Settings, |bar| {
+                bar.child(
+                    div().flex_1().text_color(rgb(MUTED)).child(
+                        "网络与 DNS、转发限制需保存。桌面运行和自动检查更新的更改立即生效。",
+                    ),
+                )
+            })
             .children(self.unsaved_badge(scope))
             .child(
                 self.button(
                     id,
                     scope.action(),
                     UiAction::Save(scope),
-                    self.locked() || self.profile_path.is_none(),
+                    reason.is_some(),
                     cx,
                 )
-                .primary(),
+                .primary()
+                .when_some(reason, |button, reason| button.tooltip(reason)),
             )
     }
 
@@ -3630,5 +3741,25 @@ impl Desktop {
                 path.is_file().then_some(path)
             })
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::platform_distribution_count;
+    use serde_json::json;
+
+    #[test]
+    fn missing_platform_data_is_distinct_from_an_empty_list() {
+        assert_eq!(platform_distribution_count(None), "未读取");
+        assert_eq!(platform_distribution_count(Some(&json!({}))), "未读取");
+        assert_eq!(
+            platform_distribution_count(Some(&json!({"distributions":[],"wsl1":[]}))),
+            "0 个（0 个 WSL1）"
+        );
+        assert_eq!(
+            platform_distribution_count(Some(&json!({"distributions":[{}]}))),
+            "1 个"
+        );
     }
 }
