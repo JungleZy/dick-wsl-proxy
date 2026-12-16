@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 const FLIGHT_WAIT: Duration = Duration::from_secs(30);
 /// Exchanges one route runs at once.
 pub(super) const MAX_ACTIVE: usize = 8;
-/// How long an exchange waits for a free slot before going ahead anyway, so
-/// a stalled upstream cannot hold every later query back.
+/// Stop waiting when an upstream is saturated. Never open an extra connection
+/// on timeout: a slow proxy would otherwise get a burst of new handshakes.
 const SLOT_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -133,17 +133,17 @@ impl Drop for Slot<'_> {
 
 impl Slots {
     /// Waits for one of `MAX_ACTIVE` slots, or `SLOT_WAIT` at most.
-    pub(super) fn acquire(&self) -> Slot<'_> {
+    pub(super) fn acquire(&self) -> Option<Slot<'_>> {
         self.acquire_within(SLOT_WAIT)
     }
 
-    fn acquire_within(&self, wait: Duration) -> Slot<'_> {
+    fn acquire_within(&self, wait: Duration) -> Option<Slot<'_>> {
         let deadline = Instant::now() + wait;
         let mut busy = lock(&self.busy);
         while *busy >= MAX_ACTIVE {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                break;
+                return None;
             }
             busy = self
                 .freed
@@ -152,10 +152,9 @@ impl Slots {
                 .0;
         }
         *busy += 1;
-        Slot(self)
+        Some(Slot(self))
     }
 
-    #[cfg(test)]
     pub(super) fn busy(&self) -> usize {
         *lock(&self.busy)
     }
@@ -279,16 +278,65 @@ mod tests {
     }
 
     #[test]
+    fn all_followers_leave_a_timed_out_flight_and_the_same_question_can_retry() {
+        let flights = Flights::default();
+        let slots = Slots::default();
+        let held: Vec<_> = (0..MAX_ACTIVE).map(|_| slots.acquire().unwrap()).collect();
+        let name = "retry.example";
+        let key = key(name);
+        let (start, entered) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                flights.run(&key, &query(1, name), || {
+                    start.send(()).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while flights.joined() != 8 {
+                        assert!(Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                    assert!(slots.acquire_within(Duration::from_millis(10)).is_none());
+                    Err("route timed out".into())
+                })
+            });
+            entered.recv_timeout(Duration::from_secs(3)).unwrap();
+            let mut followers = Vec::new();
+            for id in 2..=9 {
+                let (flights, key) = (&flights, &key);
+                followers.push(scope.spawn(move || {
+                    flights.run(key, &query(id, name), || {
+                        panic!("duplicate upstream request")
+                    })
+                }));
+            }
+            assert_eq!(leader.join().unwrap().unwrap_err(), "route timed out");
+            for follower in followers {
+                assert_eq!(follower.join().unwrap().unwrap_err(), "route timed out");
+            }
+        });
+        assert!(lock(&flights.running).is_empty());
+        drop(held);
+        let retry = query(10, name);
+        let answer = flights
+            .run(&key, &retry, || {
+                let _slot = slots.acquire_within(Duration::ZERO).unwrap();
+                Ok(response(&retry))
+            })
+            .unwrap();
+        assert_eq!(answer, response(&retry));
+        assert_eq!(slots.busy(), 0);
+        assert!(lock(&flights.running).is_empty());
+    }
+
+    #[test]
     fn a_route_runs_a_bounded_number_of_exchanges_then_waits_briefly() {
         let slots = Slots::default();
         let held: Vec<_> = (0..MAX_ACTIVE).map(|_| slots.acquire()).collect();
         assert_eq!(slots.busy(), MAX_ACTIVE);
-        // Full: the next waits, then goes ahead once its wait runs out.
+        // A timeout never borrows a ninth slot or releases somebody else's.
         let started = Instant::now();
-        let extra = slots.acquire_within(Duration::from_millis(150));
+        assert!(slots.acquire_within(Duration::from_millis(150)).is_none());
         assert!(started.elapsed() >= Duration::from_millis(150));
-        assert_eq!(slots.busy(), MAX_ACTIVE + 1);
-        drop(extra);
+        assert_eq!(slots.busy(), MAX_ACTIVE);
         drop(held);
         assert_eq!(slots.busy(), 0);
         // A slot freed while waiting is taken at once.
@@ -298,7 +346,7 @@ mod tests {
             let slots = Arc::clone(&slots);
             thread::spawn(move || {
                 let started = Instant::now();
-                let _slot = slots.acquire_within(Duration::from_secs(5));
+                let _slot = slots.acquire_within(Duration::from_secs(5)).unwrap();
                 started.elapsed()
             })
         };

@@ -4,8 +4,8 @@
 //! rewrites it like a fresh response, so whitelist aliases are granted the same
 //! way. Nothing is cached across controller sessions.
 use super::wire::{Lifetime, lifetime, word};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Whether a validated response may be cached.
@@ -33,7 +33,10 @@ fn usable(response: &[u8]) -> Usable {
 
 /// Upper bound on how long any answer is reused, whatever its TTL.
 const MAX_CACHE_SECONDS: u32 = 3600;
-const MAX_ENTRIES: usize = 4096;
+pub(super) const MAX_ENTRIES: usize = 4096;
+/// Per resolver, bound variable-sized allocations independently of the
+/// entry limit. The map and expiry index share each question.
+pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// How long after expiry an answer may still be served stale.
 const STALE_WINDOW: u32 = 3600;
 /// The TTL a stale answer carries, as RFC 8767 recommends.
@@ -47,9 +50,9 @@ pub(super) struct Hit {
 
 /// Question plus the query bits that change what an upstream returns:
 /// recursion desired, checking disabled and DNSSEC OK.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Key {
-    name: String,
+    name: Box<str>,
     kind: u16,
     class: u16,
     flags: u16,
@@ -59,7 +62,7 @@ pub(super) struct Key {
 impl Key {
     pub(super) fn new(name: &str, kind: u16, class: u16, flags: u16, dnssec: bool) -> Self {
         Self {
-            name: name.to_owned(),
+            name: name.into(),
             kind,
             class,
             flags: flags & 0x0110,
@@ -69,18 +72,85 @@ impl Key {
 }
 
 struct Entry {
-    wire: Vec<u8>,
-    ttl_offsets: Vec<usize>,
+    wire: Box<[u8]>,
+    ttl_offsets: Box<[usize]>,
     stored: Instant,
-    seconds: u32,
+    expires: Instant,
+}
+
+impl Entry {
+    fn bytes(&self, key: &Key) -> usize {
+        key.name.len() + self.wire.len() + std::mem::size_of_val(&*self.ttl_offsets)
+    }
+
+    fn unusable(expires: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(expires) >= Duration::from_secs(u64::from(STALE_WINDOW))
+    }
+}
+
+#[derive(Default)]
+struct Entries {
+    answers: HashMap<Arc<Key>, Entry>,
+    // Earliest expiry first, including stale answers. Keep exactly one
+    // record per key so repeated refreshes cannot grow the index.
+    by_expiry: BTreeSet<(Instant, Arc<Key>)>,
+    bytes: usize,
+    evictions: u64,
+}
+
+impl Entries {
+    fn remove(&mut self, key: &Key) {
+        if let Some((key, entry)) = self.answers.remove_entry(key) {
+            self.bytes -= entry.bytes(&key);
+            self.by_expiry.remove(&(entry.expires, key));
+        }
+    }
+
+    fn insert(&mut self, key: Key, entry: Entry) {
+        self.remove(&key);
+        let bytes = entry.bytes(&key);
+        if bytes > MAX_BYTES {
+            return;
+        }
+        while let Some((expires, oldest)) = self.by_expiry.first() {
+            if !Entry::unusable(*expires, entry.stored) {
+                if self.answers.len() < MAX_ENTRIES && self.bytes + bytes <= MAX_BYTES {
+                    break;
+                }
+                self.evictions += 1;
+            }
+            // Expired beyond the stale window, or displaced by either limit.
+            let oldest = Arc::clone(oldest);
+            self.remove(&oldest);
+        }
+        let key = Arc::new(key);
+        self.bytes += bytes;
+        self.by_expiry.insert((entry.expires, Arc::clone(&key)));
+        self.answers.insert(key, entry);
+    }
+}
+
+pub(super) struct Usage {
+    pub(super) entries: usize,
+    pub(super) bytes: usize,
+    pub(super) evictions: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Cache {
-    entries: Mutex<HashMap<Key, Entry>>,
+    entries: Mutex<Entries>,
 }
 
 impl Cache {
+    pub(super) fn usage(&self) -> Usage {
+        let entries = super::lock(&self.entries);
+        Usage {
+            entries: entries.answers.len(),
+            bytes: entries.bytes,
+            evictions: entries.evictions,
+        }
+    }
+
     /// `lookup` without stale answers.
     #[cfg(test)]
     pub(super) fn get(&self, key: &Key, query: &[u8], now: Instant) -> Option<Vec<u8>> {
@@ -95,13 +165,13 @@ impl Cache {
     /// `STALE_WINDOW` ago comes back marked stale, every TTL then set to
     /// `STALE_TTL`; the caller refreshes it.
     pub(super) fn lookup(&self, key: &Key, query: &[u8], now: Instant) -> Option<Hit> {
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = entries.get(key)?;
-        let elapsed = u32::try_from(now.saturating_duration_since(entry.stored).as_secs()).ok()?;
-        let stale = elapsed >= entry.seconds;
-        if stale && elapsed - entry.seconds >= STALE_WINDOW {
+        let entries = super::lock(&self.entries);
+        let entry = entries.answers.get(key)?;
+        if Entry::unusable(entry.expires, now) {
             return None;
         }
+        let elapsed = u32::try_from(now.saturating_duration_since(entry.stored).as_secs()).ok()?;
+        let stale = now >= entry.expires;
         let mut wire = with_query_identity(&entry.wire, query)?;
         for &at in &entry.ttl_offsets {
             let ttl =
@@ -134,53 +204,24 @@ impl Cache {
     pub(super) fn refresh(&self, key: Key, response: &[u8], now: Instant) {
         match usable(response) {
             Usable::Keep(lifetime) => self.insert(key, response, lifetime, now),
-            Usable::DoNotKeep => {
-                self.entries
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
-            }
+            Usable::DoNotKeep => super::lock(&self.entries).remove(&key),
             Usable::Failure => {}
         }
     }
 
     fn insert(&self, key: Key, response: &[u8], lifetime: Lifetime, now: Instant) {
-        let Lifetime {
-            ttl_offsets,
-            seconds,
-        } = lifetime;
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if entries.len() >= MAX_ENTRIES && !entries.contains_key(&key) {
-            entries.retain(|_, entry| {
-                now.saturating_duration_since(entry.stored)
-                    < Duration::from_secs(u64::from(entry.seconds) + u64::from(STALE_WINDOW))
-            });
-            if entries.len() >= MAX_ENTRIES {
-                let oldest = entries
-                    .iter()
-                    .min_by_key(|(_, entry)| {
-                        entry.stored + Duration::from_secs(u64::from(entry.seconds))
-                    })
-                    .map(|(key, _)| key.clone());
-                if let Some(oldest) = oldest {
-                    entries.remove(&oldest);
-                }
-            }
-        }
-        entries.insert(
-            key,
-            Entry {
-                wire: response.to_vec(),
-                ttl_offsets,
-                stored: now,
-                seconds: seconds.min(MAX_CACHE_SECONDS),
-            },
-        );
+        let entry = Entry {
+            wire: response.into(),
+            ttl_offsets: lifetime.ttl_offsets.into_boxed_slice(),
+            stored: now,
+            expires: now + Duration::from_secs(u64::from(lifetime.seconds.min(MAX_CACHE_SECONDS))),
+        };
+        super::lock(&self.entries).insert(key, entry);
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.usage().entries
     }
 }
 

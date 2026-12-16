@@ -710,6 +710,105 @@ fn key_for(query_wire: &[u8]) -> cache::Key {
 }
 
 #[test]
+fn a_direct_outage_bypasses_only_the_failing_resolvers_direct_route() {
+    let dns = ManagedDns::new(fake_ip_policy(false)).unwrap();
+    let wire = query("allowed.example");
+    let allowed = Message::query(&wire).unwrap();
+    let other = Message::query(&query("other.example")).unwrap();
+    let answer = response(&wire, Ipv4Addr::new(93, 184, 216, 34));
+    let mut direct = 0;
+    let mut chain = 0;
+    for _ in 0..10 {
+        let result = dns
+            .resolver
+            .ask_with(&allowed, |route, _| match route {
+                Route::Direct(..) => {
+                    direct += 1;
+                    Err("timed out".into())
+                }
+                Route::Chain => {
+                    chain += 1;
+                    assert_eq!(dns.resolver.direct_slots.busy(), 0);
+                    Ok(answer.clone())
+                }
+            })
+            .unwrap();
+        assert_eq!(result, answer);
+    }
+    assert_eq!((direct, chain), (2, 10));
+    for message in [&other, &allowed] {
+        assert_eq!(
+            dns.resolver
+                .ask_with(message, |route, _| {
+                    assert!(matches!(route, Route::Chain));
+                    Err("chain unavailable".into())
+                })
+                .unwrap_err(),
+            "chain unavailable"
+        );
+    }
+    let report = dns.resolver.report();
+    assert_eq!(report["direct_circuit"]["skipped"], 9);
+    assert_eq!(report["direct_circuit"]["consecutive_failures"], 2);
+    assert_eq!(report["active_direct"], 0);
+    assert_eq!(report["active_chain"], 0);
+
+    let healthy = ManagedDns::new(fake_ip_policy(false)).unwrap();
+    let result = healthy
+        .resolver
+        .ask_with(&allowed, |route, _| {
+            assert!(matches!(route, Route::Direct(..)));
+            Ok(answer.clone())
+        })
+        .unwrap();
+    assert_eq!(result, answer);
+    assert!(
+        healthy
+            .resolver
+            .ask_with(&other, |route, _| {
+                assert!(matches!(route, Route::Chain));
+                Err("chain unavailable".into())
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn a_dns_refusal_falls_back_without_marking_a_working_transport_down() {
+    let dns = ManagedDns::new(fake_ip_policy(false)).unwrap();
+    let wire = query("allowed.example");
+    let allowed = Message::query(&wire).unwrap();
+    let answer = response(&wire, Ipv4Addr::new(93, 184, 216, 34));
+    for unusable in [
+        Err("connection failed".to_string()),
+        Ok(negative(&wire, 5, 300, 300)),
+        Err("connection failed".into()),
+        Ok(response(&wire, Ipv4Addr::LOCALHOST)),
+    ] {
+        let mut attempts = Vec::new();
+        let result = dns
+            .resolver
+            .ask_with(&allowed, |route, _| match route {
+                Route::Direct(..) => {
+                    attempts.push("direct");
+                    unusable.clone()
+                }
+                Route::Chain => {
+                    attempts.push("chain");
+                    Ok(answer.clone())
+                }
+            })
+            .unwrap();
+        assert_eq!(result, answer);
+        assert_eq!(attempts, ["direct", "chain"]);
+    }
+    assert_eq!(
+        dns.resolver.report()["direct_circuit"]["consecutive_failures"],
+        0
+    );
+}
+
+#[test]
 fn a_direct_answer_the_whitelist_would_refuse_is_asked_through_the_chain() {
     let wire = query("allowed.example");
     let message = Message::query(&wire).unwrap();
@@ -788,6 +887,118 @@ fn a_cached_answer_counts_its_ttl_down_and_answers_the_new_query() {
             .get(&key_for(&second), &second, now + Duration::from_secs(59))
             .is_some()
     );
+}
+
+// Build a valid TXT answer whose wire, key name and single TTL offset
+// together occupy exactly the requested number of cache bytes.
+fn sized_txt(name: &str, bytes: usize, ttl: u32) -> (Vec<u8>, Vec<u8>) {
+    let q = typed(name, 16);
+    let mut wire = q.clone();
+    wire[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    wire[6..8].copy_from_slice(&1u16.to_be_bytes());
+    wire.extend_from_slice(&[0xc0, 12, 0, 16, 0, 1]);
+    wire.extend_from_slice(&ttl.to_be_bytes());
+    let size = bytes - name.len() - size_of::<usize>();
+    assert!(size <= MAX_DNS);
+    let length = u16::try_from(size - wire.len() - 2).unwrap();
+    wire.extend_from_slice(&length.to_be_bytes());
+    while wire.len() < size {
+        let chunk = (size - wire.len() - 1).min(255);
+        wire.push(chunk as u8);
+        wire.resize(wire.len() + chunk, b'x');
+    }
+    Message::response(&wire, &Message::query(&q).unwrap()).unwrap();
+    (q, wire)
+}
+
+#[test]
+fn cache_byte_limit_evicts_multiple_earliest_expiries_and_keeps_large_answers_intact() {
+    let dns = ManagedDns::new(fake_ip_policy(false)).unwrap();
+    let cache = &dns.resolver.answers;
+    let now = Instant::now();
+    let chunk = 32 * 1024;
+    let count = cache::MAX_BYTES / chunk;
+    for i in 0..count {
+        let ttl = match i {
+            3 => 1,
+            7 => 2,
+            _ => 600,
+        };
+        let (q, answer) = sized_txt(&format!("entry-{i}.example"), chunk, ttl);
+        cache.put(key_for(&q), &answer, now);
+    }
+    let report = dns.report();
+    assert_eq!(report["cache_bytes"], cache::MAX_BYTES);
+    assert_eq!(report["cache_limit_bytes"], cache::MAX_BYTES);
+    assert_eq!(report["cache_entries"], count);
+    assert_eq!(report["cache_evictions"], 0);
+    let later = now + Duration::from_secs(1);
+    let (q, large) = sized_txt("large.example", 2 * chunk, 120);
+    cache.put(key_for(&q), &large, later);
+    assert_eq!(cache.get(&key_for(&q), &q, later).unwrap(), large);
+    assert_eq!(cache.usage().bytes, cache::MAX_BYTES);
+    assert_eq!(cache.len(), count - 1);
+    assert_eq!(cache.usage().evictions, 2);
+    for i in [0, 3, 7] {
+        let query = typed(&format!("entry-{i}.example"), 16);
+        assert_eq!(
+            cache.lookup(&key_for(&query), &query, later).is_some(),
+            i == 0
+        );
+    }
+    // Replacing the large answer at capacity must credit its old size first.
+    cache.refresh(key_for(&q), &large, later);
+    assert_eq!(cache.usage().evictions, 2);
+    assert_eq!(cache.usage().bytes, cache::MAX_BYTES);
+}
+
+#[test]
+fn cache_entry_limit_still_applies_to_small_responses() {
+    let cache = Cache::default();
+    let now = Instant::now();
+    for i in 0..=cache::MAX_ENTRIES {
+        let (q, answer) = sized_txt(
+            &format!("small-{i}.example"),
+            128,
+            if i == 1 { 1 } else { 60 },
+        );
+        cache.put(key_for(&q), &answer, now);
+    }
+    assert_eq!(cache.len(), cache::MAX_ENTRIES);
+    assert_eq!(cache.usage().bytes, 128 * cache::MAX_ENTRIES);
+    assert_eq!(cache.usage().evictions, 1);
+    let earliest = typed("small-1.example", 16);
+    assert!(cache.lookup(&key_for(&earliest), &earliest, now).is_none());
+}
+
+#[test]
+fn cache_accounting_tracks_refresh_failure_replacement_and_expiration() {
+    let cache = Cache::default();
+    let now = Instant::now();
+    let name = "refresh.example";
+    let (q, first) = sized_txt(name, 2048, 1);
+    let key = key_for(&q);
+    cache.put(key.clone(), &first, now);
+    let later = now + Duration::from_secs(1);
+    cache.refresh(key.clone(), &negative(&q, 2, 300, 300), later);
+    assert_eq!(cache.usage().bytes, 2048);
+    assert!(cache.lookup(&key, &q, later).unwrap().stale);
+    let (_, smaller) = sized_txt(name, 256, 600);
+    cache.refresh(key.clone(), &smaller, later);
+    assert_eq!(cache.usage().bytes, 256);
+    let (other, answer) = sized_txt("other.example", 512, 30);
+    let expired_first = later + Duration::from_secs(3600);
+    cache.put(key_for(&other), &answer, expired_first);
+    assert_eq!(cache.usage().bytes, 768);
+    assert!(cache.lookup(&key, &q, expired_first).unwrap().stale);
+    let (_, zero) = sized_txt(name, 512, 0);
+    cache.refresh(key.clone(), &zero, expired_first);
+    assert_eq!(cache.usage().bytes, 512);
+    assert!(cache.lookup(&key, &q, expired_first).is_none());
+    cache.put(key, &first, expired_first + Duration::from_secs(3630));
+    assert_eq!(cache.usage().bytes, 2048);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.usage().evictions, 0);
 }
 
 #[test]
@@ -1156,14 +1367,8 @@ fn turned_down_queries_get_refused_or_formerr_with_their_question_as_sent() {
 #[test]
 fn an_upstream_failure_gets_servfail_every_time_and_is_never_cached() {
     // A first hop that hangs up on every connection.
-    let first_hop = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let address = first_hop.local_addr().unwrap().to_string();
-    thread::spawn(move || {
-        for stream in first_hop.incoming() {
-            drop(stream);
-        }
-    });
-    let dns = ManagedDns::new(policy_via(&address, false)).unwrap();
+    let first_hop = crate::loopback::Server::start(drop);
+    let dns = ManagedDns::new(policy_via(&first_hop.address().to_string(), false)).unwrap();
     let wire = query("Media.Example.com");
     // Asked twice: an error answer cached would turn the second into Ok.
     for _ in 0..2 {
@@ -1193,6 +1398,7 @@ fn only_fake_ip_and_fresh_cached_answers_are_given_without_a_worker() {
         now,
     );
     let hit = dns.answer_now(&typed("cached.example", 1)).unwrap();
+    assert_eq!(dns.report()["cache_hit_rate"], 1.0);
     assert!(hit.ends_with(&[93, 184, 216, 34]));
     let old = query("old.example");
     dns.resolver.answers.put(
@@ -1210,4 +1416,29 @@ fn only_fake_ip_and_fresh_cached_answers_are_given_without_a_worker() {
     let mut trailing = query("media.example.com");
     trailing.push(0);
     assert_eq!(dns.answer_now(&trailing), None);
+}
+
+#[test]
+fn a_saturated_chain_returns_servfail_without_an_extra_connection() {
+    let dns = ManagedDns::new(fake_ip_policy(false)).unwrap();
+    let slots = &dns.resolver.chain_slots;
+    assert!(dns.report()["cache_hit_rate"].is_null());
+    let _held: Vec<_> = (0..flights::MAX_ACTIVE)
+        .map(|_| slots.acquire().unwrap())
+        .collect();
+    let wire = query("busy.example.com");
+    let failure = dns.answer(&wire).unwrap_err();
+    assert_eq!(word(&failure.reply.unwrap(), 2).unwrap(), 0x8180 | SERVFAIL);
+    assert_eq!(slots.busy(), flights::MAX_ACTIVE);
+    assert!(dns.resolver.direct_slots.acquire().is_some());
+    let report = dns.report();
+    assert_eq!(report["cache_misses"], 1);
+    assert_eq!(report["cache_hit_rate"], 0.0);
+    assert_eq!(report["active_chain"], flights::MAX_ACTIVE);
+    assert_eq!(report["active_direct"], 0);
+    assert_eq!(report["limit_per_route"], flights::MAX_ACTIVE);
+    assert_eq!(report["slot_timeouts"], 1);
+    drop(_held);
+    assert_eq!(dns.report()["active_chain"], 0);
+    assert_eq!(dns.report()["fresh_connections"], 0);
 }

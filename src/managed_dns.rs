@@ -46,6 +46,7 @@ mod ledger;
 use ledger::AliasLedger;
 mod cache;
 use cache::{Cache, Key};
+mod direct;
 mod flights;
 use flights::{Flights, Slots};
 mod fake;
@@ -252,6 +253,7 @@ struct Resolver {
     upstreams: IdlePool<Upstream>,
     /// Connections to the direct DoH upstream for whitelisted names.
     direct_upstreams: IdlePool<Upstream>,
+    direct_circuit: direct::Circuit,
     /// Validated upstream answers, reused until their TTL runs out.
     answers: Cache,
     /// Identical queries in flight share one exchange.
@@ -274,6 +276,7 @@ struct Resolver {
 #[derive(Default)]
 struct Stats {
     cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
     /// Expired answers served while a refresh ran.
     stale_served: AtomicU64,
     refreshes: AtomicU64,
@@ -281,6 +284,7 @@ struct Stats {
     /// Refreshes not started because `MAX_REFRESHES` were already running.
     refresh_skips: AtomicU64,
     upstream_asks: AtomicU64,
+    slot_timeouts: AtomicU64,
     reused: AtomicU64,
     /// Idle connections that failed when reused; a fresh one followed.
     stale_reuses: AtomicU64,
@@ -422,6 +426,7 @@ impl Resolver {
             probe: Mutex::new(Probe::default()),
             upstreams: IdlePool::new(),
             direct_upstreams: IdlePool::new(),
+            direct_circuit: direct::Circuit::default(),
             answers: Cache::default(),
             flights: Flights::default(),
             chain_slots: Slots::default(),
@@ -616,6 +621,11 @@ impl Resolver {
             self.answers.lookup(&key, wire, now)
         };
         let fresh = cached.is_none();
+        // Count once at the final cache decision. A miss in answer_now
+        // falls through here. Probes intentionally bypass the cache.
+        if fresh && !probing {
+            self.stats.cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
         let cached = cached.map(|hit| {
             if hit.stale {
                 // Answer now with the expired record and refresh it once in
@@ -731,21 +741,43 @@ impl Resolver {
     }
 
     fn ask_upstream(&self, query: &Message, wire: &[u8]) -> Result<Vec<u8>, String> {
+        self.ask_with(query, |route, waited| {
+            self.exchange_via(route, wire, waited)
+        })
+    }
+
+    fn ask_with(
+        &self,
+        query: &Message,
+        mut exchange: impl FnMut(Route, Duration) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
         self.stats.upstream_asks.fetch_add(1, Ordering::Relaxed);
-        match self
+        if let Some((upstream, name)) = self
             .policy
             .direct_dns()
             .filter(|_| self.policy.allows_domain(&query.question.name))
+            && let Some(attempt) = self.direct_circuit.begin(Instant::now())
         {
-            // A direct upstream that fails or answers something unusable
-            // falls back to the chain, never to a local resolver.
-            Some((upstream, name)) => self
-                .exchange_via(Route::Direct(upstream, name), wire)
-                .ok()
-                .filter(|answer| direct_answer_usable(query, answer))
-                .map_or_else(|| self.exchange_via(Route::Chain, wire), Ok),
-            None => self.exchange_via(Route::Chain, wire),
+            let route = Route::Direct(upstream, name);
+            // Count only completed transport exchanges, after the normal
+            // fresh retry. A DNS answer may be unusable for just this name.
+            if let Some((_slot, waited)) = self.acquire_slot(route)
+                && attempt.current()
+            {
+                let answer = exchange(route, waited);
+                attempt.finish(answer.is_ok(), Instant::now());
+                if let Ok(answer) = answer
+                    && direct_answer_usable(query, &answer)
+                {
+                    return Ok(answer);
+                }
+            }
         }
+        // Never fall back to the system resolver, including during cooldown.
+        let (_slot, waited) = self
+            .acquire_slot(Route::Chain)
+            .ok_or_else(|| "DNS upstream exchange capacity reached".to_owned())?;
+        exchange(Route::Chain, waited)
     }
 
     fn pool(&self, route: Route) -> &IdlePool<Upstream> {
@@ -762,19 +794,36 @@ impl Resolver {
         }
     }
 
-    fn exchange_via(&self, route: Route, wire: &[u8]) -> Result<Vec<u8>, String> {
+    fn acquire_slot(&self, route: Route) -> Option<(flights::Slot<'_>, Duration)> {
         // A bounded number of exchanges per route: a later query takes the
         // connection an earlier one hands back instead of opening its own.
         let waiting = Instant::now();
-        let _slot = match route {
-            Route::Chain => self.chain_slots.acquire(),
-            Route::Direct(..) => self.direct_slots.acquire(),
+        let (name, slots) = match route {
+            Route::Chain => ("chain", &self.chain_slots),
+            Route::Direct(..) => ("direct", &self.direct_slots),
         };
+        let Some(slot) = slots.acquire() else {
+            self.stats.slot_timeouts.fetch_add(1, Ordering::Relaxed);
+            self.stats.record(serde_json::json!({
+                "route": name, "kind": "slot_timeout", "ok": false,
+                "slot_wait_ms": millis(waiting.elapsed()),
+            }));
+            return None;
+        };
+        Some((slot, waiting.elapsed()))
+    }
+
+    fn exchange_via(
+        &self,
+        route: Route,
+        wire: &[u8],
+        slot_wait: Duration,
+    ) -> Result<Vec<u8>, String> {
         let started = Instant::now();
-        let slot_wait = started.saturating_duration_since(waiting);
-        let name = match route {
-            Route::Chain => "chain",
-            Route::Direct(..) => "direct",
+        let name = if matches!(route, Route::Chain) {
+            "chain"
+        } else {
+            "direct"
         };
         let mut stale = None;
         if let Some((upstream, idle)) = self.pool(route).take(started) {
@@ -818,14 +867,31 @@ impl Resolver {
         let count = |value: &AtomicU64| value.load(Ordering::Relaxed);
         let idle =
             |pool: &IdlePool<Upstream>| pool.idle.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let usage = self.answers.usage();
+        let hits = count(&self.stats.cache_hits);
+        let stale = count(&self.stats.stale_served);
+        let misses = count(&self.stats.cache_misses);
+        let lookups = hits.saturating_add(stale).saturating_add(misses);
         serde_json::json!({
-            "cache_hits": count(&self.stats.cache_hits),
-            "stale_served": count(&self.stats.stale_served),
+            "cache_entries": usage.entries,
+            "cache_limit_entries": cache::MAX_ENTRIES,
+            "cache_bytes": usage.bytes,
+            "cache_limit_bytes": cache::MAX_BYTES,
+            "cache_evictions": usage.evictions,
+            "cache_hits": hits,
+            "cache_misses": misses,
+            "cache_hit_rate": (lookups != 0).then(|| hits as f64 / lookups as f64),
+            "stale_served": stale,
+            "active_direct": self.direct_slots.busy(),
+            "direct_circuit": self.policy.direct_dns().map(|_| self.direct_circuit.report(Instant::now())),
+            "active_chain": self.chain_slots.busy(),
+            "limit_per_route": flights::MAX_ACTIVE,
             "refreshes": count(&self.stats.refreshes),
             "refresh_failures": count(&self.stats.refresh_failures),
             "refresh_skips": count(&self.stats.refresh_skips),
             "shared_waits": self.flights.joined(),
             "upstream_asks": count(&self.stats.upstream_asks),
+            "slot_timeouts": count(&self.stats.slot_timeouts),
             "reused": count(&self.stats.reused),
             "stale_reuses": count(&self.stats.stale_reuses),
             "fresh_connections": count(&self.stats.fresh_connections),
