@@ -1173,7 +1173,7 @@ impl Desktop {
                         self.compact_field(
                             "主机名",
                             "environment-hostname-help",
-                            "Claude 等桌面程序显示为本机设备名；留空则与环境名相同。",
+                            "A/ 等桌面程序会将主机名显示为设备名。留空则使用环境名。",
                             &self.fields.environment_hostname,
                         )
                         .flex_1()
