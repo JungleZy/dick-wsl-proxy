@@ -8,6 +8,7 @@ use gpui_kit::component::{
     dialog::{Dialog, DialogEntrance, DialogFooter},
     group_box::GroupBoxVariant,
     input::{Input, Textarea},
+    menu::{DropdownMenu as _, PopupMenuItem},
     progress::Progress,
     radio::{Radio, RadioGroup},
     resizable::{h_resizable, resizable_panel},
@@ -1602,19 +1603,59 @@ impl Desktop {
                 )))
             })
     }
+
+    fn environment_more_button(
+        &self,
+        name: String,
+        change_blocked: Option<&'static str>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        // 菜单打开后会缓存菜单项。切换环境或操作权限变化时，关掉旧菜单。
+        let button = Button::new(SharedString::from(format!(
+            "environment-detail-more:{name}:{}",
+            change_blocked.unwrap_or_default()
+        )))
+        .label("其他")
+        .accessibility_label("其他环境操作")
+        .dropdown_caret(true)
+        .small()
+        .ghost();
+        if let Some(reason) = disabled_reason(self.locked(), None) {
+            return button.disabled(true).tooltip(reason).into_any_element();
+        }
+
+        let desktop = cx.weak_entity();
+        button
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let item = |label: &'static str,
+                            action: fn(&mut Self, String, &mut Window, &mut Context<Self>)| {
+                    let desktop = desktop.clone();
+                    let name = name.clone();
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = desktop.update(cx, |this, cx| action(this, name.clone(), window, cx));
+                    })
+                };
+                let disabled = change_blocked.is_some();
+                menu.accessibility_label("其他环境操作")
+                    .item(item("刷新", Self::environment_view))
+                    .when_some(change_blocked, |menu, reason| menu.separator().label(reason))
+                    .item(item("编辑", Self::environment_edit).disabled(disabled))
+                    .item(item("备份", Self::environment_backup).disabled(disabled))
+                    .separator()
+                    .item(item("删除", Self::environment_delete).danger().disabled(disabled))
+            })
+            .into_any_element()
+    }
+
     fn environment_detail_card(&self, detail: &Value, locked: bool, cx: &Context<Self>) -> Div {
         let features = &detail["features"];
         let name = text(detail, "name", "未命名");
-        let edit_name = name.clone();
-        let backup_name = name.clone();
-        let delete_name = name.clone();
         let id = text(detail, "id", "");
         let status = self.environment_status_badges(&id);
         let base_path = text(detail, "base_path", "未读取");
         let location_path = base_path.clone();
         let location_available = base_path != "未读取" && !base_path.is_empty();
         let version = detail["version"].as_u64().unwrap_or_default();
-        let refresh_name = name.clone();
         // 这个环境在接管或需要恢复时，会被后台拒绝的操作提前置灰并说明原因（决策 48）。
         let change_blocked = disabled_reason(
             self.management_locked(),
@@ -1636,7 +1677,7 @@ impl Desktop {
                 ComponentState::Incomplete => {
                     (("需要补齐", AMBER, WARNING_BG), component.gaps.join("；"))
                 }
-                // 自己装的不推「编辑 → 保存设置」，只写出跟本工具装的相比缺什么。
+                // 自己装的不推「其他 → 编辑 → 保存」，只写出跟本工具装的相比缺什么。
                 ComponentState::Foreign => (
                     ("手动安装", MUTED, SURFACE_SOFT),
                     format!("非本工具安装：{}", component.gaps.join("；")),
@@ -1665,7 +1706,7 @@ impl Desktop {
             alert(
                 "environment-repair-hint",
                 AlertTone::Warning,
-                "有组件需要补齐：点右上角「编辑」后直接「保存设置」，会按当前版本重装勾选的组件（保存会重启该发行版；装了 Chrome 或中文输入法时，系统语言会改成 en_US）。",
+                "有组件需要补齐。点右上角的「其他 → 编辑」，再点「保存」，会按当前版本重装勾选的组件并重启该发行版。装了 Chrome 或中文输入法时，系统语言会改成 en_US。",
             )
         });
         let tool_status = |present: Option<bool>| match present {
@@ -1684,7 +1725,7 @@ impl Desktop {
             ),
             Systemd::Off => status_line(
                 "systemd",
-                "wsl.conf 没开启；「编辑 → 保存设置」会开启",
+                "wsl.conf 没开启，点「其他 → 编辑 → 保存」可开启",
                 ("未开启", AMBER, WARNING_BG),
             ),
             Systemd::Unknown => status_line("systemd", "接管需要", NOT_READ),
@@ -1779,30 +1820,20 @@ impl Desktop {
                             .flex_1()
                             .min_w_0()
                             .child(self.environment_icon(&base_path))
-                            .child(truncated("environment-detail-name", name).text_sm())
+                            .child(truncated("environment-detail-name", name.clone()).text_sm())
                             .child(status),
                     )
                     .child(
                         // 文字按钮组：外面自己画一圈边框，按钮用透明底，启动保留主色填充。
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .border_1()
                             .border_color(rgb(RULE))
                             .rounded(px(RADIUS_CONTROL))
                             .overflow_hidden()
-                            .child(
-                                Button::new("environment-detail-refresh")
-                                    .label("刷新")
-                                    .accessibility_label("重新读取详情")
-                                    .tooltip("重新读取详情")
-                                    .small()
-                                    .ghost()
-                                    .disabled(locked)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.environment_view(refresh_name.clone(), window, cx)
-                                    })),
-                            )
+                            .child(self.environment_takeover_button(&id, cx).small())
                             .child(
                                 Button::new("environment-detail-apps")
                                     .label("应用")
@@ -1815,43 +1846,7 @@ impl Desktop {
                                         cx.listener(|this, _, _, cx| this.open_app_launcher(cx)),
                                     ),
                             )
-                            .child(
-                                Button::new("environment-detail-edit")
-                                    .label("编辑")
-                                    .accessibility_label("编辑环境")
-                                    .tooltip(change_blocked.unwrap_or("编辑环境"))
-                                    .small()
-                                    .ghost()
-                                    .disabled(change_blocked.is_some())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.environment_edit(edit_name.clone(), window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("environment-detail-backup")
-                                    .label("备份")
-                                    .accessibility_label("备份环境")
-                                    .tooltip(change_blocked.unwrap_or("备份环境"))
-                                    .small()
-                                    .ghost()
-                                    .disabled(change_blocked.is_some())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.environment_backup(backup_name.clone(), window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("environment-detail-delete")
-                                    .label("删除")
-                                    .accessibility_label("删除环境")
-                                    .tooltip(change_blocked.unwrap_or("删除环境"))
-                                    .small()
-                                    .ghost()
-                                    .disabled(change_blocked.is_some())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.environment_delete(delete_name.clone(), window, cx)
-                                    })),
-                            )
-                            .child(self.environment_takeover_button(&id, cx).small()),
+                            .child(self.environment_more_button(name, change_blocked, cx)),
                     ),
             )
             // 需要恢复时，标题行下面写原因，结论在句首（决策 44）。
@@ -2123,8 +2118,7 @@ impl Desktop {
         section
     }
 
-    /// 详情页右上角的接管主按钮（文字）：按这个环境的状态显示启动 / 停止 / 恢复 / 放弃，
-    /// 和刷新、编辑等文字按钮排在一起，用主色突出。
+    /// 详情页右上角的接管主按钮按环境状态显示启动 / 停止 / 恢复 / 放弃。
     fn environment_takeover_button(&self, id: &str, cx: &Context<Self>) -> Button {
         if let Some(label) = self.target_progress(id) {
             return Button::new("environment-takeover-busy")
@@ -2261,7 +2255,7 @@ impl Desktop {
             div()
                 .text_sm()
                 .text_color(rgb(MUTED))
-                .child("还没有配置住宅代理；在「编辑」里填写后才能启动接管。")
+                .child("还没有配置住宅代理。请在「其他 → 编辑」里填写后再启动接管。")
         };
         div()
             .flex()
