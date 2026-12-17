@@ -98,7 +98,19 @@ On every start of a takeover, after the preflight passes and you confirm, and be
 - `[time] useWindowsTimezone=false` is written into the target's `/etc/wsl.conf`, otherwise WSL would put the Windows timezone back the next time the target starts;
 - only that distribution is restarted, and every program running in it is ended. This happens even when the timezone was already right.
 
-If the timezone cannot be looked up, or the target lacks its data under `/usr/share/zoneinfo`, the takeover does not start. Stopping does not restore the old timezone.
+**Windows interop settings stay intact.** Before restarting, the controller looks for the Windows tools below on the target's default `PATH`. For available tools it installs `/usr/local/lib/wsl-proxy-time-query` as root inside the target and creates matching links in `/usr/local/bin`. Calls by name through these links use the WSL system timezone for standalone queries. The Windows timezone and UTC clock stay unchanged.
+
+| Call from WSL | Examples of supported queries |
+| --- | --- |
+| `tzutil.exe` | `/g` returns the corresponding Windows timezone ID |
+| `cmd.exe /c` | `tzutil /g`, `date /t`, `time /t`, `echo %DATE% %TIME%`. Dates use `YYYY-MM-DD` and times use a 24-hour clock |
+| `powershell.exe -Command` or `pwsh.exe -Command` | `Get-TimeZone`, `(Get-TimeZone).Id`, `[TimeZoneInfo]::Local.Id`, `Get-Date`, `Get-Date -Format o`, `[DateTimeOffset]::Now.Offset.TotalMinutes`. A standalone `[DateTimeOffset]::Now` prints an ISO timestamp with the offset |
+
+**The host timezone can still be read** through explicit Windows paths, a different `PATH` or filename case that bypasses the links, interactive sessions, script files, encoded or compound commands, and unrecognized expressions. Unmatched arguments go to the original program unchanged. Windows applications retain access to native APIs and the registry. Linux processes can still set their own `TZ`.
+
+The takeover stops before installing rules if the exit lookup fails, timezone data or a required Windows mapping is missing, or a filename conflicts. Existing user files are preserved. After restarting, the controller checks the timezone files, effective offsets, script and command paths as the distribution's default user. A failed check also blocks the takeover and leaves changes already made in place.
+
+Stopping keeps the timezone and script. To remove the script and its own links, run `sudo /usr/local/lib/wsl-proxy-time-query --remove` in the target. The next takeover reinstalls them.
 
 **2. Stopping a takeover from the desktop app shuts the distribution down.**
 Once the stop succeeds and the environment is idle, the backend runs `wsl --terminate` on it, so programs started during the takeover exit instead of carrying on with a direct connection. This applies to a single stop, **Restore** when recovery is needed, **Stop all takeovers** and the stops before quitting the app; a distribution that was not running counts as shut down. If shutting it down fails, the stop still stands, and the UI and run log say it could not be confirmed. The CLI `stop` does not shut the distribution down.
@@ -516,7 +528,7 @@ Update WSL first: **Settings › WSL platform** in the desktop app, or `wsl --up
 Yes. Closing only hides the window to the tray, and the backend keeps the takeover. To stop, use **Stop** on a home card or the tray menu.
 
 **How do I remove everything after uninstalling?**
-Turn off start at login in Settings before uninstalling, then delete the install directory (with `desktop.sqlite`) and `%LOCALAPPDATA%\WSLProxyLab` by hand. Inside the distribution, remove the timezone setting in `/etc/wsl.conf`, `/etc/modules-load.d/wsl-proxy.conf` and `wsl-proxy-tables.service` yourself.
+Turn off start at login in Settings before uninstalling, then delete the install directory (with `desktop.sqlite`) and `%LOCALAPPDATA%\WSLProxyLab` by hand. If the time query script was installed, remove it as described in [Read this first](#read-this-first). Inside the distribution, remove the timezone setting in `/etc/wsl.conf`, `/etc/modules-load.d/wsl-proxy.conf` and `wsl-proxy-tables.service` yourself.
 
 ## Building from source
 
@@ -605,6 +617,7 @@ Issues and pull requests are welcome. Contributions of code and documentation ar
   python src/guest/test_kernel.py
   python src/guest/test_https_probe.py
   python src/guest/test_kernel_env.py
+  python src/guest/test_time_query.py
   python scripts/test_package_windows.py
   cargo deny --workspace check licenses   # install once: cargo install cargo-deny --locked
   ```

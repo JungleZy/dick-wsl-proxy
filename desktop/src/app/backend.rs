@@ -327,12 +327,21 @@ fn policy_field_error(error: &str) -> Option<String> {
 
 /// 接管前改时区或重启目标失败：接管没有启动，说清卡在哪一步。
 fn timezone_sync_failure(message: &str) -> String {
+    if message.contains("timezone_verify_failed") {
+        return "重启后未能确认目标时区或时间查询脚本生效，接管没有启动。请检查 TZ、/etc/localtime 和 PATH 中 /usr/local/bin 的顺序。".into();
+    }
     let detail = if message.contains("timezone_lookup_domain_is_direct") {
         "my.ippure.com 在直连例外里，经它查到的是本机出口而不是住宅出口；请把它移出直连例外。"
     } else if message.contains("timezone_lookup_failed") {
         "经代理链查询住宅出口的时区失败（my.ippure.com 试了两次，ip.net.coffee 也没查到），目标没有被改动。请确认住宅代理可用后重试。"
     } else if message.contains("timezone_not_in_target") {
         "目标里没有这个时区的数据（/usr/share/zoneinfo），目标没有被改动。请在目标里安装 tzdata 后重试。"
+    } else if message.contains("timezone_command_conflict") {
+        "目标的 /usr/local/bin 或 /usr/local/lib 已有同名文件，未覆盖。请检查已有的时间查询脚本。"
+    } else if message.contains("timezone_unsafe_directory") {
+        "目标里的 /usr/local/bin 或 /usr/local/lib 路径或权限不安全，无法安装时间查询脚本。"
+    } else if message.contains("timezone_windows_mapping_missing") {
+        "Windows 无法识别这个出口时区，无法为常用时间查询提供对应的 Windows 时区名称。"
     } else if message.contains("timezone_apply_failed") {
         "在目标里写入时区失败，目标没有被重启。请确认目标能正常启动后重试。"
     } else if message.contains("target_restart_failed") {
@@ -1696,6 +1705,24 @@ mod tests {
         );
         assert!(failed.contains("sudo apt install nftables"), "{failed}");
         assert!(humanize_error("nftables_install_requires_idle").contains("先停止这个环境的接管"));
+    }
+
+    #[test]
+    fn explains_timezone_command_conflicts_and_failed_restart_checks() {
+        for (detail, expected) in [
+            ("timezone_apply_failed: timezone_command_conflict", "未覆盖"),
+            (
+                "timezone_apply_failed: timezone_windows_mapping_missing",
+                "Windows 时区",
+            ),
+            ("timezone_verify_failed: timezone_command_shadowed", "PATH"),
+        ] {
+            let text = super::humanize_code("timezone_sync_failed", detail);
+            assert!(
+                text.contains(expected) && text.contains("接管没有启动"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

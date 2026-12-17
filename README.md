@@ -98,7 +98,19 @@ UDP 不直连是有意为之：网页可以借白名单里的 STUN 服务器，�
 - 在目标的 `/etc/wsl.conf` 写 `[time] useWindowsTimezone=false`，不然下次 WSL 启动目标时会改回 Windows 的时区；
 - 然后只重启这个发行版，里面正在运行的程序都会被结束。时区本来就对，也照样重启。
 
-查不到时区，或者目标里缺这个时区的数据（`/usr/share/zoneinfo`），就不接管。停止接管不会把时区改回去。
+**保留原有的 Windows 互操作设置。** 重启前，控制器检查目标默认 `PATH` 里有哪些 Windows 工具，按需以 root 安装 `/usr/local/lib/wsl-proxy-time-query`，并在 `/usr/local/bin` 建立对应的同名链接。通过这些链接按名称调用时，下列独立查询使用 WSL 的系统时区。Windows 的时区和 UTC 时钟保持原样。
+
+| 从 WSL 调用 | 覆盖的查询示例 |
+| --- | --- |
+| `tzutil.exe` | `/g` 返回对应的 Windows 时区 ID |
+| `cmd.exe /c` | `tzutil /g`、`date /t`、`time /t`、`echo %DATE% %TIME%`。日期用 `YYYY-MM-DD`，时间用 24 小时制 |
+| `powershell.exe -Command` 或 `pwsh.exe -Command` | `Get-TimeZone`、`(Get-TimeZone).Id`、`[TimeZoneInfo]::Local.Id`、`Get-Date`、`Get-Date -Format o`、`[DateTimeOffset]::Now.Offset.TotalMinutes`。单独的 `[DateTimeOffset]::Now` 输出带偏移的 ISO 时间 |
+
+**仍可能读到宿主时区**的调用包括直接指定 Windows 程序路径、绕开链接的 `PATH` 或大小写写法、交互会话、脚本文件、编码命令、复合命令和未匹配的表达式。未匹配的参数原样交给原程序。Windows 程序内部调用系统 API、读取注册表也不受影响。Linux 程序仍可自行指定 `TZ`。
+
+查不到出口时区、目标缺时区数据、需要的 Windows 时区映射缺失或文件冲突时，不启动接管，不覆盖用户的同名文件。重启后还会用发行版默认用户核对时区文件、进程偏移、脚本和命令路径。核对失败会中止接管，已写入的配置会保留。
+
+停止接管后保留时区和脚本。可在目标里运行 `sudo /usr/local/lib/wsl-proxy-time-query --remove` 删除脚本和它自己的链接。下次接管时会重新安装。
 
 **2. 从桌面端停止接管，会关闭这个发行版。**
 停止成功、环境回到空闲后，后台对它运行 `wsl --terminate`，接管期间启动的程序随之退出，不会带着直连继续上网。单个停止、需要恢复时的「恢复直连」、「停止全部接管」和退出程序前的逐个停止都这样做；发行版本来没在运行就算已关闭。关闭失败不会撤销已完成的停止，界面和运行日志会说明没能确认它已关闭。命令行的 `stop` 不关闭发行版。
@@ -514,7 +526,7 @@ $state = '{"command":"status"}' | & $ctl rpc | ConvertFrom-Json
 在。关窗只是收进托盘，后台继续持有接管。要停止，用首页卡片上的「停止」或托盘菜单。
 
 **卸载后怎么彻底清除？**
-先在设置里关掉开机自启，再卸载，然后手动删除安装目录（含 `desktop.sqlite`）和 `%LOCALAPPDATA%\WSLProxyLab`。目标里的 `/etc/wsl.conf` 时区设置、`/etc/modules-load.d/wsl-proxy.conf` 和 `wsl-proxy-tables.service` 需要在发行版里自己删除。
+先在设置里关掉开机自启，再卸载，然后手动删除安装目录（含 `desktop.sqlite`）和 `%LOCALAPPDATA%\WSLProxyLab`。如安装过时间查询脚本，按[使用前必读](#使用前必读)里的命令移除。目标里的 `/etc/wsl.conf` 时区设置、`/etc/modules-load.d/wsl-proxy.conf` 和 `wsl-proxy-tables.service` 需要在发行版里自己删除。
 
 ## 从源码构建
 
@@ -601,6 +613,7 @@ design/               桌面端界面规范与早期原型
   python src/guest/test_kernel.py
   python src/guest/test_https_probe.py
   python src/guest/test_kernel_env.py
+  python src/guest/test_time_query.py
   python scripts/test_package_windows.py
   cargo deny --workspace check licenses   # 先装一次：cargo install cargo-deny --locked
   ```

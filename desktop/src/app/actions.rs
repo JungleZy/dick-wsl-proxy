@@ -700,7 +700,7 @@ impl Desktop {
         });
         let target_name = self.environment_display_name(&target);
         let message = format!(
-            "将用 {target_name} 自己的住宅代理接管它的 TCP、UDP 和系统 DNS；只有直连例外的 TCP 连接直连，其余经代理链。接管前会把 {target_name} 的时区改成住宅出口所在时区并重启它，其中正在运行的程序都会被结束。"
+            "将用 {target_name} 自己的住宅代理接管 TCP、UDP 和系统 DNS，直连例外只适用于 TCP。启动前会改成住宅出口时区，安装常用时间查询脚本并重启该发行版，结束其中的程序。停止后保留时区和脚本。通过绝对路径或自定义脚本仍可能读到宿主机时区。"
         );
         self.confirmation = Some(Confirmation {
             kind,

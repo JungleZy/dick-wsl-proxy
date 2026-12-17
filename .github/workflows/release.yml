@@ -66,7 +66,7 @@ jobs:
       - name: Guest script tests
         shell: pwsh
         run: |
-          foreach ($test in 'test_kernel.py', 'test_https_probe.py', 'test_kernel_env.py') {
+          foreach ($test in 'test_kernel.py', 'test_https_probe.py', 'test_kernel_env.py', 'test_time_query.py') {
             python "src/guest/$test" 2>&1 | Tee-Object -FilePath ci-logs/python-guest.txt -Append
             if ($LASTEXITCODE) { exit 1 }
           }

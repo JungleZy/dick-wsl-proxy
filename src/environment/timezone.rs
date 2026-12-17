@@ -48,7 +48,11 @@ pub(crate) struct ExitInfo {
 /// the target and waits for its boot to settle. Returns what the lookup found.
 pub(crate) fn sync_and_restart(runtime: &Runtime, target: &Distro) -> Result<ExitInfo, String> {
     let exit = exit_info(runtime)?;
-    let timezone = &exit.timezone;
+    set_and_restart(target, &exit.timezone)?;
+    Ok(exit)
+}
+
+fn set_and_restart(target: &Distro, timezone: &str) -> Result<(), String> {
     host::guest_script_with_timeout(target, &apply_script(timezone)?, APPLY_DEADLINE)
         .map_err(|error| format!("timezone_apply_failed: {}", host::failure_tail(&error)))
         .and_then(|output| match output.trim() {
@@ -65,7 +69,15 @@ pub(crate) fn sync_and_restart(runtime: &Runtime, target: &Distro) -> Result<Exi
     // the takeover's own short guest deadlines.
     host::guest_script_with_timeout(target, BOOT_WAIT, BOOT_DEADLINE)
         .map_err(|error| format!("target_restart_failed: {}", host::failure_tail(&error)))?;
-    Ok(exit)
+    // Check the effective timezone and command lookup as the default user
+    // after WSL has had a chance to apply its own startup settings.
+    let check = query_setup(timezone, true);
+    let output = host::user_script_with_timeout(target, &check, APPLY_DEADLINE)
+        .map_err(|error| format!("timezone_verify_failed: {}", host::failure_tail(&error)))?;
+    if output.trim() != "ok" {
+        return Err("timezone_verify_failed: unexpected guest output".into());
+    }
+    Ok(())
 }
 
 /// Waits for systemd to finish booting, if the target runs it. A degraded or
@@ -345,26 +357,73 @@ fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Root script that points `/etc/localtime` and `/etc/timezone` at `timezone`
-/// and turns WSL's Windows-timezone sync off. Installs nothing: a timezone
-/// missing from the target's zoneinfo fails the step.
+/// Windows ICU maps IANA names to Windows IDs. Unknown names may give a
+/// successful status and an empty string. Never substitute the host default.
+#[cfg(windows)]
+fn windows_id(zone: &str) -> Option<String> {
+    use windows_sys::Win32::Globalization::{U_ZERO_ERROR, ucal_getWindowsTimeZoneID};
+
+    let input: Vec<u16> = zone.encode_utf16().collect();
+    let mut output = [0u16; 128];
+    let mut status = U_ZERO_ERROR;
+    // SAFETY: lengths count UTF-16 units. Both buffers and the status word
+    // remain valid for the entire synchronous call.
+    let length = unsafe {
+        ucal_getWindowsTimeZoneID(
+            input.as_ptr(),
+            input.len().try_into().ok()?,
+            output.as_mut_ptr(),
+            output.len() as i32,
+            &mut status,
+        )
+    };
+    if status > U_ZERO_ERROR || length <= 0 {
+        return None;
+    }
+    String::from_utf16(output.get(..length as usize)?).ok()
+}
+
+#[cfg(not(windows))]
+fn windows_id(_: &str) -> Option<String> {
+    None
+}
+
+/// All arguments are quoted strings in a fixed, non-expanding here-document.
+pub(super) fn query_setup(timezone: &str, verify: bool) -> String {
+    let config = include_str!("../guest/time_config.py");
+    let template = include_str!("../guest/time_query.py");
+    let args = serde_json::json!([timezone, windows_id(timezone).unwrap_or_default(), template]);
+    let check = if verify { "True" } else { "False" };
+    let done = if verify { "print('ok')" } else { "" };
+    format!(
+        "/usr/bin/python3 -IS - <<'WPL_TIME'\n{config}\nconfigure(*{args}, verify={check})\n{done}\nWPL_TIME\n"
+    )
+}
+
+/// Replace existing symlinks so we never write through one into zoneinfo.
+pub(super) const WRITE_ZONE: &str = r#"ln -sfnT "$zone" /etc/localtime
+zone_file=$(mktemp /etc/.wsl-proxy-timezone.XXXXXX)
+trap 'rm -f "$zone_file"' EXIT
+printf '%s\n' "$timezone" > "$zone_file"
+chmod 0644 "$zone_file"
+mv -fT "$zone_file" /etc/timezone
+trap - EXIT"#;
+
 fn apply_script(timezone: &str) -> Result<String, String> {
     // Only ASCII letters, digits and `/_+-.` pass: safe inside single quotes.
     if !super::valid_timezone(timezone) {
         return Err("timezone_lookup_failed: invalid timezone name".into());
     }
     let wsl_conf_set = super::WSL_CONF_SET;
+    let commands = query_setup(timezone, false);
+    let write_zone = WRITE_ZONE;
     Ok(format!(
         r#"set -eu
 timezone='{timezone}'
 zone="/usr/share/zoneinfo/$timezone"
-if [ ! -f "$zone" ]; then
-    echo 'timezone_not_in_target' >&2
-    exit 21
-fi
+{commands}
 {wsl_conf_set}
-ln -sf "$zone" /etc/localtime
-printf '%s\n' "$timezone" > /etc/timezone
+{write_zone}
 wsl_conf_set time useWindowsTimezone false
 echo ok
 "#
@@ -517,10 +576,25 @@ mod tests {
     fn the_guest_script_sets_the_zone_and_stops_windows_timezone_sync() {
         let script = apply_script("America/Chicago").unwrap();
         assert!(script.contains("timezone='America/Chicago'\n"));
-        assert!(script.contains("ln -sf \"$zone\" /etc/localtime"));
+        assert!(script.contains("ln -sfnT \"$zone\" /etc/localtime"));
         assert!(script.contains("wsl_conf_set time useWindowsTimezone false"));
-        assert!(script.contains("exit 21"));
+        assert!(script.contains("timezone_not_in_target"));
+        assert!(script.contains("verify=False"));
+        assert!(query_setup("America/Chicago", true).contains("verify=True"));
         assert!(apply_script("Asia/Shang'hai").is_err());
         assert!(apply_script("../etc").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maps_iana_to_windows_without_using_the_host_default() {
+        for (zone, expected) in [
+            ("America/Los_Angeles", "Pacific Standard Time"),
+            ("Asia/Kolkata", "India Standard Time"),
+            ("Etc/UTC", "UTC"),
+        ] {
+            assert_eq!(windows_id(zone).as_deref(), Some(expected), "{zone}");
+        }
+        assert_eq!(windows_id("Invalid/Test"), None);
     }
 }

@@ -49,8 +49,10 @@ fn valid_name(name: &str) -> bool {
 fn valid_timezone(timezone: &str) -> bool {
     !timezone.is_empty()
         && timezone.len() <= 128
-        && !timezone.starts_with('/')
-        && !timezone.ends_with('/')
+        && timezone
+            .split('/')
+            .all(|part| !part.is_empty() && part != ".")
+        && !matches!(timezone, "localtime" | "posixrules")
         && !timezone.contains("..")
         && timezone.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'+' | b'-' | b'.')
@@ -297,6 +299,12 @@ fn setup_script(options: InstallOptions, hostname: Option<&str>) -> String {
         .map(shell_quote)
         .unwrap_or_else(|| "''".into());
     let timezone = options.timezone.as_deref().unwrap_or("");
+    let refresh_queries = if timezone.is_empty() {
+        ":".to_owned()
+    } else {
+        timezone::query_setup(timezone, false)
+    };
+    let write_zone = timezone::WRITE_ZONE;
     // Only `create` passes one: an edited distribution keeps its hostname.
     let hostname = hostname.map(shell_quote).unwrap_or_else(|| "''".into());
     format!(
@@ -315,13 +323,16 @@ timezone={timezone}
 {wsl_conf_set}
 
 if [ -n "$timezone" ]; then
-    if [ -r "/usr/share/zoneinfo/$timezone" ]; then
-        ln -sf "/usr/share/zoneinfo/$timezone" /etc/localtime
-        printf '%s\n' "$timezone" > /etc/timezone
-    else
+    zone="/usr/share/zoneinfo/$timezone"
+    if [ ! -f "$zone" ] || [ "$(head -c 4 "$zone")" != TZif ]; then
         echo 'environment_timezone_not_found' >&2
         exit 21
     fi
+    # Editing a timezone refreshes a previous installation only.
+    if [ -f /usr/local/lib/wsl-proxy-time-query ]; then
+        {refresh_queries}
+    fi
+    {write_zone}
 fi
 
 install_components=0
@@ -909,6 +920,13 @@ pub(crate) fn create(
     if !valid_distribution(distribution) {
         return Err("environment_distribution_invalid".into());
     }
+    if options
+        .timezone
+        .as_deref()
+        .is_some_and(|zone| !valid_timezone(zone))
+    {
+        return Err("environment_timezone_invalid".into());
+    }
     let username = options
         .username
         .as_deref()
@@ -1134,6 +1152,9 @@ mod tests {
         assert!(valid_timezone("Etc/UTC"));
         assert!(!valid_timezone("../UTC"));
         assert!(!valid_timezone("/etc/passwd"));
+        for name in ["localtime", "posixrules", "Etc//UTC", "Etc/./UTC"] {
+            assert!(!valid_timezone(name), "{name}");
+        }
     }
 
     #[test]
