@@ -386,7 +386,7 @@ impl Desktop {
             failed_saves: FailedSaves::default(),
             dialog_error: None,
             autostart_enabled: super::autostart::enabled().unwrap_or(false),
-            fake_ip_draft: true,
+            fake_ip_draft: false,
             residential_protocol_draft: "socks5",
             confirmation: None,
             confirmation_pending: false,

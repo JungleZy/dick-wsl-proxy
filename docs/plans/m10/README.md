@@ -43,7 +43,7 @@
 - Python：`test_kernel.py` 106 项（删掉探测、重新锚定、位置检查的测试，新增独立表的路由、只读核对、计数不影响指纹、规则翻译、停止先删独立表五项）、`test_https_probe.py` 4 项、`test_kernel_env.py` 13 项、`test_package_windows.py` 7 项通过。
 - `cargo build --locked --release -p wsl-proxyctl -p wsl-proxy-desktop` 通过。
 - **真实接管**（`target\release` 的新 EXE，经后台 `rpc`，负责人自己的配置库，Target 用自己的 HTTP 住宅代理）：
-  - 启动返回 `forwarding_managed`；DNS 经代理链（UDP、TCP）正常、fake-ip 生效、`https://ippure.com` 返回 200；UDP 不支持，是 HTTP 住宅代理的预期结果。
+  - 启动返回 `forwarding_managed`；DNS 经代理链（UDP、TCP）正常，策略显式开启 fake-ip 时应有 fake-ip 结果，`https://ippure.com` 返回 200；UDP 不支持，是 HTTP 住宅代理的预期结果。
   - 规则只在 `wpm2_a257fa7a` 两张表里，共用 nft 表和 legacy 表里本实例规则为 0；指纹文件只在 Target 的 `/run` 里。
   - Target 的出口换成了住宅出口，Control 仍是家里的出口（只比较了 IP 的哈希）。
   - 讨论稿第 7 节第 4 项的一部分：Target 接管中，对 Control 做预检（通过，没有阻断项）；在 Control 里做 legacy 建链删链、legacy 整表导回、共用 nft filter 表不带 `--noflush` 整表重写。之后 Target 的规则和出口都没变。

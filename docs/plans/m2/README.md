@@ -23,7 +23,7 @@
 
    可选的转发限制，不写就用默认值，在启动或切换接管时固定：`max_tcp_connections`（并发 TCP 上限，含 TCP 上的 DNS，16–1024，默认 256）、`tcp_idle_timeout_seconds`（两个方向都没有数据多久后断开，30–86400，默认 1800）、`tcp_half_close_timeout_seconds`（一方结束后另一方无数据多久后断开，5–3600，默认 60）。取默认值时不写入桌面端配置库。
 
-   可选的 `fake_ip`（默认 `true`，取默认值时不写入）：开启时白名单以外的域名在本地拿到假地址，连接时由住宅代理按域名解析；设为 `false` 时照旧经代理链问 `dns_upstream`。行为见[接管架构](../../arch/README.md)。
+   可选的 `fake_ip`（默认 `false`，取默认值时不写入）：开启时白名单以外的域名在本地拿到假地址，连接时由住宅代理按域名解析；默认关闭时经代理链问 `dns_upstream`。行为见[接管架构](../../arch/README.md)。
 
    可选的 `direct_dns_upstream` 与 `direct_dns_tls_name`（默认 `"223.5.5.5:443"` 与 `"dns.alidns.com"`，取默认值时不写入）：命中域名白名单的系统 DNS 查询由 Windows 直接经 DoH 问这个国内上游，不经代理链，使直连站点拿到国内地址；它连不上、超时或应答不可用时改经代理链问 `dns_upstream`。`direct_dns_upstream` 须是公网 IPv4:端口；设为 `null` 关闭，白名单域名也全部经代理链解析。代价是白名单域名的查询对国内 DoH 服务商可见。见[决策 18](../../decisions.md)。
 

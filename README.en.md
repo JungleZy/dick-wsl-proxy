@@ -47,7 +47,7 @@ It is not a general-purpose VPN: it handles the WSL2 distributions you choose, a
 - **Direct allowlist**: IPs, CIDRs, exact domains and domain suffixes. Matching TCP is connected directly by Windows. A new configuration store comes pre-filled with suffixes of common services in mainland China.
 - **Two-hop chain**: other traffic first goes through the SOCKS5 proxy already running on the host (first hop), then through a residential proxy with username/password authentication (SOCKS5, or an HTTP proxy that only carries TCP, so UDP is refused with it) (second hop).
 - **Fail closed**: if either hop fails, the connection fails; faults keep traffic blocked rather than degrading to direct.
-- **System DNS takeover**: the target's system DNS is answered by Windows and never falls back to a local or ISP resolver. Names outside the allowlist use fake-ip and are resolved by the residential proxy by default; allowlisted names go to a domestic DoH resolver.
+- **System DNS takeover**: the target's system DNS is answered by Windows and never falls back to a local or ISP resolver. Names outside the allowlist go through the configured DoH upstream over the proxy chain by default, with optional fake-ip resolution by the residential proxy; allowlisted names go to a domestic DoH resolver.
 - **UDP and QUIC**: forwarded through the proxies' UDP ASSOCIATE. If the proxies do not support UDP, such UDP is refused for the rest of that takeover and never sent direct.
 - **IPv6**: taken over when the target has global IPv6; otherwise the target's external IPv6 is blocked.
 - **Docker containers**: traffic from Docker bridge networks in the target is proxied too.
@@ -81,8 +81,8 @@ UDP never goes direct on purpose: a web page could use an allowlisted STUN serve
 
 ### How names are resolved
 
-- **Names outside the allowlist use fake-ip by default.** An A query is answered at once with a `198.19.x.x` stand-in (TTL 1 second); AAAA and HTTPS/SVCB queries get an empty answer. When a program connects to that address, the ingress hands the name to the residential proxy to resolve. If the residential proxy cannot connect by name, the takeover runs without fake-ip.
-- **With fake-ip off**, those queries go through both hops to the policy's DoH upstream `dns_upstream`. A new configuration store is pre-filled with Google DoH (`8.8.8.8:443`, `dns.google`).
+- **Names outside the allowlist use the proxy-chain resolver by default.** Queries go through both hops to the policy's DoH upstream `dns_upstream`. A new configuration store is pre-filled with Google DoH (`8.8.8.8:443`, `dns.google`).
+- **With fake-ip on**, an A query is answered at once with a `198.19.x.x` stand-in (TTL 1 second); AAAA and HTTPS/SVCB queries get an empty answer. When a program connects to that address, the ingress hands the name to the residential proxy to resolve. If the residential proxy cannot connect by name, the takeover runs without fake-ip.
 - **Allowlisted names** are sent by Windows straight to a domestic DoH upstream, AliDNS by default (`223.5.5.5:443`, `dns.alidns.com`), so directly connected sites get nearby addresses. If that upstream is unreachable or answers unusably, the query goes through both hops instead. After two consecutive transport failures, the environment skips direct DoH for 30 seconds. The next allowlisted query that needs an upstream then tests the direct route. The target receives a `198.18.x.x` alias address, and only TCP to that alias goes direct.
 - Each environment caches up to 4,096 DNS answers. Response data, query names and TTL offsets share an 8 MiB budget. When either limit is reached, the earliest expiring answers are evicted first. Cached answers that expired less than an hour ago are returned with a 30-second TTL while they refresh in the background. These answers also come from the configured upstream.
 - Each environment allows up to eight simultaneous upstream DNS requests on each path. A request waits up to two seconds for a slot. A timeout on the direct path sends the query through both hops. A timeout on the two-hop path returns SERVFAIL.
@@ -440,7 +440,7 @@ The policy is a JSON file of at most 1 MiB; unknown fields are rejected. Minimal
 | `direct_domains` | yes | | Exact domains to connect directly |
 | `direct_suffixes` | yes | | Domain suffixes to connect directly; match the suffix itself and every subdomain |
 | `health_domain` | no | `ippure.com` | HTTPS host used by the readiness probe; must not be allowlisted |
-| `fake_ip` | no | `true` | Give names outside the allowlist a stand-in address and let the residential proxy resolve them |
+| `fake_ip` | no | `false` | Give names outside the allowlist a stand-in address and let the residential proxy resolve them |
 | `direct_dns_upstream` | no | `"223.5.5.5:443"` | Domestic DoH for allowlisted names; must be a public IPv4:port; `null` turns it off |
 | `direct_dns_tls_name` | no | `dns.alidns.com` | TLS host name of the domestic DoH |
 | `max_tcp_connections` | no | `256` | Concurrent TCP limit (including DNS over TCP), 16–1024; new connections beyond it are refused, not queued |
@@ -501,7 +501,7 @@ The expected result is `phase` `idle` and `active_target` `null`. `controller_bu
 Yes, those are fake-ip stand-ins. When a program connects to one, the ingress hands the real name to the residential proxy to resolve. Allowlisted names resolve to `198.18.x.x` alias addresses instead.
 
 **Why does a name that doesn't exist give a connection failure instead of NXDOMAIN?**
-With fake-ip on, every name outside the allowlist first gets a stand-in address; only the residential proxy finds out the name does not exist. For the old behavior, turn off **Network and DNS › Remote resolution** in Settings, or set `"fake_ip": false` in the policy.
+With fake-ip on, every name outside the allowlist first gets a stand-in address; only the residential proxy finds out the name does not exist. To enable this behavior, turn on **Network and DNS › Remote resolution** in Settings, or set `"fake_ip": true` in the policy.
 
 **The desktop shows "UDP blocked".**
 With an HTTP residential proxy this is expected: HTTP proxies only carry TCP. Otherwise the UDP probe at startup failed: the host proxy or the residential proxy (or both) does not support UDP ASSOCIATE. All UDP, including QUIC, is refused for this takeover and never sent direct; TCP and system DNS are unaffected. The next start probes again.

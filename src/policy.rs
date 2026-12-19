@@ -71,7 +71,7 @@ pub(crate) struct Config {
     )]
     direct_dns_tls_name: String,
     // fake-ip: names outside the whitelist get a stand-in address and are
-    // resolved by the residential proxy. On unless set to false; the default
+    // resolved by the residential proxy. Off unless set to true; the default
     // is not written.
     #[serde(
         default = "default_fake_ip",
@@ -115,11 +115,11 @@ fn is_default_direct_dns_tls_name(value: &String) -> bool {
 }
 
 fn default_fake_ip() -> bool {
-    true
+    false
 }
 
 fn is_default_fake_ip(value: &bool) -> bool {
-    *value
+    !*value
 }
 
 fn default_health_domain() -> String {
@@ -2535,7 +2535,17 @@ mod tests {
     fn json_fields_are_strict_and_health_domain_has_a_default() {
         let json = r#"{"first_hop":"127.0.0.1:7892","credential":"fixture","dns_upstream":"8.8.8.8:443","dns_tls_name":"dns.google","direct_ips":[],"direct_domains":[],"direct_suffixes":[]}"#;
         let config: Config = serde_json::from_str(json).unwrap();
-        assert_eq!(Validated::new(config).unwrap().health_domain, "ippure.com");
+        assert_eq!(
+            Validated::new(config.clone()).unwrap().health_domain,
+            "ippure.com"
+        );
+        assert!(!config.fake_ip);
+        assert!(
+            serde_json::to_value(config)
+                .unwrap()
+                .get("fake_ip")
+                .is_none()
+        );
         assert!(
             serde_json::from_str::<Config>(&json.replace("\"credential\":", "\"unknown\":"))
                 .is_err()

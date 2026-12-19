@@ -146,9 +146,9 @@ pub(crate) fn profile_fields(scope: SaveScope) -> impl Iterator<Item = ProfileFi
         .filter(move |field| field.scope() == scope)
 }
 
-/// 已保存的策略开没开远端解析（fake-ip）。策略里没有这个字段就是开着。
+/// 已保存的策略开没开远端解析（fake-ip）。策略里没有这个字段就是关着。
 pub(crate) fn saved_fake_ip(saved: &Value) -> bool {
-    saved["fake_ip"].as_bool().unwrap_or(true)
+    saved["fake_ip"].as_bool().unwrap_or(false)
 }
 
 /// 已保存的值在输入框里显示成什么文字；也用来判断输入框有没有改过。
@@ -344,11 +344,11 @@ pub(crate) fn save_request(
     if let PageDraft::Settings { fake_ip } = page
         && let Some(profile) = profile.as_object_mut()
     {
-        // 开着是默认值，不写。
+        // 关着是默认值，不写。
         if fake_ip {
-            profile.remove("fake_ip");
+            profile.insert("fake_ip".into(), Value::Bool(true));
         } else {
-            profile.insert("fake_ip".into(), Value::Bool(false));
+            profile.remove("fake_ip");
         }
     }
     json!({
@@ -649,23 +649,23 @@ mod tests {
     }
 
     #[test]
-    fn the_fake_ip_switch_is_written_only_when_off_and_only_by_the_settings_page() {
+    fn the_fake_ip_switch_is_written_only_when_on_and_only_by_the_settings_page() {
         let off = request(PageDraft::Settings { fake_ip: false });
-        assert_eq!(off["profile"]["fake_ip"], json!(false));
+        assert!(off["profile"].get("fake_ip").is_none());
         let on = request(PageDraft::Settings { fake_ip: true });
-        assert!(on["profile"].get("fake_ip").is_none());
-        assert!(saved_fake_ip(&json!({})));
-        assert!(!saved_fake_ip(&json!({"fake_ip": false})));
-        // The rules page keeps a saved `false` as it is.
+        assert_eq!(on["profile"]["fake_ip"], json!(true));
+        assert!(!saved_fake_ip(&json!({})));
+        assert!(saved_fake_ip(&json!({"fake_ip": true})));
+        // The rules page keeps a saved `true` as it is.
         let mut profile = saved();
-        profile["fake_ip"] = json!(false);
+        profile["fake_ip"] = json!(true);
         let revision = json!("7");
         let record = Saved {
             profile: &profile,
             revision: &revision,
         };
         let request = save_request(&record, PageDraft::Policy, draft);
-        assert_eq!(request["profile"]["fake_ip"], json!(false));
+        assert_eq!(request["profile"]["fake_ip"], json!(true));
     }
 
     #[test]
