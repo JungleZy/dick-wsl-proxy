@@ -21,7 +21,7 @@ if [[ ${1:-} == --clean ]]; then
     exit 0
 fi
 if [[ $# != 0 ]]; then printf 'Unknown argument: %s\n' "$1" >&2; exit 2; fi
-for tool in cargo rustc python3 apt-get dpkg-deb wslpath powershell.exe; do
+for tool in cargo rustc python3 apt-get dpkg-deb wslpath; do
     command -v "$tool" >/dev/null || { printf 'Missing prerequisite: %s\n' "$tool" >&2; exit 1; }
 done
 stdlib=$(rustc --print target-libdir --target x86_64-pc-windows-gnu)

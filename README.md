@@ -98,7 +98,7 @@ UDP 不直连是有意为之：网页可以借白名单里的 STUN 服务器，�
 - 在目标的 `/etc/wsl.conf` 写 `[time] useWindowsTimezone=false`，不然下次 WSL 启动目标时会改回 Windows 的时区；
 - 然后只重启这个发行版，里面正在运行的程序都会被结束。时区本来就对，也照样重启。
 
-**保留原有的 Windows 互操作设置。** 重启前，控制器检查目标默认 `PATH` 里有哪些 Windows 工具，按需以 root 安装 `/usr/local/lib/wsl-proxy-time-query`，并在 `/usr/local/bin` 建立对应的同名链接。通过这些链接按名称调用时，下列独立查询使用 WSL 的系统时区。Windows 的时区和 UTC 时钟保持原样。
+**保留原有的 Windows 互操作设置。** 重启前，控制器检查目标默认 `PATH` 里有哪些 Windows 工具，按需以 root 安装 `/usr/local/lib/wsl-proxy-time-query`，并在 `/usr/local/bin` 建立对应的同名链接。通过这些链接按名称调用时，下列独立查询由 WSL 内的固定实现直接回答，绝不会启动宿主 PowerShell。Windows 的时区和 UTC 时钟保持原样。
 
 | 从 WSL 调用 | 覆盖的查询示例 |
 | --- | --- |
@@ -106,7 +106,7 @@ UDP 不直连是有意为之：网页可以借白名单里的 STUN 服务器，�
 | `cmd.exe /c` | `tzutil /g`、`date /t`、`time /t`、`echo %DATE% %TIME%`。日期用 `YYYY-MM-DD`，时间用 24 小时制 |
 | `powershell.exe -Command` 或 `pwsh.exe -Command` | `Get-TimeZone`、`(Get-TimeZone).Id`、`[TimeZoneInfo]::Local.Id`、`Get-Date`、`Get-Date -Format o`、`[DateTimeOffset]::Now.Offset.TotalMinutes`。单独的 `[DateTimeOffset]::Now` 输出带偏移的 ISO 时间 |
 
-**仍可能读到宿主时区**的调用包括直接指定 Windows 程序路径、绕开链接的 `PATH` 或大小写写法、交互会话、脚本文件、编码命令、复合命令和未匹配的表达式。未匹配的参数原样交给原程序。Windows 程序内部调用系统 API、读取注册表也不受影响。Linux 程序仍可自行指定 `TZ`。
+**仍可能读到宿主时区**的调用包括直接指定 Windows 程序路径、绕开链接的 `PATH` 或大小写写法、交互会话、脚本文件、编码命令和其他 Windows 程序。通过受管链接调用的 PowerShell 或 `pwsh` 只允许上表中的固定只读查询，其他参数返回拒绝且不启动宿主解释器。`cmd.exe /c` 中出现 PowerShell 或 `pwsh` 也会被拒绝。Linux 程序仍可自行指定 `TZ`。
 
 查不到出口时区、目标缺时区数据、需要的 Windows 时区映射缺失或文件冲突时，不启动接管，不覆盖用户的同名文件。重启后还会用发行版默认用户核对时区文件、进程偏移、脚本和命令路径。核对失败会中止接管，已写入的配置会保留。
 
@@ -174,7 +174,7 @@ SHA-256 校验值只能证明文件完整，不能证明是谁发布的。v0.1.1
 
 发布流水线在推送 `v*` tag 时运行：在 GitHub 的 Windows 构建机上原生编译，跑完格式检查、clippy、全部测试、导入表检查和安装冒烟测试后打包，发布到 [GitHub Releases](https://github.com/JungleZy/dick-wsl-proxy/releases)。每个版本附两个文件：
 
-- `wsl-proxy-<版本>-windows-x64.zip`：两个 EXE、安装与卸载脚本、构建记录和第三方许可证清单；
+- `wsl-proxy-<版本>-windows-x64.zip`：三个 EXE、构建记录和第三方许可证清单；
 - `wsl-proxy-<版本>-windows-x64.zip.sha256`：校验值。
 
 在 PowerShell 里：
@@ -191,25 +191,25 @@ Expand-Archive .\wsl-proxy-<版本>-windows-x64.zip -DestinationPath .\wsl-proxy
 cd .\wsl-proxy-<版本>
 
 # 3. 安装到当前用户，默认位置 %LOCALAPPDATA%\Programs\WslProxy
-.\install.ps1
+ .\wsl-proxy-installer.exe install
 ```
 
-- 在允许运行该脚本的普通 PowerShell 里执行，不需要管理员权限。不要为此改执行策略来绕过本机限制。
-- 可以用 `-InstallDir` 指定其他位置。目录有限制：本地盘、不超过 180 个字符、父目录归当前用户、SYSTEM 或 Administrators 所有。完整条件见 [M5 发布说明](docs/plans/m5/README.md)。
+- 安装器是 Rust 原生程序，不执行 PowerShell，不需要管理员权限。
+- 可以用 `--install-dir` 指定其他位置。目录有限制：本地盘、不超过 180 个字符、父目录归当前用户、SYSTEM 或 Administrators 所有。完整条件见 [M5 发布说明](docs/plans/m5/README.md)。
 - 安装器只复制文件：不建快捷方式、不改 PATH、不写注册表。装完请打开安装目录里的 `wsl-proxy-desktop.exe`。
 
 ### 升级与卸载
 
 1. **先停止接管，再关窗。** 安装器在有接管进行中、需要恢复、或安装目录里的桌面窗口还开着时会拒绝操作，而且从不结束任何进程。
-2. **升级**：0.1.11 之后的版本可以在桌面端一键升级，见下文[检查更新与一键升级](#检查更新与一键升级)。手动升级：在新包的解压目录里，对同一个 `-InstallDir` 运行 `.\install.ps1`。降级默认拒绝，要加 `-AllowDowngrade`。
-3. **卸载**：在解压目录里运行 `.\uninstall.ps1`。卸载只删程序文件，下面三样会留下：
+2. **升级**：0.1.11 之后的版本可以在桌面端一键升级，见下文[检查更新与一键升级](#检查更新与一键升级)。手动升级：在新包的解压目录里，对同一个安装目录运行 ` .\wsl-proxy-installer.exe install --install-dir <目录>`。降级默认拒绝，要加 `--allow-downgrade`。
+3. **卸载**：在解压目录里运行 ` .\wsl-proxy-installer.exe uninstall --install-dir <目录>`。卸载只删程序文件，下面三样会留下：
    - 安装目录里的 `desktop.sqlite`，含明文住宅密码；
    - `%LOCALAPPDATA%\WSLProxyLab`，里面是控制锁、恢复记录和 DNS 别名账本；
    - 开机自启的注册表项。所以卸载前请先在「设置 › 桌面运行」关掉开机自启。
 
    要彻底清除，就手动删掉前两个目录。
-4. 后台以管理员身份运行时，普通权限的 PowerShell 连不上它，安装器会报控制锁被占用、不改任何文件；这时在管理员 PowerShell 里运行脚本。
-5. 文件替换中途被打断时，从完整的解压目录加 `-Recover` 重跑同一条命令。
+4. 后台以管理员身份运行时，普通权限的安装器连不上它，安装器会报控制锁被占用、不改任何文件；这时在管理员命令行运行原生安装器。
+5. 文件替换中途被打断时，从完整的解压目录加 `recover` 重跑同一条命令。
 
 ### 自行编译
 
@@ -297,15 +297,15 @@ WSL 冷启动或重启后，共享内核可能还没加载所需的模块。启�
 
 - **检查**：打开程序 15 秒后查一次 GitHub 上的新版本，之后每天一次；也可以点「检查更新」。配置了宿主 SOCKS5 就经它查，连不上再直连，不经住宅代理。每次检查都会让 GitHub 看到你的出口 IP；不想让程序自己联网，就关掉「自动检查更新」。
 - **提醒**：发现新版本时弹一次提醒，底部状态栏版本号旁边显示「有新版本」。
-- **升级**：点「升级到 vX」并确认后，程序下载安装包（约 11 MB）、核对发布页公布的 SHA-256，然后关闭窗口，运行新包里的 `install.ps1`，装好后自动重新打开，并显示升级结果。窗口关闭后通常要一两分钟才重新打开，期间看不到进度；不要自己打开程序，否则安装器会拒绝这次升级（打开的窗口会显示原因）。
+- **升级**：点「升级到 vX」并确认后，程序下载安装包（约 11 MB）、核对发布页公布的 SHA-256，然后关闭窗口，运行新包里的 `wsl-proxy-installer.exe`，装好后自动重新打开，并显示升级结果。窗口关闭后通常要一两分钟才重新打开，期间看不到进度；不要自己打开程序，否则安装器会拒绝这次升级（打开的窗口会显示原因）。
 
-能一键升级的条件如下。前两条不满足时，「升级」按钮置灰，旁边写明原因；执行策略在点了「升级」之后才检查，不允许时提示原因，不会下载：
+能一键升级的条件如下。前两条不满足时，「升级」按钮置灰，旁边写明原因：
 
 - 没有接管、也不需要恢复（先在首页停止接管）；
-- 当前程序是用 `install.ps1` 装的（直接解压运行或自己编译的不行）；
-- PowerShell 当前的执行策略允许运行本机脚本（RemoteSigned、Unrestricted 或 Bypass）。程序不会为此改执行策略或绕过它；策略是 Restricted 时，请从发布页手动升级。
+- 当前程序是用 `wsl-proxy-installer.exe` 装的（直接解压运行或自己编译的不行）；
+- 安装器使用 Rust 原生代码，不依赖 PowerShell 执行策略。
 
-安装包没有签名：SHA-256 只能发现下载损坏，证明不了发布者是谁，这和手动从发布页下载是同一个信任前提。升级只替换程序文件，配置库、开机自启和恢复记录都保留。升级没有完成时，重新打开的窗口会给出原因和可以手动运行的命令；文件替换中途中断时，程序不会自己重新打开，弹窗里给出 `-Recover` 命令。详见 [M8](docs/plans/m8/README.md)。
+安装包没有签名：SHA-256 只能发现下载损坏，证明不了发布者是谁，这和手动从发布页下载是同一个信任前提。升级只替换程序文件，配置库、开机自启和恢复记录都保留。升级没有完成时，重新打开的窗口会给出原因和可以手动运行的命令；文件替换中途中断时，程序不会自己重新打开，弹窗里给出 `recover` 命令。详见 [M8](docs/plans/m8/README.md)。
 
 ### 环境管理
 
@@ -570,8 +570,8 @@ src/                  控制器 wsl-proxyctl
   environment*          发行版管理与时区同步
   guest/                在目标里运行的脚本：规则、预检、内核准备、探测
 desktop/              GPUI 桌面端 wsl-proxy-desktop
-packaging/windows/    install.ps1、uninstall.ps1、common.ps1
-scripts/              打包、构建记录、导入表检查、发布说明、安装冒烟测试
+packaging/windows/    Rust 原生安装器的发布说明与辅助资源
+scripts/              打包、构建记录、导入表检查、发布说明、安装冒烟测试和资源采样
 .github/workflows/    release.yml 发布流水线
 CHANGELOG.md          每个版本的中文变更，发布说明的「变更」取自这里
 docs/                 架构、决策、开发计划、讨论、审查

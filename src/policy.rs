@@ -19,7 +19,7 @@ mod http_connect;
 pub(crate) mod profile;
 mod residential_probe;
 pub(crate) use dialer::ChainTarget;
-use dialer::Dialer;
+use dialer::{Dialer, ResidentialPath};
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Why a UDP chain is refused when the residential proxy is an HTTP proxy.
 pub(crate) const RESIDENTIAL_HTTP_NO_UDP: &str = "residential HTTP proxy cannot relay UDP";
@@ -84,6 +84,15 @@ pub(crate) struct Config {
     _legacy_tunnel_pool_max: Option<serde_json::Value>,
     #[serde(default, skip_serializing, rename = "tunnel_pool_demand_seconds")]
     _legacy_tunnel_pool_demand: Option<serde_json::Value>,
+}
+
+impl Config {
+    pub(crate) fn first_hop_port(&self) -> Option<u16> {
+        self.first_hop
+            .parse::<std::net::SocketAddrV4>()
+            .ok()
+            .map(|address| address.port())
+    }
 }
 
 const DEFAULT_DIRECT_DNS_UPSTREAM: &str = "223.5.5.5:443";
@@ -208,19 +217,20 @@ impl Drop for Policy {
 /// The largest datagram a UDP socket can return.
 const MAX_UDP_DATAGRAM: usize = 65_535;
 
-/// A nested SOCKS5 UDP relay. The first-hop relay carries an inner SOCKS5
-/// datagram addressed to the residential relay, so the residential proxy's
-/// UDP association remains behind the configured first hop.
+/// A SOCKS5 UDP relay. In first-hop mode the first-hop relay carries an inner
+/// SOCKS5 datagram addressed to the residential relay. In direct mode the
+/// socket sends the residential envelope itself.
 pub(crate) struct UdpChain {
     socket: UdpSocket,
-    /// The residential server's UDP relay, as the first hop is told it.
-    residential_relay: UdpTarget,
+    /// The residential server's UDP relay, as the first hop is told it. It is
+    /// absent when the socket is talking directly to the residential relay.
+    residential_relay: Option<UdpTarget>,
     target: UdpTarget,
     /// Kept alive as long as the association, e.g. a fake-ip lease.
     _held: Option<Box<dyn std::any::Any + Send + Sync>>,
     // Keep both TCP UDP-ASSOCIATE control channels alive for the lifetime of
     // the UDP mapping. They are intentionally opaque after the handshake.
-    _first_control: TcpStream,
+    _first_control: Option<TcpStream>,
     _residential_control: TcpStream,
 }
 
@@ -379,6 +389,17 @@ impl UdpChain {
         Ok(payload)
     }
 
+    fn parse_direct_packet<'a>(bytes: &'a [u8], target: &UdpTarget) -> io::Result<&'a [u8]> {
+        let (source, payload) = Self::split_layer(bytes)?;
+        if !target.accepts(source) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected residential SOCKS5 UDP source",
+            ));
+        }
+        Ok(payload)
+    }
+
     pub(crate) fn send(&self, payload: &[u8]) -> io::Result<usize> {
         if payload.len() > 65_487 {
             return Err(io::Error::new(
@@ -386,9 +407,14 @@ impl UdpChain {
                 "nested SOCKS5 UDP payload is too large",
             ));
         }
-        let outer = self.residential_relay.wrap(&self.target.wrap(payload));
-        let sent = self.socket.send(&outer)?;
-        if sent == outer.len() {
+        let inner = self.target.wrap(payload);
+        let packet = if let Some(relay) = self.residential_relay.as_ref() {
+            relay.wrap(&inner)
+        } else {
+            inner
+        };
+        let sent = self.socket.send(&packet)?;
+        if sent == packet.len() {
             Ok(payload.len())
         } else {
             Err(io::Error::new(
@@ -415,9 +441,12 @@ impl UdpChain {
             return Ok(size);
         }
         let size = self.socket.recv(buffer)?;
-        let payload =
-            Self::parse_packet(&buffer[..size], &self.residential_relay, &self.target)?.len();
-        // The payload is always the tail of the datagram, after both headers.
+        let payload = match &self.residential_relay {
+            Some(relay) => Self::parse_packet(&buffer[..size], relay, &self.target)?.len(),
+            None => Self::parse_direct_packet(&buffer[..size], &self.target)?.len(),
+        };
+        // The payload is always the tail of the datagram, after one or two
+        // SOCKS5 UDP headers.
         buffer.copy_within(size - payload..size, 0);
         Ok(payload)
     }
@@ -585,6 +614,23 @@ impl Policy {
         })
     }
 
+    /// Prefer a direct transport to the residential proxy when it answers a
+    /// real login and CONNECT from Windows. The final destination still sees
+    /// the residential proxy's exit, because this path never dials the target
+    /// directly. The selection is fixed for the takeover.
+    pub(crate) fn prefer_direct_residential(&self) -> bool {
+        if self.probe_direct().is_ok() {
+            self.dialer.use_direct();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn residential_path(&self) -> &'static str {
+        self.dialer.path().as_str()
+    }
+
     pub(crate) fn limits(&self) -> Limits {
         self.limits
     }
@@ -594,7 +640,7 @@ impl Policy {
     /// to the next one: the desktop shows the address the exit check is
     /// against, not the one saved since. Never the username or password.
     pub(crate) fn public_summary(&self) -> serde_json::Value {
-        serde_json::json!({"first_hop":self.first_hop,"residential":self.residential.endpoint().to_string(),"residential_protocol":self.residential.protocol().as_str(),"credential":self.credential_ref,"dns_upstream":self.dns_upstream,"dns_tls_name":self.dns_tls_name,"health_domain":self.health_domain,"tunnels":self.dialer.report()})
+        serde_json::json!({"first_hop":self.first_hop,"residential":self.residential.endpoint().to_string(),"residential_protocol":self.residential.protocol().as_str(),"residential_path":self.residential_path(),"credential":self.credential_ref,"dns_upstream":self.dns_upstream,"dns_tls_name":self.dns_tls_name,"health_domain":self.health_domain,"tunnels":self.dialer.report()})
     }
 
     /// Whether `ip` is the residential server's own address; `None` when the
@@ -612,8 +658,8 @@ impl Policy {
         self.residential.endpoint().address() == Some(dest)
     }
 
-    /// Establishes first-hop SOCKS5 -> authenticated residential proxy (SOCKS5
-    /// or HTTP CONNECT) -> literal IPv4.
+    /// Establishes the selected path to an authenticated residential proxy
+    /// (SOCKS5 or HTTP CONNECT) -> literal IPv4.
     /// The single deadline covers both handshakes, including partial reads and writes.
     pub fn chain(&self, dest: SocketAddrV4) -> Result<TcpStream, String> {
         if dest == self.first_hop
@@ -660,9 +706,10 @@ impl Policy {
             .chain(&ChainTarget::Address(SocketAddr::V6(dest)))
     }
 
-    /// Establishes a nested SOCKS5 UDP association for a non-whitelisted UDP
-    /// destination. The first relay transports the residential relay's own
-    /// SOCKS5 UDP envelope, so neither hop is bypassed.
+    /// Establishes a SOCKS5 UDP association for a non-whitelisted UDP
+    /// destination. In first-hop mode the first relay transports the
+    /// residential relay's own SOCKS5 UDP envelope. Direct mode uses one
+    /// residential envelope.
     /// The same nested association to a name the residential proxy resolves
     /// itself (fake-ip).
     pub(crate) fn chain_udp_name(&self, name: &str, port: u16) -> Result<UdpChain, String> {
@@ -694,6 +741,9 @@ impl Policy {
         // bytes, credentials least of all, must not reach it.
         if self.residential.protocol() == credential::Protocol::Http {
             return Err(RESIDENTIAL_HTTP_NO_UDP.into());
+        }
+        if self.dialer.path() == ResidentialPath::Direct {
+            return self.associate_direct(target);
         }
         let deadline = Instant::now() + SETUP_TIMEOUT;
         let mut first_control =
@@ -752,10 +802,53 @@ impl Policy {
             .map_err(|_| "cannot configure nested UDP socket".to_string())?;
         Ok(UdpChain {
             socket,
-            residential_relay,
+            residential_relay: Some(residential_relay),
             target,
             _held: None,
-            _first_control: first_control,
+            _first_control: Some(first_control),
+            _residential_control: residential_control,
+        })
+    }
+
+    fn associate_direct(&self, target: UdpTarget) -> Result<UdpChain, String> {
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let mut residential_control = self.dialer.open_residential(deadline)?;
+        residential_control
+            .set_nodelay(true)
+            .map_err(|_| "cannot configure direct residential UDP control socket")?;
+        negotiate_no_auth(&mut residential_control, deadline)?;
+        send(&mut residential_control, &[5, 1, 2], deadline)?;
+        expect(
+            &mut residential_control,
+            &[5, 2],
+            deadline,
+            "residential UDP authentication method rejected",
+        )?;
+        let mut packet = AuthPacket([0; 513]);
+        let len = self.residential.auth_packet(&mut packet.0);
+        send(&mut residential_control, &packet.0[..len], deadline)?;
+        expect(
+            &mut residential_control,
+            &[1, 0],
+            deadline,
+            "residential UDP authentication rejected",
+        )?;
+        let bound = udp_associate(&mut residential_control, deadline, "residential")?;
+        let relay = direct_udp_relay(self.residential.endpoint(), bound, deadline)?;
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .map_err(|error| format!("bind direct UDP socket: {error}"))?;
+        socket
+            .connect(SocketAddr::V4(relay))
+            .map_err(|error| format!("connect direct UDP relay: {error}"))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|_| "cannot configure direct UDP socket".to_string())?;
+        Ok(UdpChain {
+            socket,
+            residential_relay: None,
+            target,
+            _held: None,
+            _first_control: None,
             _residential_control: residential_control,
         })
     }
@@ -822,8 +915,8 @@ impl Policy {
         self.fake_ip
     }
 
-    /// The DoH upstream and TLS name whitelisted names are resolved through,
-    /// dialled directly rather than through the chain; `None` when disabled.
+    /// Direct DoH settings for whitelisted names. The DNS resolver falls back
+    /// to the residential chain when this optional path is unavailable.
     pub fn direct_dns(&self) -> Option<(SocketAddrV4, &str)> {
         self.direct_dns
             .as_ref()
@@ -1127,6 +1220,30 @@ fn residential_relay(server: &Endpoint, bound: SocketAddrV4) -> UdpTarget {
     UdpTarget::Address(SocketAddr::V4(address))
 }
 
+/// Resolves the UDP socket's peer for a direct residential association. The
+/// SOCKS5 envelope itself still carries the target only, so this address is
+/// separate from the relay source validation used for replies.
+fn direct_udp_relay(
+    server: &Endpoint,
+    bound: SocketAddrV4,
+    deadline: Instant,
+) -> Result<SocketAddrV4, String> {
+    if !bound.ip().is_unspecified() {
+        return Ok(bound);
+    }
+    match server {
+        Endpoint::Address(server) => Ok(SocketAddrV4::new(*server.ip(), bound.port())),
+        Endpoint::Name(..) => dialer::direct_addresses(server, deadline)
+            .map_err(|_| {
+                "residential UDP relay hostname could not be resolved directly".to_owned()
+            })?
+            .into_iter()
+            .next()
+            .map(|address| SocketAddrV4::new(*address.ip(), bound.port()))
+            .ok_or_else(|| "residential UDP relay hostname could not be resolved directly".into()),
+    }
+}
+
 /// The relay address a UDP ASSOCIATE reply names, which may be unspecified.
 fn udp_associate(
     stream: &mut TcpStream,
@@ -1392,6 +1509,25 @@ mod tests {
     }
 
     #[test]
+    fn a_successful_direct_residential_probe_selects_the_direct_runtime_path() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_endpoint = endpoint(&first);
+        drop(first);
+        let residential = crate::loopback::Server::start(|mut stream| {
+            assert_eq!(read::<3>(&mut stream), [5, 1, 2]);
+            stream.write_all(&[5, 2]).unwrap();
+            read_credentials(&mut stream);
+            stream.write_all(&[1, 0]).unwrap();
+            request(&mut stream, "8.8.8.8:443".parse().unwrap());
+            success(&mut stream);
+        });
+        let policy = policy(first_endpoint, residential.address());
+        assert!(policy.prefer_direct_residential());
+        assert_eq!(policy.public_summary()["residential_path"], "direct");
+        drop(residential);
+    }
+
+    #[test]
     fn the_running_summary_names_the_residential_endpoint_but_not_the_login() {
         let summary = policy(
             "127.0.0.1:18080".parse().unwrap(),
@@ -1637,6 +1773,78 @@ mod tests {
         assert_eq!(&full[..6], b"second");
         drop(chain);
         relay.join().unwrap();
+        control.join().unwrap();
+    }
+
+    #[test]
+    fn direct_udp_association_uses_one_residential_envelope_without_the_first_hop() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_endpoint = endpoint(&first);
+        drop(first);
+        let residential = TcpListener::bind("127.0.0.1:0").unwrap();
+        let residential_endpoint = endpoint(&residential);
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_endpoint = match relay.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            _ => unreachable!(),
+        };
+        let target: SocketAddrV4 = "203.0.113.9:443".parse().unwrap();
+        let policy = policy(first_endpoint, residential_endpoint);
+        policy.dialer.use_direct();
+
+        let control = thread::spawn(move || {
+            let mut stream = accept(&residential);
+            assert_eq!(read::<3>(&mut stream), [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+            assert_eq!(read::<3>(&mut stream), [5, 1, 2]);
+            stream.write_all(&[5, 2]).unwrap();
+            read_credentials(&mut stream);
+            stream.write_all(&[1, 0]).unwrap();
+            assert_eq!(&read::<10>(&mut stream)[..4], &[5, 3, 0, 1]);
+            stream
+                .write_all(&[
+                    5,
+                    0,
+                    0,
+                    1,
+                    relay_endpoint.ip().octets()[0],
+                    relay_endpoint.ip().octets()[1],
+                    relay_endpoint.ip().octets()[2],
+                    relay_endpoint.ip().octets()[3],
+                    relay_endpoint.port().to_be_bytes()[0],
+                    relay_endpoint.port().to_be_bytes()[1],
+                ])
+                .unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+        });
+        let relay_worker = thread::spawn(move || {
+            let mut request = [0; 65_535];
+            let (size, client) = relay.recv_from(&mut request).unwrap();
+            assert_eq!(&request[..4], &[0, 0, 0, 1]);
+            assert_eq!(
+                &request[4..10],
+                &[
+                    target.ip().octets()[0],
+                    target.ip().octets()[1],
+                    target.ip().octets()[2],
+                    target.ip().octets()[3],
+                    target.port().to_be_bytes()[0],
+                    target.port().to_be_bytes()[1],
+                ]
+            );
+            let response = UdpChain::packet(target, &request[10..size]);
+            relay.send_to(&response, client).unwrap();
+        });
+
+        let chain = policy.chain_udp(target).unwrap();
+        chain.set_nonblocking(false).unwrap();
+        assert_eq!(chain.send(b"direct-udp").unwrap(), 10);
+        let mut response = [0; 64];
+        assert_eq!(chain.recv(&mut response).unwrap(), 10);
+        assert_eq!(&response[..10], b"direct-udp");
+        drop(chain);
+        relay_worker.join().unwrap();
         control.join().unwrap();
     }
 

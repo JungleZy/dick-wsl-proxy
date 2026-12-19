@@ -4,8 +4,10 @@
 import datetime
 import os
 import re
+import shlex
 import sys
 import time
+from zoneinfo import ZoneInfo
 
 # Replaced with two string literals by the installer.
 ZONES = None
@@ -52,13 +54,72 @@ def cmd_query(args):
     return result[:-4] if pattern.endswith("%f") else result
 
 
+def _offset_text(offset, colon=True):
+    minutes = int(offset.total_seconds() / 60)
+    sign = "+" if minutes >= 0 else "-"
+    minutes = abs(minutes)
+    hours, minutes = divmod(minutes, 60)
+    return f"{sign}{hours:02d}{minutes:02d}" if not colon else f"{sign}{hours:02d}:{minutes:02d}"
+
+
+def _format_dotnet_date(now, pattern):
+    """Format the small, invariant DateTime subset accepted by the shim."""
+    if pattern.lower() == "o":
+        return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond:06d}0" + _offset_text(now.utcoffset())
+    # The documented format is the only one that needs a .NET-specific token
+    # translation. Keep the accepted alphabet intentionally narrow.
+    if pattern == "yyyy-MM-dd HH:mm:ss zzz":
+        return now.strftime("%Y-%m-%d %H:%M:%S ") + _offset_text(now.utcoffset())
+    translated = pattern
+    for source, target in (
+        ("yyyy", "%Y"), ("MM", "%m"), ("dd", "%d"),
+        ("HH", "%H"), ("mm", "%M"), ("ss", "%S"),
+    ):
+        translated = translated.replace(source, target)
+    if "zzz" in translated:
+        translated = translated.replace("zzz", _offset_text(now.utcoffset()))
+    if any(token in translated for token in ("yyyy", "MM", "dd", "HH", "mm", "ss", "zzz")):
+        return None
+    try:
+        return now.strftime(translated)
+    except (ValueError, TypeError):
+        return None
+
+
+def _timezone_property(prop):
+    now, windows_id = guest_now()
+    if not prop or prop.lower() in ("id", "standardname", "daylightname"):
+        return windows_id
+    if prop.lower() == "displayname":
+        return f"(UTC{_offset_text(now.utcoffset())}) {windows_id}"
+    if prop.lower() == "baseutcoffset":
+        offset = now.utcoffset()
+        minutes = int(offset.total_seconds() / 60)
+        sign = "-" if minutes < 0 else ""
+        hours, remainder = divmod(abs(minutes), 60)
+        return f"{sign}{hours:02d}:{remainder:02d}:00"
+    if prop.lower() == "supportsdaylightsavingtime":
+        try:
+            zone = ZoneInfo(ZONES[0])
+            first = datetime.datetime.now(zone)
+            second = (first + datetime.timedelta(days=370)).utcoffset()
+            first = first.utcoffset()
+            return "True" if first != second else "False"
+        except (KeyError, TypeError, ValueError):
+            return "False"
+    return None
+
+
 def powershell_query(args):
-    """Build a fixed native expression only for a complete read-only query."""
-    flags = []
+    """Return output for a complete read-only time query.
+
+    The answer is generated in the guest. This function deliberately never
+    returns a PowerShell expression because executing the host interpreter
+    would provide a direct network escape hatch.
+    """
     while args and args[0].lower() in (
         "-noprofile", "-nop", "-nologo", "-nol", "-noninteractive", "-noni",
     ):
-        flags.append(args[0])
         args = args[1:]
     if args and args[0].lower() in ("-command", "-c"):
         args = args[1:]
@@ -76,13 +137,9 @@ def powershell_query(args):
         text, re.I | re.ASCII,
     )
     if re.fullmatch(r"tzutil(?:\.exe)?\s+/g", text, re.I | re.ASCII):
-        expression = "'" + guest_now()[1].replace("'", "''") + "'"
+        return guest_now()[1]
     elif zone:
-        # Retain Windows localization for the zone's names and standard offset.
-        identifier = guest_now()[1].replace("'", "''")
-        expression = "[TimeZoneInfo]::FindSystemTimeZoneById('" + identifier + "')"
-        if zone[1]:
-            expression += "." + zone[1]
+        return _timezone_property(zone[1])
     elif offset := re.fullmatch(
         r"(?:\[(?:System\.)?DateTimeOffset\]::Now\.Offset|"
         r"(?:\(Get-TimeZone\)|\[(?:System\.)?TimeZoneInfo\]::Local)\.GetUtcOffset\("
@@ -90,7 +147,8 @@ def powershell_query(args):
         r"(\.(?:TotalHours|TotalMinutes))?", text, re.I | re.ASCII,
     ):
         minutes = int(guest_now()[0].utcoffset().total_seconds() / 60)
-        expression = f"[TimeSpan]::FromMinutes({minutes})" + (offset[1] or "")
+        value = minutes / 60 if offset[1] and offset[1].lower().endswith("hours") else minutes
+        return f"{value:g}"
     else:
         date = re.fullmatch(
             r"(?:Get-Date|\(Get-Date\)|\[(?:System\.)?DateTime(?:Offset)?\]::Now)"
@@ -101,19 +159,50 @@ def powershell_query(args):
         if not date:
             return None
         now, _ = guest_now()
-        minutes = int(now.utcoffset().total_seconds() / 60)
-        millis = int(now.timestamp() * 1000)
-        expression = (f"[DateTimeOffset]::FromUnixTimeMilliseconds({millis})"
-                      f".ToOffset([TimeSpan]::FromMinutes({minutes}))")
         pattern = date[1] or date[3] or date[5]
         if pattern:
-            expression += ".ToString('" + pattern + "')"
+            return _format_dotnet_date(now, pattern)
         elif "datetimeoffset" in text.lower():
-            # The default view includes LocalDateTime in the Windows host zone.
-            expression += ".ToString('o')"
+            return _format_dotnet_date(now, "o")
         else:
-            expression += ".DateTime"
-    return flags + ["-Command", expression]
+            return now.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def cmd_powershell_args(args):
+    """Return (program, args) when cmd /c directly launches PowerShell."""
+    while args and args[0].lower() in ("/d", "/s", "/q"):
+        args = args[1:]
+    if not args or args[0].lower() != "/c" or len(args) < 2:
+        return None
+    command = args[1:]
+    # Do not let cmd.exe become an indirect PowerShell launcher. The wrapper
+    # only supports the fixed read-only queries below, so a mention anywhere
+    # in the command line is rejected before the original cmd.exe is started.
+    lowered = " ".join(command).lower()
+    if "powershell" in lowered or re.search(r"(?<![a-z])pwsh(?![a-z])", lowered):
+        direct = True
+    else:
+        direct = False
+    if len(command) == 1:
+        text = command[0].strip()
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+            text = text[1:-1].strip()
+        match = re.fullmatch(
+            r"[\"']?(powershell(?:\.exe)?|pwsh(?:\.exe)?)[\"']?(?:\s+(.*))?",
+            text, re.I | re.S,
+        )
+        if not match:
+            return ("powershell.exe", None) if direct else None
+        rest = match[2] or ""
+        if any(char in rest for char in "&|<>\n\r"):
+            return (match[1], None)
+        try:
+            command = [match[1], *shlex.split(rest, posix=False)]
+        except ValueError:
+            return (match[1], None)
+    if command[0].lower() not in ("powershell.exe", "powershell", "pwsh.exe", "pwsh"):
+        return ("powershell.exe", None) if direct else None
+    return command[0], command[1:]
 
 
 def main(name, args):
@@ -135,8 +224,22 @@ def main(name, args):
         answer = guest_now()[1]
     elif name == "cmd.exe":
         answer = cmd_query(args)
+        if answer is None:
+            powershell = cmd_powershell_args(args)
+            if powershell is not None:
+                command, powershell_args = powershell
+                if powershell_args is None:
+                    print("wsl-proxyctl: unsupported PowerShell command", file=sys.stderr)
+                    return 126
+                answer = powershell_query(powershell_args)
+                if answer is None:
+                    print("wsl-proxyctl: unsupported PowerShell command", file=sys.stderr)
+                    return 126
     elif name in ("powershell.exe", "pwsh.exe"):
-        args = powershell_query(args) or args
+        answer = powershell_query(args)
+        if answer is None:
+            print("wsl-proxyctl: unsupported PowerShell command", file=sys.stderr)
+            return 126
     if answer is not None:
         sys.stdout.write(answer + ("" if name == "tzutil.exe" else "\r\n"))
         return 0

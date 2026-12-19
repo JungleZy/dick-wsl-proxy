@@ -2,15 +2,86 @@
 //! `wslg.exe` 以默认用户启动它，和 WSL 给图形应用建的开始菜单项一样，不弹控制台窗口。
 //! 启动参数由后台在环境里按桌面文件解析好（和应用窗口里点启动走同一段解析）。
 //!
-//! 快捷方式由 Windows 自带的 PowerShell 经 `WScript.Shell` 写；要写的值都放在环境变量里
-//! 传给它，不拼进脚本，应用名里有引号也不会变成命令。
+//! 快捷方式由 Windows Shell 的 `IShellLinkW` COM 接口写入桌面。
 
+use std::ffi::c_void;
 use std::fs;
-use std::os::windows::process::CommandExt as _;
+use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::ptr;
 
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::Foundation::S_OK;
+use windows_sys::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
+};
+use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath};
+use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
+
+const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+const IID_ISHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+const IID_IPERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+
+#[repr(C)]
+struct ShellLink {
+    vtable: *const ShellLinkVtable,
+}
+
+#[repr(C)]
+struct PersistFile {
+    vtable: *const PersistFileVtable,
+}
+
+type QueryInterface = unsafe extern "system" fn(
+    this: *mut c_void,
+    iid: *const GUID,
+    object: *mut *mut c_void,
+) -> HRESULT;
+type AddRef = unsafe extern "system" fn(this: *mut c_void) -> u32;
+type Release = unsafe extern "system" fn(this: *mut c_void) -> u32;
+type SetString = unsafe extern "system" fn(this: *mut ShellLink, value: PCWSTR) -> HRESULT;
+type SetIcon =
+    unsafe extern "system" fn(this: *mut ShellLink, icon_path: PCWSTR, icon_index: i32) -> HRESULT;
+type Save =
+    unsafe extern "system" fn(this: *mut PersistFile, file_name: PCWSTR, remember: BOOL) -> HRESULT;
+
+#[repr(C)]
+struct ShellLinkVtable {
+    query_interface: QueryInterface,
+    add_ref: AddRef,
+    release: Release,
+    _get_path: usize,
+    _get_id_list: usize,
+    _set_id_list: usize,
+    _get_description: usize,
+    set_description: SetString,
+    _get_working_directory: usize,
+    _set_working_directory: SetString,
+    _get_arguments: usize,
+    set_arguments: SetString,
+    _get_hotkey: usize,
+    _set_hotkey: usize,
+    _get_show_cmd: usize,
+    _set_show_cmd: usize,
+    _get_icon_location: usize,
+    set_icon_location: SetIcon,
+    _set_relative_path: usize,
+    _resolve: usize,
+    set_path: SetString,
+}
+
+#[repr(C)]
+struct PersistFileVtable {
+    query_interface: QueryInterface,
+    add_ref: AddRef,
+    release: Release,
+    _get_class_id: usize,
+    _is_dirty: usize,
+    _load: usize,
+    save: Save,
+    _save_completed: usize,
+    _get_cur_file: usize,
+}
 
 /// 建一个快捷方式要的全部信息。
 #[derive(Clone, Debug)]
@@ -38,40 +109,127 @@ pub(crate) fn create(request: &Request) -> Result<PathBuf, String> {
         file_name(&request.app_name),
         file_name(&request.distro)
     );
-    let script = "$ErrorActionPreference = 'Stop'; \
-        $desktop = [Environment]::GetFolderPath('Desktop'); \
-        $path = Join-Path $desktop $env:WPL_SHORTCUT_NAME; \
-        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($path); \
-        $link.TargetPath = $env:WPL_SHORTCUT_TARGET; \
-        $link.Arguments = $env:WPL_SHORTCUT_ARGUMENTS; \
-        $link.IconLocation = $env:WPL_SHORTCUT_ICON; \
-        $link.Description = $env:WPL_SHORTCUT_DESCRIPTION; \
-        $link.Save(); \
-        [Console]::Out.Write($path)";
-    let output = Command::new(super::update::powershell()?)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("WPL_SHORTCUT_NAME", &name)
-        .env("WPL_SHORTCUT_TARGET", &wslg)
-        .env("WPL_SHORTCUT_ARGUMENTS", &arguments)
-        .env("WPL_SHORTCUT_ICON", format!("{},0", icon.display()))
-        .env(
-            "WPL_SHORTCUT_DESCRIPTION",
-            format!("在 WSL 环境 {} 里启动 {}", request.distro, request.app_name),
-        )
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("启动 PowerShell 失败：{error}"))?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        let detail: String = detail.trim().chars().take(200).collect();
-        return Err(format!("写快捷方式失败（{}）：{detail}", output.status));
+    let desktop = known_folder(FOLDERID_Desktop)?;
+    let path = desktop.join(name);
+    let description = format!("在 WSL 环境 {} 里启动 {}", request.distro, request.app_name);
+    write_shortcut(&path, &wslg, &arguments, &icon, &description)?;
+    Ok(path)
+}
+
+fn known_folder(folder: GUID) -> Result<PathBuf, String> {
+    let mut path: PWSTR = ptr::null_mut();
+    // SAFETY: the shell allocates a NUL-terminated path and transfers ownership to this call.
+    let result = unsafe { SHGetKnownFolderPath(&folder, 0, ptr::null_mut(), &mut path) };
+    if result < 0 || path.is_null() {
+        if !path.is_null() {
+            unsafe { CoTaskMemFree(path.cast()) };
+        }
+        return Err(format!("读取桌面目录失败（HRESULT {result:#x}）"));
     }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if path.is_empty() {
-        return Err("写快捷方式失败：PowerShell 没有返回路径".into());
+    // SAFETY: SHGetKnownFolderPath guarantees a valid NUL-terminated UTF-16 allocation.
+    let length = unsafe {
+        let mut length = 0;
+        while *path.add(length) != 0 {
+            length += 1;
+        }
+        length
+    };
+    let value = unsafe { std::slice::from_raw_parts(path, length) };
+    let result = PathBuf::from(String::from_utf16_lossy(value));
+    unsafe { CoTaskMemFree(path.cast()) };
+    Ok(result)
+}
+
+fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+fn wide_str(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn check_hresult(operation: &str, result: HRESULT) -> Result<(), String> {
+    if result == S_OK {
+        Ok(())
+    } else {
+        Err(format!("{operation}失败（HRESULT {result:#x}）"))
     }
-    Ok(PathBuf::from(path))
+}
+
+fn write_shortcut(
+    path: &Path,
+    target: &Path,
+    arguments: &str,
+    icon: &Path,
+    description: &str,
+) -> Result<(), String> {
+    // SAFETY: COM is initialized and uninitialized on this thread, and each returned interface is
+    // released through its documented vtable before the function returns.
+    let initialized = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    if initialized < 0 {
+        return Err(format!(
+            "初始化 Windows Shell COM 失败（HRESULT {initialized:#x}）"
+        ));
+    }
+    let result = (|| unsafe {
+        let mut raw: *mut c_void = ptr::null_mut();
+        check_hresult(
+            "创建 ShellLink",
+            CoCreateInstance(
+                &CLSID_SHELL_LINK,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ISHELL_LINK_W,
+                &mut raw,
+            ),
+        )?;
+        if raw.is_null() {
+            return Err("创建 ShellLink 未返回对象".into());
+        }
+        let link = raw.cast::<ShellLink>();
+        let mut persist_raw: *mut c_void = ptr::null_mut();
+        let query = (*(*link).vtable).query_interface;
+        if let Err(error) = check_hresult(
+            "获取快捷方式持久化接口",
+            query(raw, &IID_IPERSIST_FILE, &mut persist_raw),
+        ) {
+            ((*(*link).vtable).release)(raw);
+            return Err(error);
+        }
+        let persist = persist_raw.cast::<PersistFile>();
+        let target = wide(target.as_os_str());
+        let arguments = wide_str(arguments);
+        let icon = wide(icon.as_os_str());
+        let description = wide_str(description);
+        let operation = || -> Result<(), String> {
+            check_hresult(
+                "设置快捷方式目标",
+                ((*(*link).vtable).set_path)(link, target.as_ptr()),
+            )?;
+            check_hresult(
+                "设置快捷方式参数",
+                ((*(*link).vtable).set_arguments)(link, arguments.as_ptr()),
+            )?;
+            check_hresult(
+                "设置快捷方式图标",
+                ((*(*link).vtable).set_icon_location)(link, icon.as_ptr(), 0),
+            )?;
+            check_hresult(
+                "设置快捷方式说明",
+                ((*(*link).vtable).set_description)(link, description.as_ptr()),
+            )?;
+            let path = wide(path.as_os_str());
+            check_hresult(
+                "保存快捷方式",
+                ((*(*persist).vtable).save)(persist, path.as_ptr(), 1),
+            )
+        }();
+        ((*(*persist).vtable).release)(persist_raw);
+        ((*(*link).vtable).release)(raw);
+        operation
+    })();
+    unsafe { CoUninitialize() };
+    result
 }
 
 /// WSL 自带的 `wslg.exe`：商店版 WSL 装在 `Program Files\WSL` 下。

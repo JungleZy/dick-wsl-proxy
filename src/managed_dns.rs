@@ -41,7 +41,8 @@ mod http;
 use http::read_http;
 use http::{DeadlineStream, post_query};
 mod wire;
-use wire::{Message, direct_answer_usable, finish_answer, reserved};
+use wire::direct_answer_usable;
+use wire::{Message, finish_answer, reserved};
 mod ledger;
 use ledger::AliasLedger;
 mod cache;
@@ -312,9 +313,8 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Where a query is sent. Whitelisted names go to the direct DoH upstream so
-/// they resolve to the addresses the direct path should use; everything else,
-/// and a whitelisted name whose direct upstream fails, goes through the chain.
+/// Where a query is sent. Whitelisted names try the configured direct DoH
+/// upstream first, then use the authenticated chain if that path is down.
 #[derive(Clone, Copy)]
 enum Route<'a> {
     Chain,

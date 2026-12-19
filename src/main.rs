@@ -70,6 +70,15 @@ fn custodian_round(
         return;
     }
     let outcome = round.block().map(|blocked| blocked.bridges);
+    let termination = if outcome.is_err() {
+        Some(host::wsl_command(
+            &["--terminate".into(), round.plan().target.name.clone()],
+            None,
+            Duration::from_secs(30),
+        ))
+    } else {
+        None
+    };
     if last.as_ref() == Some(&outcome) {
         return;
     }
@@ -85,7 +94,7 @@ fn custodian_round(
             Err(error) => (
                 "error",
                 format!(
-                    "后台不在，端口持有进程在目标里断网失败（{error}），目标的新连接可能直连。请尽快重新连接后台并停止接管。"
+                    "后台不在，端口持有进程在目标里断网失败（{error}），已尝试终止目标发行版（结果：{termination:?}）。请尽快重新连接后台并停止接管。"
                 ),
             ),
         };
@@ -113,6 +122,9 @@ fn protection_lost_message(reason: &str) -> String {
         "rules_incomplete" | "rules_missing" => {
             "目标发行版里本次接管的规则已缺失或不完整".to_owned()
         }
+        "container_networks_unavailable" => {
+            "目标发行版的 Docker 网络无法读取，无法确认容器流量仍受住宅代理保护".to_owned()
+        }
         "target_unregistered" => {
             return "目标发行版已被注销，无法再停止或清理它。请在概览页点「放弃本次记录」，并在下次启动接管前执行一次 wsl --shutdown。".into();
         }
@@ -122,7 +134,10 @@ fn protection_lost_message(reason: &str) -> String {
         ),
         _ => "无法再确认本次接管仍然有效".to_owned(),
     };
-    if matches!(kind, "restarted" | "rules_incomplete" | "rules_missing") {
+    if matches!(
+        kind,
+        "restarted" | "rules_incomplete" | "rules_missing" | "container_networks_unavailable"
+    ) {
         // The result of the block has its own log line.
         return format!(
             "{cause}，新连接可能已直连。请查看断网结果。请停止接管并恢复，再重新启动接管。"

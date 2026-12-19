@@ -197,9 +197,16 @@ fn valid_distribution_id(id: &str) -> bool {
         })
 }
 
+/// WSL keeps a non-distribution metadata key beside the GUID-named
+/// registrations. It has no `DistributionName`, `BasePath` or `Version` and
+/// must not make the whole distribution list unreadable.
+fn is_lxss_metadata_key(id: &str) -> bool {
+    id.eq_ignore_ascii_case("InstallStatus")
+}
+
 #[cfg(windows)]
 mod windows {
-    use super::{ControllerLock, Distro, LockError, valid_distribution_id};
+    use super::{ControllerLock, Distro, LockError, is_lxss_metadata_key, valid_distribution_id};
     use std::ffi::OsString;
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Seek, Write};
@@ -234,6 +241,9 @@ mod windows {
         let mut distros = Vec::new();
         for id in root.enum_keys() {
             let id = id.map_err(|error| format!("registry_enumeration_failed: {error}"))?;
+            if is_lxss_metadata_key(&id) {
+                continue;
+            }
             if !valid_distribution_id(&id) {
                 return Err(format!("registry_invalid_distribution_id: {id}"));
             }
@@ -718,7 +728,7 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_distribution_id;
+    use super::{is_lxss_metadata_key, valid_distribution_id};
 
     #[test]
     fn running_list_is_one_registered_name_per_line() {
@@ -761,5 +771,15 @@ mod tests {
         ] {
             assert!(!valid_distribution_id(invalid));
         }
+    }
+
+    #[test]
+    fn ignores_wsl_install_status_metadata_key() {
+        assert!(is_lxss_metadata_key("InstallStatus"));
+        assert!(is_lxss_metadata_key("installstatus"));
+        assert!(!is_lxss_metadata_key(
+            "{01234567-89ab-cdef-0123-456789abcdef}"
+        ));
+        assert!(!is_lxss_metadata_key("UnexpectedMetadata"));
     }
 }

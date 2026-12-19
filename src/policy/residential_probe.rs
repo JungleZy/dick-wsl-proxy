@@ -1,8 +1,9 @@
-//! Tells whether the saved residential proxy answers straight from Windows,
-//! through the first hop, or neither. Takeover traffic always uses the chain;
-//! this probe only reports what each path can do.
+//! Tells whether the saved residential proxy answers directly from Windows,
+//! through the configured first hop, or neither. Both successful paths still
+//! send the final destination through the residential proxy.
 
-use std::net::{SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, SocketAddrV4, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,9 +24,9 @@ type Outcome = Result<(), &'static str>;
 
 impl Policy {
     /// Authenticates to the residential proxy and asks it to CONNECT to the
-    /// DNS upstream, once straight from Windows and once inside the first hop.
-    /// The direct path sends the credentials without the first hop, so the
-    /// desktop asks the user before requesting this.
+    /// DNS upstream once directly from Windows and once through the first hop.
+    /// The direct path is only a transport check. It never connects the final
+    /// website directly, so the website still sees the residential exit.
     pub(crate) fn probe_residential(&self) -> Value {
         let (direct, chained) = thread::scope(|scope| {
             let direct = scope.spawn(|| self.probe_direct());
@@ -42,7 +43,7 @@ impl Policy {
         })
     }
 
-    fn probe_direct(&self) -> Outcome {
+    pub(super) fn probe_direct(&self) -> Outcome {
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let addresses = match self.residential.endpoint() {
             Endpoint::Address(address) => vec![*address],
@@ -52,14 +53,14 @@ impl Policy {
         };
         let mut stream = addresses
             .into_iter()
-            .find_map(|address| open(address, deadline))
+            .find_map(|address| open_first_hop(address, deadline))
             .ok_or("residential_unreachable")?;
         self.residential_handshake(&mut stream, deadline)
     }
 
     fn probe_chained(&self) -> Outcome {
         let deadline = Instant::now() + PROBE_TIMEOUT;
-        let mut stream = open(self.first_hop, deadline).ok_or("first_hop_unreachable")?;
+        let mut stream = open_first_hop(self.first_hop, deadline).ok_or("first_hop_unreachable")?;
         send(&mut stream, &[5, 1, 0], deadline)
             .and_then(|()| expect(&mut stream, &[5, 0], deadline, "rejected"))
             .map_err(|_| "first_hop_rejected")?;
@@ -137,7 +138,7 @@ fn resolve(name: &str, port: u16, deadline: Instant) -> Option<Vec<SocketAddrV4>
         .filter(|found| !found.is_empty())
 }
 
-fn open(endpoint: SocketAddrV4, deadline: Instant) -> Option<TcpStream> {
+fn open_first_hop(endpoint: SocketAddrV4, deadline: Instant) -> Option<TcpStream> {
     let stream =
         TcpStream::connect_timeout(&SocketAddr::V4(endpoint), remaining(deadline).ok()?).ok()?;
     stream.set_nodelay(true).ok()?;

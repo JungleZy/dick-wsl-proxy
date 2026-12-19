@@ -36,7 +36,8 @@ const TIME_WIDTH: f32 = 112.;
 fn route_label(route: Option<&str>) -> (&'static str, u32, u32) {
     match route {
         Some("direct") => ("直连", ROUTE_DIRECT, ROUTE_DIRECT_BG),
-        Some("chain") => ("双跳", TEAL, SUCCESS_BG),
+        Some("residential_direct") => ("住宅直连", TEAL, SUCCESS_BG),
+        Some("chain") => ("代理转发", TEAL, SUCCESS_BG),
         Some("dns") => ("DNS", AMBER, WARNING_BG),
         Some("reject") => ("拒绝", RUST, DANGER_BG),
         _ => ("待判定", MUTED, SURFACE_SOFT),
@@ -69,9 +70,9 @@ fn reason_label(reason: Option<&str>) -> &'static str {
         Some("enumerated_origin") => "诊断目标",
         Some("domain_alias") => "域名例外",
         Some("ip_or_cidr") => "IP / CIDR 例外",
-        Some("allowlist_udp") => "例外的 UDP，走双跳",
-        Some("default_chain") => "默认双跳",
-        Some("fake_ip") => "双跳，住宅解析域名",
+        Some("allowlist_udp") => "例外的 UDP，走代理转发",
+        Some("default_chain") => "默认代理转发",
+        Some("fake_ip") => "代理转发，住宅解析域名",
         Some("system_dns") => "系统 DNS",
         Some("policy_reject") => "策略拒绝",
         Some("metadata_unavailable") => "目标未识别",
@@ -1102,7 +1103,7 @@ fn performance_lines(session: &Value) -> Option<Vec<String>> {
     let dns = &session["dns_stats"];
     if dns.is_object() {
         lines.push(format!(
-            "DNS  缓存命中 {}   直连并发 {} / {}   双跳并发 {} / {}   等待超时 {}",
+            "DNS  缓存命中 {}   直连并发 {} / {}   代理并发 {} / {}   等待超时 {}",
             percent(&dns["cache_hit_rate"]),
             number(&dns["active_direct"]),
             number(&dns["limit_per_route"]),
@@ -1432,7 +1433,8 @@ mod tests {
 
     #[test]
     fn formats_labels_and_quantities_for_the_page() {
-        assert_eq!(route_label(Some("chain")).0, "双跳");
+        assert_eq!(route_label(Some("chain")).0, "代理转发");
+        assert_eq!(route_label(Some("residential_direct")).0, "住宅直连");
         assert_eq!(route_label(None).0, "待判定");
         assert_eq!(stage_label("metadata"), "获取原始目标");
         assert_eq!(ago(59), "59 秒前");

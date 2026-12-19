@@ -884,7 +884,13 @@ fn route_details(
     original: SocketAddrV4,
 ) -> Result<(Route, &'static str), String> {
     let Some(runtime) = runtime else {
+        // A scoped/M1 ingress has no residential policy and is rejected by
+        // the product build. The fixture path remains available to unit tests
+        // that exercise socket ownership and shutdown without a proxy.
+        #[cfg(test)]
         return Ok((Route::Direct(original), "enumerated_origin"));
+        #[cfg(not(test))]
+        return Err("residential_policy_required".into());
     };
     if plan.system_dns == Some(*original.ip()) && original.port() == 53 {
         return Ok((Route::Dns, "system_dns"));
@@ -920,9 +926,11 @@ fn route_details(
         None
     };
     match allowlisted {
+        // The explicit whitelist is the deliberate local-network exception.
+        // It is limited to TCP. UDP stays on the residential path even when
+        // its address is allowlisted, because a direct STUN flow would expose
+        // the Windows source address through WebRTC.
         Some(reason) if protocol == "tcp" => Ok((Route::Direct(actual), reason)),
-        // Allowlisted UDP is never dialled directly: an allowlisted STUN
-        // server would hand any web page the real Windows address (WebRTC).
         Some(_) => Ok((Route::Chain(actual), "allowlist_udp")),
         None => Ok((Route::Chain(actual), "default_chain")),
     }
@@ -946,14 +954,17 @@ fn select_route(
     shared: &Shared,
 ) -> Result<Route, String> {
     let result = route_details(plan, runtime, protocol, original).map(|(route, reason)| {
-        flow.selected(
-            match route {
-                Route::Dns => "dns",
-                Route::Direct(_) => "direct",
-                Route::Chain(_) | Route::ChainName => "chain",
-            },
-            reason,
-        );
+        let route_name = match route {
+            Route::Dns => "dns",
+            Route::Direct(_) => "direct",
+            Route::Chain(_) | Route::ChainName
+                if runtime.is_some_and(|runtime| runtime.policy.residential_path() == "direct") =>
+            {
+                "residential_direct"
+            }
+            Route::Chain(_) | Route::ChainName => "chain",
+        };
+        flow.selected(route_name, reason);
         route
     });
     if result.is_err() {
@@ -1331,6 +1342,13 @@ fn relay_udp(
             stats.stage("policy");
             let (target, chained) =
                 match select_route(&plan, runtime.as_deref(), "udp", origin, stats, &shared) {
+                    #[cfg(not(test))]
+                    Ok(Route::Direct(target)) => {
+                        let _ = target;
+                        shared.record_error("udp", "direct UDP route disabled".into());
+                        continue;
+                    }
+                    #[cfg(test)]
                     Ok(Route::Direct(target)) => (Some(target), None),
                     Ok(Route::Dns) => {
                         stats.stage("dns");
@@ -1440,6 +1458,14 @@ fn relay_udp(
                 let stats = new_stats.expect("new UDP mapping has an accounting record");
                 stats.stage("connect");
                 let target = target.expect("direct UDP route has a target");
+                #[cfg(not(test))]
+                {
+                    let _ = target;
+                    stats.failed();
+                    shared.record_error("udp", "direct UDP route disabled".into());
+                    continue;
+                }
+                #[cfg(test)]
                 let flow = match UdpFlow::connect(origin, target, stats) {
                     Ok(flow) => flow,
                     Err(error) => {
@@ -1447,6 +1473,7 @@ fn relay_udp(
                         continue;
                     }
                 };
+                #[cfg(test)]
                 // Socket creation and UDP connect do not yield this lane. Reuse
                 // this datagram's authorization; replies are checked separately.
                 flows.insert(peer, flow);
@@ -1755,6 +1782,7 @@ struct UdpFlow {
 }
 
 enum UdpTransport {
+    #[cfg(test)]
     Direct(UdpSocket),
     Chain(UdpChain),
 }
@@ -1762,6 +1790,7 @@ enum UdpTransport {
 impl UdpTransport {
     fn send(&self, payload: &[u8]) -> io::Result<usize> {
         match self {
+            #[cfg(test)]
             Self::Direct(socket) => socket.send(payload),
             Self::Chain(chain) => chain.send(payload),
         }
@@ -1769,6 +1798,7 @@ impl UdpTransport {
 
     fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
+            #[cfg(test)]
             Self::Direct(socket) => socket.recv(buffer),
             Self::Chain(chain) => chain.recv(buffer),
         }
@@ -1777,6 +1807,7 @@ impl UdpTransport {
     #[cfg(test)]
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         match self {
+            #[cfg(test)]
             Self::Direct(socket) => socket.set_nonblocking(nonblocking),
             Self::Chain(chain) => chain.set_nonblocking(nonblocking),
         }
@@ -1785,6 +1816,7 @@ impl UdpTransport {
     #[cfg(test)]
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
+            #[cfg(test)]
             Self::Direct(socket) => socket.set_read_timeout(timeout),
             Self::Chain(chain) => chain.set_read_timeout(timeout),
         }
@@ -1793,6 +1825,7 @@ impl UdpTransport {
     #[cfg(test)]
     fn peek(&self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
+            #[cfg(test)]
             Self::Direct(socket) => socket.peek(buffer),
             Self::Chain(chain) => chain.peek(buffer),
         }
@@ -1801,6 +1834,7 @@ impl UdpTransport {
     #[cfg(windows)]
     fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
         match self {
+            #[cfg(test)]
             Self::Direct(socket) => {
                 use std::os::windows::io::AsRawSocket;
                 socket.as_raw_socket()
@@ -1811,6 +1845,7 @@ impl UdpTransport {
 }
 
 impl UdpFlow {
+    #[cfg(test)]
     fn connect(origin: SocketAddrV4, target: SocketAddrV4, stats: Flow) -> io::Result<Self> {
         let result: io::Result<UdpSocket> = (|| {
             let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;

@@ -715,7 +715,12 @@ impl Desktop {
         };
         let heading = format!("{} · {} · 已用 {} 秒", task.name, action, elapsed.as_secs());
         if task.timezone_only
-            || matches!(task.kind, Kind::EnvironmentBackup | Kind::EnvironmentDelete)
+            || matches!(
+                task.kind,
+                Kind::EnvironmentFingerprintReset
+                    | Kind::EnvironmentBackup
+                    | Kind::EnvironmentDelete
+            )
         {
             return Some(
                 div().flex().flex_col().gap_2().child(heading).child(
@@ -1009,6 +1014,109 @@ impl Desktop {
                                         window.close_dialog(cx);
                                         submit_view.update(cx, |this, cx| {
                                             this.backup_dialog_open = false;
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+        });
+    }
+
+    pub(crate) fn open_fingerprint_dialog(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let this = view.read(cx);
+            let target = name.clone();
+            let submit_view = view.clone();
+            let cancel_view = view.clone();
+            dialog
+                .w(px(560.))
+                .title(dialog_title("清理 WSL 环境指纹"))
+                .overlay(true)
+                .overlay_closable(false)
+                .keyboard(false)
+                .close_button(false)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!(
+                                    "将清理 {name} 的 Linux 身份信息。请指定清理后使用的默认用户名和主机名。"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_3()
+                                .child(
+                                    this.compact_field(
+                                        "用户名",
+                                        "fingerprint-username-help",
+                                        "用于 WSL 默认用户；不存在时会创建这个 Linux 用户，已有用户不会删除。",
+                                        &this.fields.fingerprint_username,
+                                    )
+                                    .flex_1()
+                                    .min_w(px(220.)),
+                                )
+                                .child(
+                                    this.compact_field(
+                                        "主机名",
+                                        "fingerprint-hostname-help",
+                                        "写入 /etc/hostname 和 /etc/wsl.conf，大小写按填写内容保留。",
+                                        &this.fields.fingerprint_hostname,
+                                    )
+                                    .flex_1()
+                                    .min_w(px(220.)),
+                                ),
+                        )
+                        .child(alert(
+                            "fingerprint-reset-warning",
+                            AlertTone::Warning,
+                            "会随机重置 machine-id、D-Bus machine-id、SSH 主机密钥和 systemd 随机种子，重写 hosts 文件并清除其中原有的自定义条目，然后重启发行版。环境中运行的程序会被关闭。",
+                        ))
+                        .when_some(this.dialog_error.clone(), |body, error| {
+                            body.child(alert("dialog-error", AlertTone::Error, error))
+                        }),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("fingerprint-reset-cancel")
+                                .icon(design_icon("close", 15., MUTED))
+                                .label("取消")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    cancel_view.update(cx, |this, cx| {
+                                        this.fingerprint_dialog_open = false;
+                                        this.dialog_error = None;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("fingerprint-reset-submit")
+                                .icon(design_icon("refresh", 15., SURFACE))
+                                .label("清理并重置")
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    let submitted = submit_view.update(cx, |this, cx| {
+                                        this.environment_fingerprint_reset_submit(&target, cx)
+                                    });
+                                    if submitted {
+                                        window.close_dialog(cx);
+                                        submit_view.update(cx, |this, cx| {
+                                            this.fingerprint_dialog_open = false;
                                             cx.notify();
                                         });
                                     }
@@ -1674,6 +1782,7 @@ impl Desktop {
                     .item(item("刷新", Self::environment_view))
                     .when_some(change_blocked, |menu, reason| menu.separator().label(reason))
                     .item(item("编辑", Self::environment_edit).disabled(disabled))
+                    .item(item("清理指纹", Self::environment_fingerprint_reset).disabled(disabled))
                     .item(item("备份", Self::environment_backup).disabled(disabled))
                     .separator()
                     .item(item("删除", Self::environment_delete).danger().disabled(disabled))
@@ -1824,6 +1933,7 @@ impl Desktop {
                 "默认用户",
                 environment_facts::default_user(features),
             ))
+            .child(info_cell("主机名", text(features, "hostname", "未读取")))
             .child(info_cell("图形界面", environment_facts::graphics(features)))
             .child(info_cell(
                 "磁盘 已用/上限",
@@ -2108,7 +2218,7 @@ impl Desktop {
                             .child(div().text_sm().child("住宅代理"))
                             .child(info_tip(
                                 "environment-residential-tip",
-                                "这个环境接管时用的住宅代理。协议按服务商给的地址选；HTTP 代理只能转发 TCP。服务器地址填 IPv4 或域名，不带 http:// 和端口；域名由宿主 SOCKS5 解析。",
+                                "这个环境接管时用的住宅代理。协议按服务商给的地址选；HTTP 代理只能转发 TCP。服务器地址填 IPv4 或域名，不带 http:// 和端口；域名按启动时选定的转发路径解析。",
                             )),
                     )
                     .child(
@@ -2283,12 +2393,23 @@ impl Desktop {
                 )
         };
         let summary = if configured {
+            let path = self
+                .session_for(id)
+                .and_then(|session| session["active_policy"]["residential_path"].as_str())
+                .map(|path| match path {
+                    "first_hop" => "宿主 SOCKS5 → 住宅代理",
+                    "direct" => "住宅代理直连",
+                    _ => "启动时自动选择",
+                })
+                .unwrap_or("启动时自动选择")
+                .to_owned();
             div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
                 .child(pair("协议", protocol_label.to_owned()))
                 .child(pair("服务器", server))
+                .child(pair("路径", path))
                 .child(pair("用户名", text_or_dash("username")))
                 .child(pair("密码", text_or_dash("password")))
                 // 入口端口由程序分配，只读显示，排查端口被占用时用得上（决策 47）。
@@ -2316,7 +2437,7 @@ impl Desktop {
                     .child(div().text_sm().child("住宅代理"))
                     .child(info_tip(
                         "environment-takeover-tip",
-                        "这个环境用自己的住宅代理出网，可以和别的环境同时接管。启动前会把它的时区改成住宅出口所在时区并重启它。",
+                        "这个环境用自己的住宅代理出网，可以和别的环境同时接管。白名单 TCP 由 Windows 直连，其他 TCP、UDP 和 DNS 走住宅代理。启动时优先从 Windows 直连住宅端点，直连不可用才经宿主 SOCKS5 双跳；路径在本次接管期间保持不变。启动前会把它的时区改成住宅出口所在时区并重启它。",
                     )),
             )
             .child(summary)
@@ -3139,7 +3260,7 @@ impl Desktop {
                     .child(badge(label, color, background))
                     .child(info_tip(
                         "environment-probe-tip",
-                        "只用已保存的配置，看住宅代理能否从 Windows 直接连上、能否经宿主 SOCKS5 连上。直接连接会把账号密码不经前置代理发出去，点了先确认；Windows 上开着 TUN 或全局代理时，直接连接也可能被它接管。接管始终经宿主 SOCKS5，检测不改变接管方式。",
+                        "只用已保存的配置，检查住宅代理能否从 Windows 直连、能否经宿主 SOCKS5 连接。直连检测会把凭据发给住宅代理商，点检测前会先确认；非白名单网站仍由住宅代理出站。",
                     ))
                     .when_some(checked, |row, checked| {
                         row.child(div().text_sm().text_color(rgb(MUTED)).child(checked))
@@ -3266,7 +3387,7 @@ impl Desktop {
     /// 设置页「关于」分区：logo、名称、版本和一句说明，下面是组成、运行平台和配置库位置。
     /// 版本是这个桌面端编译时的版本；后台状态里没有版本号，这里不显示正在运行的后台版本。
     fn about_page(&self) -> SettingPage {
-        const SUMMARY: &str = "接管选定的 WSL2 发行版新建的出站连接：白名单 TCP 直连，其余经宿主 SOCKS5 和住宅代理两跳出网，任何一跳失败都不会偷偷直连。每个环境用自己的住宅代理，可以同时接管多个环境；其他发行版和 Windows 本身的网络不变。";
+        const SUMMARY: &str = "接管选定的 WSL2 发行版新建的出站连接：白名单 TCP 直连，其余经住宅代理出网；住宅端点可从 Windows 直连或经宿主 SOCKS5 双跳，链路失败就断网。每个环境用自己的住宅代理，可以同时接管多个环境；其他发行版和 Windows 本身的网络不变。";
         let version = env!("CARGO_PKG_VERSION");
         let profile_path: SharedString = self
             .profile_path
@@ -3476,7 +3597,7 @@ impl Desktop {
         let about = self.about_page().group(
             SettingGroup::new()
                 .title("更新")
-                .description("自动检查时，打开程序 15 秒后查一次 GitHub 上的新版本，之后每天一次；配置了宿主 SOCKS5 就经它查，连不上再直连。每次检查都会让 GitHub 看到出口 IP。")
+                .description("自动检查时，打开程序 15 秒后查一次 GitHub 上的新版本，之后每天一次；只经已配置的宿主 SOCKS5，代理不可用就停止，不会直连。每次检查都会让 GitHub 看到代理出口 IP。")
                 .item(setting_row("自动检查更新", move |_| {
                     let view = auto_update_view.clone();
                     Checkbox::new("settings-auto-update")

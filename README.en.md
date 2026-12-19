@@ -98,7 +98,7 @@ On every start of a takeover, after the preflight passes and you confirm, and be
 - `[time] useWindowsTimezone=false` is written into the target's `/etc/wsl.conf`, otherwise WSL would put the Windows timezone back the next time the target starts;
 - only that distribution is restarted, and every program running in it is ended. This happens even when the timezone was already right.
 
-**Windows interop settings stay intact.** Before restarting, the controller looks for the Windows tools below on the target's default `PATH`. For available tools it installs `/usr/local/lib/wsl-proxy-time-query` as root inside the target and creates matching links in `/usr/local/bin`. Calls by name through these links use the WSL system timezone for standalone queries. The Windows timezone and UTC clock stay unchanged.
+**Windows interop settings stay intact.** Before restarting, the controller looks for the Windows tools below on the target's default `PATH`. For available tools it installs `/usr/local/lib/wsl-proxy-time-query` as root inside the target and creates matching links in `/usr/local/bin`. Calls by name through these links use fixed guest-side implementations for the standalone queries below, so they never start the host PowerShell interpreter. The Windows timezone and UTC clock stay unchanged.
 
 | Call from WSL | Examples of supported queries |
 | --- | --- |
@@ -106,7 +106,7 @@ On every start of a takeover, after the preflight passes and you confirm, and be
 | `cmd.exe /c` | `tzutil /g`, `date /t`, `time /t`, `echo %DATE% %TIME%`. Dates use `YYYY-MM-DD` and times use a 24-hour clock |
 | `powershell.exe -Command` or `pwsh.exe -Command` | `Get-TimeZone`, `(Get-TimeZone).Id`, `[TimeZoneInfo]::Local.Id`, `Get-Date`, `Get-Date -Format o`, `[DateTimeOffset]::Now.Offset.TotalMinutes`. A standalone `[DateTimeOffset]::Now` prints an ISO timestamp with the offset |
 
-**The host timezone can still be read** through explicit Windows paths, a different `PATH` or filename case that bypasses the links, interactive sessions, script files, encoded or compound commands, and unrecognized expressions. Unmatched arguments go to the original program unchanged. Windows applications retain access to native APIs and the registry. Linux processes can still set their own `TZ`.
+**The host timezone can still be read** through explicit Windows paths, a different `PATH` or filename case that bypasses the links, interactive sessions, script files, encoded commands, and other Windows applications. PowerShell and `pwsh` calls through the managed links accept only the fixed read-only queries above. Other arguments are rejected without starting the host interpreter, and `cmd.exe /c` commands mentioning PowerShell or `pwsh` are rejected as well. Linux processes can still set their own `TZ`.
 
 The takeover stops before installing rules if the exit lookup fails, timezone data or a required Windows mapping is missing, or a filename conflicts. Existing user files are preserved. After restarting, the controller checks the timezone files, effective offsets, script and command paths as the distribution's default user. A failed check also blocks the takeover and leaves changes already made in place.
 
@@ -174,7 +174,7 @@ The SHA-256 checksum shows the file is intact; it does not identify the publishe
 
 The release pipeline runs when a `v*` tag is pushed. It builds natively on a GitHub Windows runner, runs the format check, clippy, every test, an import-table check and an install smoke test, then packages and publishes a release on [GitHub Releases](https://github.com/JungleZy/dick-wsl-proxy/releases). Each version has two files:
 
-- `wsl-proxy-<version>-windows-x64.zip`: both EXEs, the install and uninstall scripts, the build record and the third-party license inventory;
+- `wsl-proxy-<version>-windows-x64.zip`: three EXEs including the native installer, the build record and the third-party license inventory;
 - `wsl-proxy-<version>-windows-x64.zip.sha256`: the checksum.
 
 In PowerShell:
@@ -191,25 +191,25 @@ Expand-Archive .\wsl-proxy-<version>-windows-x64.zip -DestinationPath .\wsl-prox
 cd .\wsl-proxy-<version>
 
 # 3. Install for the current user, by default to %LOCALAPPDATA%\Programs\WslProxy
-.\install.ps1
+.\wsl-proxy-installer.exe install
 ```
 
-- Run it in a normal PowerShell that is allowed to run the script; no administrator rights are needed. Do not change the execution policy to get around local restrictions.
-- `-InstallDir` picks another location. The directory has limits: a local drive, at most 180 characters, and a parent owned by the current user, SYSTEM or Administrators. See the [M5 release notes](docs/plans/m5/README.md) for the full conditions.
+- The installer is a native Rust program. It does not execute PowerShell and needs no administrator rights.
+- `--install-dir` picks another location. The directory has limits: a local drive, at most 180 characters, and a parent owned by the current user, SYSTEM or Administrators. See the [M5 release notes](docs/plans/m5/README.md) for the full conditions.
 - The installer only copies files: no shortcuts, no PATH change, no registry entries. Afterwards, open `wsl-proxy-desktop.exe` in the install directory.
 
 ### Upgrade and uninstall
 
 1. **Stop the takeover, then close the window.** The installer refuses while a takeover is active or needs recovery, or while the desktop window from the install directory is open, and it never kills a process.
-2. **Upgrade**: versions after 0.1.11 can upgrade themselves from the desktop app; see [Update check and one-click upgrade](#update-check-and-one-click-upgrade). To upgrade by hand, run `.\install.ps1` from the new package's extracted directory against the same `-InstallDir`. Downgrades are refused unless you add `-AllowDowngrade`.
-3. **Uninstall**: run `.\uninstall.ps1` from the extracted directory. It removes only the program files; three things stay behind:
+2. **Upgrade**: versions after 0.1.11 can upgrade themselves from the desktop app; see [Update check and one-click upgrade](#update-check-and-one-click-upgrade). To upgrade by hand, run `.\wsl-proxy-installer.exe install --install-dir <directory>` from the new package's extracted directory. Downgrades are refused unless you add `--allow-downgrade`.
+3. **Uninstall**: run `.\wsl-proxy-installer.exe uninstall --install-dir <directory>` from the extracted directory. It removes only the program files; three things stay behind:
    - `desktop.sqlite` in the install directory, with the residential password in plain text;
    - `%LOCALAPPDATA%\WSLProxyLab`, holding the controller lock, recovery records and the DNS alias ledger;
    - the start-at-login registry entry. Turn off start at login under **Settings › Desktop** before uninstalling.
 
    To remove everything, delete the first two directories by hand.
-4. If the backend runs as administrator, a normal PowerShell cannot reach it; the installer reports that the controller lock is held and changes nothing. Run the script from an administrator PowerShell in that case.
-5. If the file swap is interrupted, rerun the same command with `-Recover` from an intact extracted package.
+4. If the backend runs as administrator, a normal installer cannot reach it; the installer reports that the controller lock is held and changes nothing. Run the native installer from an administrator command prompt in that case.
+5. If the file swap is interrupted, rerun the same command with `recover` from an intact extracted package.
 
 ### Build from source
 
@@ -299,15 +299,15 @@ The "Updates" group under Settings › About:
 
 - **Check**: 15 seconds after the app opens it asks GitHub for a newer release, then once a day; "Check for updates" asks right away. It goes through the host SOCKS5 when one is saved, direct if that fails, never through the residential proxy. Every check shows GitHub your exit IP; turn off "Check for updates automatically" if the app should not go online by itself.
 - **Notice**: a newer release is announced once, and the status bar shows it next to the version.
-- **Upgrade**: after you click "Upgrade to vX" and confirm, the app downloads the package (about 11 MB), checks it against the SHA-256 published with the release, closes its window, runs the new package's `install.ps1`, reopens itself and shows the result. The window usually takes a minute or two to come back, with no progress shown meanwhile; do not open the app yourself, or the installer refuses the upgrade (the open window then shows why).
+- **Upgrade**: after you click "Upgrade to vX" and confirm, the app downloads the package (about 11 MB), checks it against the SHA-256 published with the release, closes its window, runs the new package's `wsl-proxy-installer.exe`, reopens itself and shows the result. The window usually takes a minute or two to come back, with no progress shown meanwhile; do not open the app yourself, or the installer refuses the upgrade (the open window then shows why).
 
-One-click upgrade needs all of these. When either of the first two is missing, the Upgrade button is greyed out with the reason beside it; the execution policy is checked only after you click Upgrade, and if it does not allow scripts the app says so and downloads nothing:
+One-click upgrade needs all of these. When either of the first two is missing, the Upgrade button is greyed out with the reason beside it:
 
 - no takeover is running or waiting for recovery (stop it on the home page first);
-- this copy was installed with `install.ps1` (not unpacked and run in place, not self-built);
-- the effective PowerShell execution policy runs local scripts (RemoteSigned, Unrestricted or Bypass). The app never changes or bypasses the policy; under Restricted, upgrade by hand from the releases page.
+- this copy was installed with `wsl-proxy-installer.exe` (not unpacked and run in place, not self-built);
+- The installer uses native Rust code and does not depend on a PowerShell execution policy.
 
-The package is unsigned: the SHA-256 check catches a broken download but does not prove who published it, the same trust as downloading by hand. Only program files are replaced; the settings database, start-at-login entry and recovery records stay. If the upgrade does not finish, the reopened window explains why and gives the command to run by hand; if replacing files was interrupted, the app does not reopen and a message box gives the `-Recover` command. See [M8](docs/plans/m8/README.md).
+The package is unsigned: the SHA-256 check catches a broken download but does not prove who published it, the same trust as downloading by hand. Only program files are replaced; the settings database, start-at-login entry and recovery records stay. If the upgrade does not finish, the reopened window explains why and gives the command to run by hand; if replacing files was interrupted, the app does not reopen and a message box gives the `recover` command. See [M8](docs/plans/m8/README.md).
 
 ### Environment management
 
@@ -572,8 +572,8 @@ src/                  controller wsl-proxyctl
   environment*          distribution management and timezone sync
   guest/                scripts run inside the target: rules, preflight, kernel preparation, probes
 desktop/              GPUI desktop app wsl-proxy-desktop
-packaging/windows/    install.ps1, uninstall.ps1, common.ps1
-scripts/              packaging, build record, import check, release notes, install smoke test
+packaging/windows/    Native Rust installer documentation and support resources
+scripts/              packaging, build record, import check, release notes, smoke test and resource sampling
 .github/workflows/    release.yml release pipeline
 CHANGELOG.md          per-version change list in Chinese; the release notes take their Changes section from it
 docs/                 architecture, decisions, roadmap, discussions, reviews

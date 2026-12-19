@@ -132,8 +132,6 @@ class PackagingTests(unittest.TestCase):
             crate = root / "local-crate"
             crate.mkdir()
             (crate / "LICENSE-MIT").write_text("Actual test notice text\n", newline="\n")
-            for name in pack.SCRIPTS:
-                (root / "packaging/windows" / name).write_text("# test fixture script\n")
             (root / ".env").write_text("MUST_NOT_BUNDLE=secret")
             (root / "LICENSE").write_text("MIT License\n\nCopyright (c) test fixture\n", newline="\n")
             for name in pack.BINARIES:
@@ -144,7 +142,7 @@ class PackagingTests(unittest.TestCase):
             (root / "metadata.json").write_text(json.dumps(metadata))
             record = {"schema_version": 1, "version": "0.1.1", "target": pack.TARGET, "cargo_lock_sha256": pack.digest((root / "Cargo.lock").read_bytes()), "binaries": {name: {"version": "0.1.1", "sha256": pack.digest(pe())} for name in pack.BINARIES}}
             (root / "record.json").write_text(json.dumps(record))
-            args = argparse.Namespace(backend=root / pack.BINARIES[0], desktop=root / pack.BINARIES[1], version="0.1.1", build_record=root / "record.json", cargo_metadata=root / "metadata.json", output_dir=root / "one", qa_vintage=False)
+            args = argparse.Namespace(backend=root / pack.BINARIES[0], desktop=root / pack.BINARIES[1], installer=root / pack.BINARIES[2], version="0.1.1", build_record=root / "record.json", cargo_metadata=root / "metadata.json", output_dir=root / "one", qa_vintage=False)
             with patch.object(pack, "ROOT", root):
                 pack.assemble(args)
                 with self.assertRaises(ValueError):

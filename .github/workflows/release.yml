@@ -60,7 +60,7 @@ jobs:
       - name: Rust tests (controller and desktop)
         shell: pwsh
         run: |
-          cargo test --locked --workspace 2>&1 | Tee-Object -FilePath ci-logs/cargo-test.txt
+          cargo test --locked --workspace --all-targets 2>&1 | Tee-Object -FilePath ci-logs/cargo-test.txt
           if ($LASTEXITCODE) { exit 1 }
 
       - name: Guest script tests
@@ -136,7 +136,10 @@ jobs:
       - name: Build the release executables
         shell: pwsh
         run: |
-          cargo build --locked --release -p wsl-proxyctl -p wsl-proxy-desktop
+          # Name every shipped target explicitly.  This keeps a newly added
+          # installer/helper binary from silently disappearing from the
+          # release just because Cargo's default target selection changes.
+          cargo build --locked --release -p wsl-proxyctl --bin wsl-proxyctl --bin wsl-proxy-installer -p wsl-proxy-desktop
           if ($LASTEXITCODE) { exit 1 }
           $reported = (& target/release/wsl-proxyctl.exe --version | Out-String).Trim()
           if ($reported -cne 'wsl-proxyctl ${{ steps.version.outputs.version }}') { throw "Backend reports '$reported'" }
@@ -144,7 +147,7 @@ jobs:
       - name: Refuse a dynamically linked C runtime
         shell: pwsh
         run: |
-          python scripts/check-windows-imports.py --json work/imports.json target/release/wsl-proxyctl.exe target/release/wsl-proxy-desktop.exe
+          python scripts/check-windows-imports.py --json work/imports.json target/release/wsl-proxyctl.exe target/release/wsl-proxy-desktop.exe target/release/wsl-proxy-installer.exe
           if ($LASTEXITCODE) { exit 1 }
 
       - name: Package
@@ -155,16 +158,16 @@ jobs:
           # executables link, not the macOS or Linux backends of GPUI.
           cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc > work/cargo-metadata.json
           if ($LASTEXITCODE) { exit 1 }
-          python scripts/build-record.py --version $version --backend target/release/wsl-proxyctl.exe --desktop target/release/wsl-proxy-desktop.exe --output work/build-record.json
+          python scripts/build-record.py --version $version --backend target/release/wsl-proxyctl.exe --desktop target/release/wsl-proxy-desktop.exe --installer target/release/wsl-proxy-installer.exe --output work/build-record.json
           if ($LASTEXITCODE) { exit 1 }
-          python scripts/package-windows.py --backend target/release/wsl-proxyctl.exe --desktop target/release/wsl-proxy-desktop.exe --version $version --build-record work/build-record.json --cargo-metadata work/cargo-metadata.json --output-dir dist
+          python scripts/package-windows.py --backend target/release/wsl-proxyctl.exe --desktop target/release/wsl-proxy-desktop.exe --installer target/release/wsl-proxy-installer.exe --version $version --build-record work/build-record.json --cargo-metadata work/cargo-metadata.json --output-dir dist
           if ($LASTEXITCODE) { exit 1 }
 
       - name: Install smoke test
         shell: pwsh
         run: |
           $version = '${{ steps.version.outputs.version }}'
-          & powershell.exe -NoProfile -File scripts/smoke-install-windows.ps1 -Zip "dist/wsl-proxy-$version-windows-x64.zip" -Version $version -WorkDir "$env:RUNNER_TEMP\wsl-proxy-smoke" -Output work/smoke.json
+          python scripts/smoke-install-windows.py --zip "dist/wsl-proxy-$version-windows-x64.zip" --version $version --work-dir "$env:RUNNER_TEMP\wsl-proxy-smoke" --output work/smoke.json
           if ($LASTEXITCODE) { exit 1 }
 
       - uses: actions/upload-artifact@v4

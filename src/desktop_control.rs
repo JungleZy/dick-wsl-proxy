@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-/// One environment operation (create, edit, back up, delete) running off the
+/// One environment operation (create, edit, fingerprint reset, back up, delete) running off the
 /// request thread. Such an operation can take many minutes; the request
 /// returns at once and the desktop polls `environment_job` for the result.
 struct EnvironmentJob {
@@ -72,6 +72,7 @@ fn blocked_by_environment_job(command: &str, request: &Value, job: &EnvironmentJ
             | "shutdown_daemon"
             | "environment_create"
             | "environment_edit"
+            | "environment_fingerprint_reset"
             | "environment_upgrade"
             | "environment_backup"
             | "environment_delete"
@@ -220,6 +221,14 @@ struct EnvironmentEdit {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct EnvironmentFingerprintReset {
+    name: String,
+    username: String,
+    hostname: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EnvironmentKey {
     name: String,
 }
@@ -295,6 +304,7 @@ fn environment_options(
         password,
         timezone,
         hostname,
+        host_proxy_port: None,
     }
 }
 
@@ -321,20 +331,28 @@ fn profile_path() -> Result<PathBuf, String> {
     desktop_store::path()
 }
 
+/// Package setup runs inside WSL before the new environment is a takeover
+/// target. On hosts with a fake-IP DNS proxy, direct apt connections time out.
+/// Reuse the saved host SOCKS5 port through the WSL NAT gateway instead.
+fn setup_proxy_port() -> Result<u16, String> {
+    let record = desktop_store::ensure(&profile_path()?)?;
+    record
+        .profile
+        .first_hop_port()
+        .ok_or_else(|| "desktop_profile_first_hop_invalid".into())
+}
+
 /// 用已保存的配置检测住宅代理：直连和经宿主 SOCKS5 各走一遍。只读配置库，不碰接管状态。
 /// 结果带上检测时的配置版本，桌面端据此判断结果是否已经过时。
-/// Decision 25: the direct path of the residential check sends the
-/// residential credentials in clear text without the first hop, so the
-/// request must say the user confirmed it, as `wsl_platform_update` does. A
-/// caller of the same account can still pass it; this records intent, it is
-/// not an access control.
+/// The direct path sends residential credentials without the first hop, so the
+/// caller must explicitly confirm it. This controls the diagnostic path only.
 fn residential_probe_confirmed(request: &Value) -> Result<(), crate::command::Failure> {
     if request["confirm"].as_bool() == Some(true) {
         return Ok(());
     }
     Err(crate::command::Failure::new(
         "confirmation_required",
-        "Pass confirm: the direct path sends the residential credentials in clear text without the first hop",
+        "Pass confirm: the direct path sends the residential credentials without the first hop",
     ))
 }
 
@@ -405,6 +423,7 @@ fn log_command(command: &str) -> bool {
             | "export_diagnostics"
             | "environment_create"
             | "environment_edit"
+            | "environment_fingerprint_reset"
             | "environment_backup"
             | "environment_delete"
             | "environment_residential_save"
@@ -498,6 +517,7 @@ fn failed_action(command: &str) -> &'static str {
     match command {
         "environment_create" => "新建环境",
         "environment_edit" => "编辑环境",
+        "environment_fingerprint_reset" => "清理环境指纹",
         "environment_upgrade" => "升级软件包",
         "environment_backup" => "备份环境",
         "environment_delete" => "删除环境",
@@ -630,6 +650,11 @@ fn command_log(command: &str, response: &Value) -> (&'static str, String, String
         "export_diagnostics" => ("info", "diagnostics".into(), "诊断报告已导出".into()),
         "environment_create" => ("info", "environment".into(), "环境创建完成".into()),
         "environment_edit" => ("info", "environment".into(), "环境设置已更新".into()),
+        "environment_fingerprint_reset" => (
+            "info",
+            "environment".into(),
+            "环境指纹已清理并随机重置".into(),
+        ),
         "environment_upgrade" => (
             "info",
             "environment".into(),
@@ -1127,21 +1152,24 @@ pub fn handle(mut request: Value, controller: &controller::Controller) -> (Value
             // iptables writes cannot reach the private tables (decision 41).
             "environment_create" => {
                 let req: EnvironmentCreate = fields(&mut request, "invalid_environment_fields")?;
+                let host_proxy_port = setup_proxy_port().map_err(bad)?;
                 let target = req.name.clone();
                 start_environment_job("environment_create", target, move || {
+                    let mut options = environment_options(
+                        req.install_zsh,
+                        req.install_chrome,
+                        req.install_chinese,
+                        Some(req.username.clone()),
+                        Some(req.password.clone()),
+                        None,
+                        req.hostname.clone(),
+                    );
+                    options.host_proxy_port = Some(host_proxy_port);
                     let environment = environment::create(
                         &req.name,
                         &req.distribution,
                         &req.install_path,
-                        environment_options(
-                            req.install_zsh,
-                            req.install_chrome,
-                            req.install_chinese,
-                            Some(req.username.clone()),
-                            Some(req.password.clone()),
-                            None,
-                            req.hostname.clone(),
-                        ),
+                        options,
                     )?;
                     let mut response = json!({"environment":environment});
                     if let Ok(distributions) = host::distributions() {
@@ -1153,20 +1181,31 @@ pub fn handle(mut request: Value, controller: &controller::Controller) -> (Value
             "environment_edit" => {
                 let req: EnvironmentEdit = fields(&mut request, "invalid_environment_fields")?;
                 require_idle(controller, &req.name)?;
+                let host_proxy_port = setup_proxy_port().map_err(bad)?;
                 let target = req.name.clone();
                 start_environment_job("environment_edit", target, move || {
-                    let environment = environment::edit(
-                        &req.name,
-                        environment_options(
-                            req.install_zsh,
-                            req.install_chrome,
-                            req.install_chinese,
-                            None,
-                            None,
-                            req.timezone,
-                            None,
-                        ),
-                    )?;
+                    let mut options = environment_options(
+                        req.install_zsh,
+                        req.install_chrome,
+                        req.install_chinese,
+                        None,
+                        None,
+                        req.timezone,
+                        None,
+                    );
+                    options.host_proxy_port = Some(host_proxy_port);
+                    let environment = environment::edit(&req.name, options)?;
+                    Ok(json!({"environment":environment}))
+                })?
+            }
+            "environment_fingerprint_reset" => {
+                let req: EnvironmentFingerprintReset =
+                    fields(&mut request, "invalid_environment_fingerprint_fields")?;
+                require_idle(controller, &req.name)?;
+                let target = req.name.clone();
+                start_environment_job("environment_fingerprint_reset", target, move || {
+                    let environment =
+                        environment::reset_fingerprint(&req.name, &req.username, &req.hostname)?;
                     Ok(json!({"environment":environment}))
                 })?
             }
@@ -1385,6 +1424,30 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn fingerprint_reset_requests_require_only_the_three_expected_fields() {
+        let mut request = json!({
+            "command":"environment_fingerprint_reset",
+            "name":"Test-Fingerprint",
+            "username":"guest",
+            "hostname":"guest-workstation",
+        });
+        let parsed: EnvironmentFingerprintReset = fields(&mut request, "bad")
+            .unwrap_or_else(|_| panic!("valid fingerprint reset request"));
+        assert_eq!(parsed.name, "Test-Fingerprint");
+        assert_eq!(parsed.username, "guest");
+        assert_eq!(parsed.hostname, "guest-workstation");
+
+        let mut extra = json!({
+            "command":"environment_fingerprint_reset",
+            "name":"Test-Fingerprint",
+            "username":"guest",
+            "hostname":"guest-workstation",
+            "machine_id":"provided-by-client",
+        });
+        assert!(fields::<EnvironmentFingerprintReset>(&mut extra, "bad").is_err());
     }
 
     #[test]

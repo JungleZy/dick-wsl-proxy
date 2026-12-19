@@ -154,6 +154,7 @@ impl UdpPump {
                 }
                 flow.stats.stage("policy");
                 match route(plan, runtime, "udp", original) {
+                    #[cfg(test)]
                     Ok(Route::Direct(target)) if flow.target == Some(target) => Ok(()),
                     Ok(Route::Chain(_) | Route::ChainName) if flow.target.is_none() => Ok(()),
                     _ => Err("UDP route expired before reply".into()),

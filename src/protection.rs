@@ -3,7 +3,7 @@
 //! under the same session lock as stop, after checking ownership again.
 use crate::command::Failure;
 use crate::controller::{RecoveryRound, SessionHandle, Sessions, WatchRound};
-use crate::{desktop_store, kernel, protection_lost_message};
+use crate::{desktop_store, host, kernel, protection_lost_message};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -99,7 +99,25 @@ impl Check {
                 let outcome = session.finish_watch(round, finding);
                 let block_note = outcome.block.and_then(|plan| {
                     let bridges = session.block_bridges(&plan);
-                    session.record_block(kernel::block(&plan, &bridges))
+                    let block = kernel::block(&plan, &bridges);
+                    let failed = block.is_err();
+                    let mut note = session.record_block(block);
+                    if failed {
+                        // A failed guest block cannot prove that unknown
+                        // Docker bridges are fenced.  Terminate the WSL
+                        // distribution as the last fail-closed action.
+                        let termination = host::wsl_command(
+                            &["--terminate".into(), plan.target.name.clone()],
+                            None,
+                            Duration::from_secs(30),
+                        );
+                        if let Some((_, message)) = &mut note {
+                            *message = format!(
+                                "{message} 已尝试终止目标发行版（结果：{termination:?}）。"
+                            );
+                        }
+                    }
+                    note
                 });
                 (outcome.lost, outcome.note, block_note)
             }

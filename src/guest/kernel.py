@@ -1239,6 +1239,14 @@ PLAN = None
 # In the target's /run: a target restart clears it together with the cgroup
 # namespace the table's jumps were bound to.
 FINGERPRINT_DIRECTORY = "/run/wsl-proxyctl-nft"
+# A shared, persistent guard sits below the per-takeover NAT rules. It lets
+# only packets DNATed to this takeover's Windows ingress through and drops
+# every other packet from the target cgroup. Its systemd watchdog recreates
+# the guard after a WSL VM boot or a netfilter reset.
+KILLSWITCH_DIRECTORY = "/etc/wsl-proxyctl"
+KILLSWITCH_SCRIPT = KILLSWITCH_DIRECTORY + "/killswitch.sh"
+KILLSWITCH_UNIT = "/etc/systemd/system/wsl-proxyctl-killswitch.service"
+KILLSWITCH_MARKER = "wpl-killswitch-"
 # private chain -> (base chain, chain type, hook, priority, matched by cgroup)
 PRIVATE_BASES = {
     "cg_filter": ("out_filter", "filter", "output", 0, True),
@@ -1712,6 +1720,381 @@ def private_cgroup_jump(family, table, base, chain):
                 offset += (length + 3) & ~3
     finally:
         sock.close()
+
+
+def killswitch_id(p):
+    return KILLSWITCH_MARKER + f"{p['cookie']:08x}"
+
+
+def killswitch_chain(p, ipv6=False):
+    return ("WPLKV_" if ipv6 else "WPLK_") + f"{p['cookie']:08x}"
+
+
+def killswitch_script(p, networks=None):
+    """The fail-closed guard installed before the private redirect tables.
+
+    The guard is intentionally independent of the private nft table. It is
+    safe for it to stay installed while a controller is down because only a
+    DNATed packet addressed to this ingress is returned. Everything else,
+    including a packet after a WSL network/firewall reset, is dropped.
+    """
+    v4_address, v4_port = endpoint(p["ingress"])
+    v6 = p.get("ipv6")
+    v6_address = v6_port = ""
+    if v6 is not None:
+        v6_address, v6_port = endpoint6(v6["ingress"])
+    marker = killswitch_id(p)
+    bridges = sorted(
+        name
+        for name in (networks or {})
+        if isinstance(name, str) and BRIDGE_NAME.fullmatch(name) and name not in ("eth0", "lo")
+    )
+    bridge_words = shlex.quote(" ".join(bridges))
+    v4_scopes = shlex.quote(" ".join(LOCAL_SCOPES["v4"]))
+    v6_scopes = shlex.quote(" ".join(LOCAL_SCOPES["v6"]))
+
+    def bridge_scope_rules(family):
+        lines = []
+        for name in bridges:
+            values = (networks or {}).get(name, {})
+            for subnet in values.get(family, []) if isinstance(values, dict) else []:
+                try:
+                    network = ipaddress.ip_network(subnet, strict=False)
+                except (TypeError, ValueError):
+                    continue
+                if network.version == (6 if family == "v6" else 4):
+                    lines.append(
+                        f'        ensure_table_rule "$tool" "$chain" -i {shlex.quote(name)} -d {shlex.quote(str(network))} -j RETURN'
+                    )
+        return "\n".join(lines) or "        :"
+
+    v4_bridge_scopes = bridge_scope_rules("v4")
+    v6_bridge_scopes = bridge_scope_rules("v6")
+    return f"""#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+marker={shlex.quote(marker)}
+v4_chain={shlex.quote(killswitch_chain(p))}
+v6_chain={shlex.quote(killswitch_chain(p, True))}
+v4_forward_chain={shlex.quote(killswitch_chain(p) + "F")}
+v6_forward_chain={shlex.quote(killswitch_chain(p, True) + "F")}
+v4_global_chain={shlex.quote(killswitch_chain(p) + "M")}
+v6_global_chain={shlex.quote(killswitch_chain(p, True) + "M")}
+v4_ingress={shlex.quote(v4_address)}
+v4_port={v4_port}
+v6_ingress={shlex.quote(v6_address)}
+v6_port={v6_port or 0}
+mark={shlex.quote("0x" + f"{p['cookie']:x}")}
+bridges={bridge_words}
+v4_scopes={v4_scopes}
+v6_scopes={v6_scopes}
+
+ensure_chain() {{
+    tool=$1
+    chain=$2
+    if ! "$tool" -w 2 -S "$chain" >/dev/null 2>&1; then
+        "$tool" -w 2 -N "$chain" >/dev/null
+    fi
+}}
+
+# Insert the final DROP before the chain is hooked. The allow rules are then
+# inserted at position one, so a partial run remains fail-closed.
+ensure_guard_rule() {{
+    tool=$1
+    chain=$2
+    shift 2
+    if ! "$tool" -w 2 -C "$chain" "$@" >/dev/null 2>&1; then
+        "$tool" -w 2 -I "$chain" 1 "$@" >/dev/null
+    fi
+}}
+
+ensure_jump() {{
+    tool=$1
+    chain=$2
+    shift 2
+    if ! "$tool" -w 2 -C OUTPUT "$@" >/dev/null 2>&1; then
+        "$tool" -w 2 -I OUTPUT 1 "$@" >/dev/null
+    fi
+}}
+
+ensure_forward_jump() {{
+    tool=$1
+    chain=$2
+    bridge=$3
+    # Keep the guard in front of Docker's filter rules. Docker may rebuild its
+    # FORWARD chain after a daemon restart, so a present-but-displaced hook is
+    # removed and inserted at position one on every pass.
+    while "$tool" -w 2 -C FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
+        "$tool" -w 2 -D FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null
+    done
+    "$tool" -w 2 -I FORWARD 1 -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null
+}}
+
+ensure_table_chain() {{
+    tool=$1
+    chain=$2
+    if ! "$tool" -w 2 -t mangle -S "$chain" >/dev/null 2>&1; then
+        "$tool" -w 2 -t mangle -N "$chain" >/dev/null
+    fi
+}}
+
+ensure_table_rule() {{
+    tool=$1
+    chain=$2
+    shift 2
+    if ! "$tool" -w 2 -t mangle -C "$chain" "$@" >/dev/null 2>&1; then
+        "$tool" -w 2 -t mangle -I "$chain" 1 "$@" >/dev/null
+    fi
+}}
+
+# This hook lives in mangle/FORWARD, which Docker does not rewrite. It blocks
+# every forwarded packet entering from a non-eth0 interface, including a new
+# custom Docker bridge that has not reached the network synchronizer yet.
+ensure_global_jump() {{
+    tool=$1
+    chain=$2
+    while "$tool" -w 2 -t mangle -C FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
+        "$tool" -w 2 -t mangle -D FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null
+    done
+    "$tool" -w 2 -t mangle -I FORWARD 1 ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null
+}}
+
+ensure_family() {{
+    tool=$1
+    chain=$2
+    loopback=$3
+    ingress=$4
+    port=$5
+    ensure_chain "$tool" "$chain"
+    ensure_guard_rule "$tool" "$chain" -j DROP
+    ensure_guard_rule "$tool" "$chain" -d "$loopback" -j RETURN
+    if [ -n "$ingress" ] && [ "$port" != 0 ]; then
+        for protocol in tcp udp; do
+            ensure_guard_rule "$tool" "$chain" -d "$ingress" -p "$protocol" -m "$protocol" --dport "$port" \
+                -m conntrack --ctstate DNAT --ctdir ORIGINAL -j RETURN
+        done
+    fi
+    ensure_jump "$tool" "$chain" -m cgroup --path / -m comment --comment "$marker" -j "$chain"
+}}
+
+ensure_forward_family() {{
+    tool=$1
+    chain=$2
+    ingress=$3
+    port=$4
+    scopes=$5
+    ensure_chain "$tool" "$chain"
+    ensure_guard_rule "$tool" "$chain" -j DROP
+    for bridge in $bridges; do
+        ensure_guard_rule "$tool" "$chain" -i "$bridge" -m conntrack --ctdir REPLY -j RETURN
+        ensure_guard_rule "$tool" "$chain" -i "$bridge" -o "$bridge" -j RETURN
+        for scope in $scopes; do
+            ensure_guard_rule "$tool" "$chain" -i "$bridge" -d "$scope" -j RETURN
+        done
+        if [ -n "$ingress" ] && [ "$port" != 0 ]; then
+            for protocol in tcp udp; do
+                ensure_guard_rule "$tool" "$chain" -i "$bridge" -d "$ingress" -p "$protocol" -m "$protocol" --dport "$port" \
+                    -m conntrack --ctstate DNAT --ctdir ORIGINAL -j RETURN
+            done
+        fi
+        ensure_forward_jump "$tool" "$chain" "$bridge"
+    done
+}}
+
+ensure_global_family() {{
+    tool=$1
+    chain=$2
+    ingress=$3
+    port=$4
+    scopes=$5
+    ensure_table_chain "$tool" "$chain"
+    ensure_table_rule "$tool" "$chain" -j DROP
+    ensure_table_rule "$tool" "$chain" -m conntrack --ctdir REPLY -j RETURN
+    for protocol in tcp udp; do
+        ensure_table_rule "$tool" "$chain" -p "$protocol" -m conntrack --ctstate ESTABLISHED,RELATED \
+            -m connmark --mark "$mark" -j RETURN
+        if [ -n "$ingress" ] && [ "$port" != 0 ]; then
+            ensure_table_rule "$tool" "$chain" -d "$ingress" -p "$protocol" -m "$protocol" --dport "$port" \
+                -m conntrack --ctstate DNAT --ctdir ORIGINAL -m connmark --mark "$mark" -j RETURN
+        fi
+    done
+    for scope in $scopes; do
+        ensure_table_rule "$tool" "$chain" -d "$scope" -j RETURN
+    done
+    if [ "$tool" = /usr/sbin/iptables-nft ]; then
+{v4_bridge_scopes}
+    else
+{v6_bridge_scopes}
+    fi
+    ensure_global_jump "$tool" "$chain"
+}}
+
+remove_family() {{
+    tool=$1
+    chain=$2
+    while "$tool" -w 2 -C OUTPUT -m cgroup --path / -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
+        "$tool" -w 2 -D OUTPUT -m cgroup --path / -m comment --comment "$marker" -j "$chain" >/dev/null
+    done
+    if "$tool" -w 2 -S "$chain" >/dev/null 2>&1; then
+        "$tool" -w 2 -F "$chain" >/dev/null
+        "$tool" -w 2 -X "$chain" >/dev/null
+    fi
+}}
+
+remove_forward_family() {{
+    tool=$1
+    chain=$2
+    for bridge in $bridges; do
+        while "$tool" -w 2 -C FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
+            "$tool" -w 2 -D FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null
+        done
+    done
+    if "$tool" -w 2 -S "$chain" >/dev/null 2>&1; then
+        "$tool" -w 2 -F "$chain" >/dev/null
+        "$tool" -w 2 -X "$chain" >/dev/null
+    fi
+}}
+
+remove_global_family() {{
+    tool=$1
+    chain=$2
+    while "$tool" -w 2 -t mangle -C FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
+        "$tool" -w 2 -t mangle -D FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null
+    done
+    if "$tool" -w 2 -t mangle -S "$chain" >/dev/null 2>&1; then
+        "$tool" -w 2 -t mangle -F "$chain" >/dev/null
+        "$tool" -w 2 -t mangle -X "$chain" >/dev/null
+    fi
+}}
+
+once() {{
+    ensure_family /usr/sbin/iptables-nft "$v4_chain" 127.0.0.0/8 "$v4_ingress/32" "$v4_port"
+    ensure_forward_family /usr/sbin/iptables-nft "$v4_forward_chain" "$v4_ingress/32" "$v4_port" "$v4_scopes"
+    ensure_global_family /usr/sbin/iptables-nft "$v4_global_chain" "$v4_ingress/32" "$v4_port" "$v4_scopes"
+    if command -v ip6tables-nft >/dev/null 2>&1; then
+        ensure_family /usr/sbin/ip6tables-nft "$v6_chain" ::1/128 "$v6_ingress${{v6_ingress:+/128}}" "$v6_port"
+        ensure_forward_family /usr/sbin/ip6tables-nft "$v6_forward_chain" "$v6_ingress${{v6_ingress:+/128}}" "$v6_port" "$v6_scopes"
+        ensure_global_family /usr/sbin/ip6tables-nft "$v6_global_chain" "$v6_ingress${{v6_ingress:+/128}}" "$v6_port" "$v6_scopes"
+    fi
+}}
+
+case "${{1:-watch}}" in
+    --once) once ;;
+    --remove)
+        remove_family /usr/sbin/iptables-nft "$v4_chain"
+        remove_forward_family /usr/sbin/iptables-nft "$v4_forward_chain"
+        remove_global_family /usr/sbin/iptables-nft "$v4_global_chain"
+        if command -v ip6tables-nft >/dev/null 2>&1; then
+            remove_family /usr/sbin/ip6tables-nft "$v6_chain"
+            remove_forward_family /usr/sbin/ip6tables-nft "$v6_forward_chain"
+            remove_global_family /usr/sbin/ip6tables-nft "$v6_global_chain"
+        fi
+        ;;
+    *)
+        while :; do
+            once
+            sleep 1
+        done
+        ;;
+esac
+"""
+
+
+def write_owned_file(path, content, mode):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    if os.path.islink(path):
+        raise Failure("killswitch_owned_file_is_symlink")
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="ascii") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, mode)
+    os.replace(temporary, path)
+
+
+def install_killswitch(p, networks=None):
+    # The Windows-hosted unit tests exercise the firewall transaction model
+    # without a WSL environment. Real guest invocations always carry this
+    # variable from wsl.exe, and must install the guard.
+    if not os.environ.get("WSL_DISTRO_NAME"):
+        return
+    require(p.get("system_dns") is not None, "killswitch_needs_managed_mode")
+    marker = killswitch_id(p)
+    if os.path.exists(KILLSWITCH_SCRIPT) and marker not in read_text(KILLSWITCH_SCRIPT):
+        raise Failure("killswitch_existing_owner_mismatch")
+    if os.path.exists(KILLSWITCH_UNIT) and marker not in read_text(KILLSWITCH_UNIT):
+        raise Failure("killswitch_existing_owner_mismatch")
+    script = killswitch_script(p, networks)
+    unit = f"""# {marker}
+[Unit]
+Description=Fail-closed WSL proxy network guard
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=sysinit.target network.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/etc/wsl-proxyctl/killswitch.sh
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=sysinit.target
+"""
+    write_owned_file(KILLSWITCH_SCRIPT, script, 0o755)
+    write_owned_file(KILLSWITCH_UNIT, unit, 0o644)
+    run([KILLSWITCH_SCRIPT, "--once"])
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "wsl-proxyctl-killswitch.service"])
+
+
+def refresh_killswitch(p, networks):
+    """Update the persistent FORWARD guard before a Docker network changes.
+
+    The guard is independent of the private redirect table.  Applying the new
+    script once before the network transaction closes the interval in which a
+    newly-created bridge could otherwise be accepted by Docker's own rules.
+    """
+    if not os.environ.get("WSL_DISTRO_NAME"):
+        return
+    require(p.get("system_dns") is not None, "killswitch_needs_managed_mode")
+    if not os.path.exists(KILLSWITCH_UNIT):
+        install_killswitch(p, networks)
+        return
+    marker = killswitch_id(p)
+    if os.path.exists(KILLSWITCH_SCRIPT) and marker not in read_text(KILLSWITCH_SCRIPT):
+        raise Failure("killswitch_existing_owner_mismatch")
+    if marker not in read_text(KILLSWITCH_UNIT):
+        raise Failure("killswitch_existing_owner_mismatch")
+    write_owned_file(KILLSWITCH_SCRIPT, killswitch_script(p, networks), 0o755)
+    run([KILLSWITCH_SCRIPT, "--once"])
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "restart", "wsl-proxyctl-killswitch.service"])
+
+
+def remove_killswitch(p):
+    if not os.environ.get("WSL_DISTRO_NAME"):
+        return
+    if not os.path.exists(KILLSWITCH_SCRIPT) and not os.path.exists(KILLSWITCH_UNIT):
+        return
+    if os.path.exists(KILLSWITCH_UNIT):
+        run(["systemctl", "disable", "--now", "wsl-proxyctl-killswitch.service"])
+    if os.path.exists(KILLSWITCH_SCRIPT):
+        run([KILLSWITCH_SCRIPT, "--remove"])
+    had_unit = os.path.exists(KILLSWITCH_UNIT)
+    for path in (KILLSWITCH_UNIT, KILLSWITCH_SCRIPT):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    if os.path.isdir(KILLSWITCH_DIRECTORY) and not os.listdir(KILLSWITCH_DIRECTORY):
+        os.rmdir(KILLSWITCH_DIRECTORY)
+    if had_unit:
+        run(["systemctl", "daemon-reload"])
 
 
 # Reading the target's Docker networks at install: a few tries, so a dockerd
@@ -2366,6 +2749,11 @@ def execute(request):
             return {"ok": True, "operation": operation, "dropped": dropped}
         if operation == "install":
             grant(p, "consume")
+            if p.get("system_dns") is not None and os.environ.get("WSL_DISTRO_NAME"):
+                require(
+                    shutil.which("systemctl", path="/usr/sbin:/usr/bin:/sbin:/bin") is not None,
+                    "missing_prerequisite: systemctl",
+                )
         elif operation == "remove":
             grant(p, "revoke")
         ct, cached_conntrack = acquire_conntrack()
@@ -2384,6 +2772,10 @@ def execute(request):
                 # --test checks extension support without committing any table.
                 install_rules(p, test=True, networks=networks)
                 if operation == "install":
+                    # Install the persistent drop guard before the private
+                    # redirect tables. A failed or interrupted install then
+                    # leaves the target unable to use the ordinary WSL NAT.
+                    install_killswitch(p, networks)
                     install_rules(p, networks=networks)
                 else:
                     # Windows and the WSL VM need not agree on wall-clock seconds.
@@ -2465,6 +2857,11 @@ def execute(request):
                     inspect_firewall(p, legacy_firewall(ipv6=ipv6), False, ipv6=ipv6, backend="legacy")
                 entries, ipv6_entries, unproven = mapping_partition(p, ct)
                 require(not entries and not ipv6_entries, "owned_conntrack_residual")
+                # Keep the drop guard in place until every redirect and
+                # conntrack artifact has been proven gone. Removing it is the
+                # final step that intentionally restores ordinary networking.
+                if identity_matches:
+                    remove_killswitch(p)
                 unproven_left = unproven
             elif operation == "block":
                 # A lost managed takeover only (decision 33). Every time,
@@ -2484,10 +2881,11 @@ def execute(request):
                     _, found[ipv6] = inspect_firewall(p, firewall(ipv6=ipv6), True, ipv6=ipv6)
                     bridges.update(installed_networks(p, found[ipv6], ipv6))
                     bridges.update(filter(None, (block_forward_owner(p, rule, ipv6) for rule in found[ipv6]["mangle"] if block_tag(p, ipv6) in rule)))
-                try:
-                    bridges.update(docker_networks() or {})
-                except Failure:
-                    pass
+                # A running Docker daemon whose networks cannot be read is a
+                # fail-closed condition.  Continuing with only the old bridge
+                # list could leave a newly-created bridge outside the drop.
+                current_networks = docker_networks()
+                bridges.update(current_networks or {})
                 insert = lambda rule: ["-I", rule[1], "1", *rule[2:]]
                 for ipv6 in (False, True):
                     for table, wanted in (("filter", block_rules(p, ipv6)), ("mangle", block_forward_rules(p, bridges, ipv6))):
@@ -2512,6 +2910,16 @@ def execute(request):
                 _, ipv6_rules = inspect_firewall(p, ipv6_tables, True, ipv6=True)
                 require(rules_complete(p, present, rules, ipv6_rules), "network_sync_without_complete_rules")
                 wanted = wanted_networks(p, rules, ipv6_rules)
+                # Extend the independent fail-closed guard before adding a
+                # bridge's redirect rules. Keep removed bridges guarded until
+                # their redirect rules have been withdrawn below.
+                installed_bridges = set(installed_networks(p, rules)) | set(installed_networks(p, ipv6_rules, ipv6=True))
+                guard_networks = {name: {"v4": [], "v6": []} for name in installed_bridges}
+                for found, ipv6 in ((rules, False), (ipv6_rules, True)):
+                    for name, families in installed_network_map(p, found, ipv6).items():
+                        guard_networks.setdefault(name, {"v4": [], "v6": []})["v6" if ipv6 else "v4"] = families["v6" if ipv6 else "v4"]
+                guard_networks.update(wanted)
+                refresh_killswitch(p, guard_networks)
                 changes = [(False, *network_changes(p, rules, wanted)), (True, *network_changes(p, ipv6_rules, wanted, ipv6=True))]
                 # Redirection goes before the drops it relies on when removing,
                 # and after them when adding, as for the base rules.
@@ -2528,6 +2936,7 @@ def execute(request):
                         lines = [["-I", rule[1], "1", *rule[2:]] for rule in reversed(rules_here)]
                         if lines:
                             transaction(table, lines, ipv6=ipv6)
+                refresh_killswitch(p, wanted)
                 added, removed = set(), set()
                 for ipv6, removals, additions in changes:
                     removed.update(network_rule_owner(p, rule, ipv6) for _, rule in removals)

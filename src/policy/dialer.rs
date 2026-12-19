@@ -1,22 +1,47 @@
-//! First hop -> authenticated residential proxy -> destination, with a small
-//! pool of tunnels ready at the residential proxy. A pooled SOCKS5 tunnel is
+//! An authenticated residential proxy -> destination, with a small pool of
+//! tunnels ready at the residential proxy. The runtime can open the residential
+//! transport directly when its probe succeeds, or through the configured first
+//! hop otherwise. A pooled SOCKS5 tunnel is
 //! already authenticated and only needs its CONNECT, which saves the
-//! first-hop CONNECT and the residential method and authentication round
-//! trips of a fresh chain. An HTTP proxy takes the credentials with every
-//! CONNECT, so a pooled HTTP tunnel only saves the first-hop CONNECT.
+//! transport and residential method and authentication round trips of a fresh
+//! chain. An HTTP proxy takes the credentials with every CONNECT.
 use super::http_connect;
 use super::{
     AuthPacket, SETUP_TIMEOUT, WipedBytes, connect_reply, connect_request, connect_residential,
     expect, receive, remaining, send,
 };
+use crate::credential::Endpoint;
 use crate::credential::{Protocol, Residential};
 use std::collections::VecDeque;
 use std::io;
+use std::net::ToSocketAddrs;
 use std::net::{SocketAddr, SocketAddrV4, TcpStream};
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Which transport carries the connection to the residential proxy for this
+/// takeover. A successful direct probe fixes the direct path for this
+/// takeover, otherwise the first-hop path is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResidentialPath {
+    FirstHop,
+    Direct,
+}
+
+impl ResidentialPath {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstHop => "first_hop",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+const PATH_FIRST_HOP: u8 = 0;
+const PATH_DIRECT: u8 = 1;
 
 /// Pool settings. A policy's pool is always adaptive: the ceiling follows
 /// the largest recent burst of chain requests up to `AUTO_MAX`, and the
@@ -153,6 +178,10 @@ impl IdleLimit {
 pub(super) struct Dialer {
     first_hop: SocketAddrV4,
     residential: Residential,
+    /// Selected once before a managed runtime starts forwarding. Keeping the
+    /// path fixed for the takeover avoids changing the observed source route
+    /// halfway through a session when either network path briefly flaps.
+    path: AtomicU8,
     /// Whether residential handshakes still send authentication and CONNECT
     /// in one write. Cleared for the rest of this takeover the first time the
     /// proxy cannot follow that.
@@ -224,6 +253,7 @@ impl Dialer {
         Self {
             first_hop,
             residential,
+            path: AtomicU8::new(PATH_FIRST_HOP),
             pipeline: AtomicBool::new(true),
             pipeline_proven: AtomicBool::new(false),
             max: settings.max.unwrap_or(AUTO_MAX),
@@ -268,6 +298,7 @@ impl Dialer {
                 .map(|gap| gap.as_secs())
                 .collect::<Vec<_>>(),
             "protocol": self.residential.protocol().as_str(),
+            "path": self.path().as_str(),
             "pipelined": self.pipeline.load(Ordering::Relaxed),
             "idle_limit_ms": u64::try_from(self.idle_limit().as_millis()).unwrap_or(u64::MAX),
             "hits": count(&self.stats.hits),
@@ -290,6 +321,21 @@ impl Dialer {
     /// they finish. Called when the policy is dropped.
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub(super) fn path(&self) -> ResidentialPath {
+        match self.path.load(Ordering::Acquire) {
+            PATH_DIRECT => ResidentialPath::Direct,
+            _ => ResidentialPath::FirstHop,
+        }
+    }
+
+    /// Switches this dialer to direct residential connections. Any tunnel
+    /// prepared before the selection is discarded so a takeover cannot reuse a
+    /// first-hop stream after the direct probe succeeds.
+    pub(super) fn use_direct(&self) {
+        self.path.store(PATH_DIRECT, Ordering::Release);
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
@@ -563,6 +609,7 @@ impl Dialer {
     /// Background: builds one tunnel (authenticated, for SOCKS5), pools it,
     /// and closes it again if it is still unused when its idle limit passes.
     fn prepare(self: Arc<Self>) {
+        let path = self.path();
         let deadline = Instant::now() + SETUP_TIMEOUT;
         let built = self.open_residential(deadline).and_then(|mut stream| {
             if self.residential.protocol() == Protocol::Http {
@@ -586,7 +633,12 @@ impl Dialer {
                     .unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
             }
         }
-        let pooled = built.is_ok_and(|stream| self.store_prepared(id, stream));
+        let pooled = built.is_ok_and(|stream| {
+            // A route selection made while this background dial was in flight
+            // invalidates the old transport. Drop it instead of reintroducing
+            // a first-hop tunnel after direct mode was selected.
+            self.path() == path && self.store_prepared(id, stream)
+        });
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
         if !pooled {
             return;
@@ -649,9 +701,19 @@ impl Dialer {
         }
     }
 
+    /// Opens the transport to the residential proxy along the selected path.
+    /// Direct mode resolves a configured host name on Windows because the
+    /// first hop is no longer used for that transport.
+    pub(super) fn open_residential(&self, deadline: Instant) -> Result<TcpStream, String> {
+        if self.path() == ResidentialPath::Direct {
+            return self.open_residential_direct(deadline);
+        }
+        self.open_residential_first_hop(deadline)
+    }
+
     /// A first-hop tunnel to the residential proxy. No residential bytes,
     /// least of all credentials, are sent before this outer CONNECT succeeds.
-    fn open_residential(&self, deadline: Instant) -> Result<TcpStream, String> {
+    fn open_residential_first_hop(&self, deadline: Instant) -> Result<TcpStream, String> {
         let mut stream =
             TcpStream::connect_timeout(&SocketAddr::V4(self.first_hop), remaining(deadline)?)
                 .map_err(|_| "cannot connect to first-hop SOCKS5 endpoint")?;
@@ -667,6 +729,23 @@ impl Dialer {
         )?;
         connect_residential(&mut stream, self.residential.endpoint(), deadline)?;
         Ok(stream)
+    }
+
+    fn open_residential_direct(&self, deadline: Instant) -> Result<TcpStream, String> {
+        let addresses = direct_addresses(self.residential.endpoint(), deadline)?;
+        for address in addresses {
+            let Ok(stream) = TcpStream::connect_timeout(
+                &SocketAddr::V4(address),
+                remaining(deadline).unwrap_or_default(),
+            ) else {
+                continue;
+            };
+            stream
+                .set_nodelay(true)
+                .map_err(|_| "cannot configure direct residential socket")?;
+            return Ok(stream);
+        }
+        Err("cannot connect to residential proxy directly".into())
     }
 
     /// Residential method selection, username/password authentication and
@@ -715,6 +794,50 @@ impl Dialer {
             return Err(Setup::Failed("SOCKS5 CONNECT rejected or malformed".into()));
         }
         connect_reply_rest(stream, deadline).map_err(Setup::Failed)
+    }
+}
+
+/// Resolves the residential endpoint for the direct path without allowing a
+/// system resolver call to hold a forwarding worker past its setup deadline.
+/// IPv6 answers are ignored because residential credentials currently accept
+/// an IPv4 endpoint only.
+pub(super) fn direct_addresses(
+    endpoint: &Endpoint,
+    deadline: Instant,
+) -> Result<Vec<SocketAddrV4>, String> {
+    match endpoint {
+        Endpoint::Address(address) => Ok(vec![*address]),
+        Endpoint::Name(name, port) => {
+            let name = name.clone();
+            let port = *port;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let addresses = (name.as_str(), port)
+                    .to_socket_addrs()
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|address| match address {
+                        SocketAddr::V4(address) => Some(address),
+                        SocketAddr::V6(_) => None,
+                    })
+                    .collect::<Vec<_>>();
+                let _ = sender.send(addresses);
+            });
+            receiver
+                .recv_timeout(
+                    remaining(deadline)
+                        .map_err(|_| "residential hostname resolution timed out".to_owned())?,
+                )
+                .map_err(|_| "residential hostname resolution timed out".to_owned())
+                .and_then(|addresses| {
+                    if addresses.is_empty() {
+                        Err("residential hostname could not be resolved directly".into())
+                    } else {
+                        Ok(addresses)
+                    }
+                })
+        }
     }
 }
 
@@ -1010,6 +1133,43 @@ mod tests {
     fn dialer(first_hop: SocketAddrV4) -> Arc<Dialer> {
         let residential = crate::credential::fixture(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1));
         Arc::new(Dialer::new(first_hop, residential, settings(2)))
+    }
+
+    #[test]
+    fn direct_path_skips_the_first_hop_for_a_fresh_tcp_chain() {
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let first_endpoint = local(&first);
+        drop(first);
+        let residential = Server::start(|mut stream| {
+            assert_eq!(read_exact::<3>(&mut stream), [5, 1, 2]);
+            stream.write_all(&[5, 2]).unwrap();
+            assert_eq!(read_exact::<2>(&mut stream), [1, 12]);
+            assert_eq!(&read_exact::<12>(&mut stream), b"fixture-user");
+            assert_eq!(read_exact::<1>(&mut stream), [16]);
+            assert_eq!(&read_exact::<16>(&mut stream), b"fixture-password");
+            stream.write_all(&[1, 0]).unwrap();
+            let header = read_exact::<4>(&mut stream);
+            assert_eq!(header[..3], [5, 1, 0]);
+            assert!(read_target(&mut stream, header).is_some());
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).unwrap();
+        });
+        let residential_endpoint = residential.address();
+        let dialer = Arc::new(Dialer::new(
+            first_endpoint,
+            crate::credential::fixture(residential_endpoint),
+            settings(0),
+        ));
+        dialer.use_direct();
+        drop(
+            dialer
+                .chain(&ChainTarget::Address(SocketAddr::V4(
+                    "192.0.2.1:443".parse().unwrap(),
+                )))
+                .unwrap(),
+        );
+        assert_eq!(dialer.path(), ResidentialPath::Direct);
+        assert_eq!(dialer.report()["path"], "direct");
+        dialer.close();
     }
 
     fn wait_for_pool(dialer: &Dialer, size: usize) {

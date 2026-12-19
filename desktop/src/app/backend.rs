@@ -35,6 +35,8 @@ pub(crate) enum Kind {
     IslandLaunch,
     EnvironmentCreate,
     EnvironmentEdit,
+    /// 清理发行版里的可识别身份文件并重启环境。
+    EnvironmentFingerprintReset,
     /// 升级环境里的软件包（apt-get update && apt-get -y upgrade）：后台单独执行，
     /// 应用窗口顶部的升级按钮发起，进度和结果显示在应用窗口里。
     EnvironmentUpgrade,
@@ -68,6 +70,7 @@ impl Kind {
                 | Self::Probe
                 | Self::EnvironmentCreate
                 | Self::EnvironmentEdit
+                | Self::EnvironmentFingerprintReset
                 | Self::EnvironmentUpgrade
                 | Self::EnvironmentBackup
                 | Self::EnvironmentDelete
@@ -82,6 +85,7 @@ impl Kind {
             self,
             Self::EnvironmentCreate
                 | Self::EnvironmentEdit
+                | Self::EnvironmentFingerprintReset
                 | Self::EnvironmentUpgrade
                 | Self::EnvironmentBackup
                 | Self::EnvironmentDelete
@@ -117,6 +121,7 @@ impl Kind {
             Self::IslandLaunch => "启动接管环境的应用",
             Self::EnvironmentCreate => "新增环境",
             Self::EnvironmentEdit => "编辑环境",
+            Self::EnvironmentFingerprintReset => "清理环境指纹",
             Self::EnvironmentUpgrade => "升级软件包",
             Self::EnvironmentBackup => "备份环境",
             Self::EnvironmentDelete => "删除环境",
@@ -435,6 +440,20 @@ fn humanize_code(code: &str, message: &str) -> String {
         "environment_hostname_invalid" => {
             "主机名只能用字母、数字、点和短横线，每段以字母或数字开头结尾，最长 63 个字符。".into()
         }
+        "fingerprint_username_required" => "请输入清理后的默认用户名。".into(),
+        "fingerprint_username_invalid" => {
+            "用户名格式无效，请使用小写字母、数字、下划线或短横线，并以小写字母或下划线开头。".into()
+        }
+        "fingerprint_hostname_required" => "请输入清理后的主机名。".into(),
+        "fingerprint_hostname_invalid" => {
+            "主机名格式无效，请使用字母、数字、点和短横线，每段以字母或数字开头结尾。".into()
+        }
+        "fingerprint_reset_failed" => {
+            "清理环境指纹时写入身份文件失败，请检查发行版是否能以 root 运行脚本后重试。".into()
+        }
+        "fingerprint_restart_failed" => {
+            "环境指纹文件已经更新，但重启发行版失败。请先确认 WSL 状态，再重新读取环境详情。".into()
+        }
         "environment_name_exists" => "环境名称已经存在，请换一个名称。".into(),
         "environment_distribution_invalid" => "发行版选择无效，请从列表中重新选择。".into(),
         "environment_distribution_download_failed" => {
@@ -538,7 +557,7 @@ fn humanize_code(code: &str, message: &str) -> String {
             "同一源端口的上一条连接还没关闭完，新连接被直接断开，不会直连；应用重试即可。".into()
         }
         "managed_install_unverified" if message.contains("container_networks_unavailable") => {
-            "目标里的 Docker 正在运行，但读不出它的网络，接管没有生效：目标本机的流量已阻断，但目标的容器没有被拦住，可能直连。请先停止并恢复直连，确认 Docker 正常后再启动。".into()
+            "目标里的 Docker 网络无法读取，接管已进入断网恢复，不能证明容器流量仍受住宅代理保护。请先停止接管，确认 Docker 正常后再重新启动。".into()
         }
         "managed_install_unverified" => {
             "接管规则安装结果未确认，当前状态需要恢复；请先停止并恢复直连后重试。".into()
@@ -880,21 +899,24 @@ pub(crate) fn residential_probe_badge(
     match report["verdict"].as_str() {
         Some("both") => ("可直连，也可经宿主 SOCKS5", "ok"),
         Some("needs_first_hop") => ("需要宿主 SOCKS5", "ok"),
-        Some("direct_only") => ("只能直连", "warning"),
+        Some("direct_only") => ("只能直连住宅代理", "warning"),
         Some("credential_rejected") => ("登录被拒绝", "failed"),
         _ => ("两条路都不通", "failed"),
     }
 }
 
-/// 检测结论的解释。接管始终经宿主 SOCKS5，所以「只能直连」意味着现在启动接管会失败。
+/// 检测结论的解释。直连住宅端点和双跳都把最终目的地交给住宅代理，
+/// 网站看到的是住宅出口。双跳只在直连路径不可用时使用。
 pub(crate) fn residential_probe_summary(verdict: &str) -> &'static str {
     match verdict {
-        "both" => "住宅代理从 Windows 直接能连上，经宿主 SOCKS5 也能连上。接管照常经宿主 SOCKS5。",
+        "both" => {
+            "住宅代理从 Windows 直接能连上，经宿主 SOCKS5 也能连上。接管启动时优先直连住宅代理，直连不可用才经宿主 SOCKS5 双跳。"
+        }
         "needs_first_hop" => {
-            "住宅代理从 Windows 直接连不上，经宿主 SOCKS5 能连上，需要宿主 SOCKS5 作为前置代理。"
+            "住宅代理从 Windows 直接连不上，经宿主 SOCKS5 能连上。接管会使用宿主 SOCKS5 作为前置代理。"
         }
         "direct_only" => {
-            "住宅代理从 Windows 直接能连上，但经宿主 SOCKS5 连不上。接管始终经宿主 SOCKS5，现在启动接管会失败；请检查宿主 SOCKS5 是否在运行、是否放行到住宅服务器的连接。"
+            "住宅代理从 Windows 直接能连上，但经宿主 SOCKS5 连不上。接管会直接连接住宅代理，不需要宿主 SOCKS5。最终网站仍由住宅代理出站。"
         }
         "credential_rejected" => {
             "住宅服务器拒绝了用户名或密码。也可能是服务商只允许白名单里的来源 IP 登录。"
@@ -1864,13 +1886,13 @@ mod tests {
             humanize_error(
                 "controller_error · managed_install_unverified:container_networks_unavailable:docker_networks_unavailable; ingress_stop:None"
             )
-            .starts_with("目标里的 Docker 正在运行，但读不出它的网络")
+            .starts_with("目标里的 Docker 网络无法读取，接管已进入断网恢复")
         );
         assert!(
             humanize_error(
                 "managed_install_unverified:container_networks_unavailable:docker_networks_unavailable"
             )
-            .contains("目标的容器没有被拦住，可能直连")
+            .contains("不能证明容器流量仍受住宅代理保护")
         );
         assert!(
             humanize_error("managed_install_unverified:install:wsl_exit_failed")

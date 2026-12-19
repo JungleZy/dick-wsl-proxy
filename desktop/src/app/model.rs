@@ -405,6 +405,8 @@ pub(crate) struct Fields {
     pub(crate) environment_username: Field,
     pub(crate) environment_password: Field,
     pub(crate) environment_timezone: Field,
+    pub(crate) fingerprint_username: Field,
+    pub(crate) fingerprint_hostname: Field,
 }
 pub(crate) struct Confirmation {
     pub(crate) kind: Kind,

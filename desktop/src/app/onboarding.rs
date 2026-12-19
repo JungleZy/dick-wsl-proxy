@@ -33,7 +33,7 @@ pub(crate) const STEPS: &[Step] = &[
         page: Page::Overview,
         title: "欢迎使用 WSL Proxy",
         body: &[
-            "它只接管你选定的 WSL2 发行版：白名单 TCP 直连，其余经宿主 SOCKS5 和住宅代理两跳出网，任何一跳失败都不会偷偷直连。其他发行版和 Windows 本身的网络不变。",
+            "它只接管你选定的 WSL2 发行版：白名单 TCP 直连，其余流量经住宅代理出网。住宅端点可从 Windows 直连，也可经宿主 SOCKS5 双跳；链路失败就断网。其他发行版和 Windows 本身的网络不变。",
             "接下来几步带你认识各个页面。随时可以跳过，之后在「设置 › 关于」里可以重新运行引导。",
         ],
     },
@@ -41,7 +41,7 @@ pub(crate) const STEPS: &[Step] = &[
         page: Page::Settings,
         title: "先确认宿主 SOCKS5",
         body: &[
-            "在「网络与 DNS」里填 Windows 上已有的 SOCKS5 代理地址，它是两跳里的第一跳；DNS 按需修改。",
+            "在「网络与 DNS」里填 Windows 上已有的 SOCKS5 代理地址。住宅代理直连不可用时，它会作为双跳里的第一跳；DNS 按需修改。",
             "改完点底部的「保存设置」。新装的程序要先保存一次设置，才能启动接管。",
         ],
     },
@@ -49,7 +49,7 @@ pub(crate) const STEPS: &[Step] = &[
         page: Page::Policy,
         title: "写好直连规则",
         body: &[
-            "IP / CIDR、精确域名、域名后缀三列，每行一条。命中的 TCP 由 Windows 直接连，其余都走代理。",
+            "IP / CIDR、精确域名、域名后缀三列，每行一条。命中的 TCP 由 Windows 直接连，UDP（含 QUIC）和其他 TCP 走住宅代理。",
             "新建的配置库已经预填了一批国内常用服务的域名后缀。改完点「保存规则」。",
         ],
     },

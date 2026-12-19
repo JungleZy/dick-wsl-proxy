@@ -1127,7 +1127,7 @@ fn fake_addresses_route_by_name_and_unknown_ones_are_refused() {
 }
 
 #[test]
-fn allowlisted_destinations_are_direct_for_tcp_only() {
+fn allowlisted_tcp_is_direct_but_udp_stays_on_the_residential_chain() {
     let plan = Plan {
         target: crate::host::Distro {
             id: "test-id".into(),
@@ -1151,8 +1151,8 @@ fn allowlisted_destinations_are_direct_for_tcp_only() {
         route_details(&plan, Some(&runtime), "tcp", stun),
         Ok((Route::Direct(stun), "ip_or_cidr"))
     );
-    // A direct UDP flow would let an allowlisted STUN server report the real
-    // Windows address to a web page, so UDP is chained like any other.
+    // UDP stays in the residential chain. An allowlisted STUN server must
+    // never receive a socket sourced by Windows.
     assert_eq!(
         route_details(&plan, Some(&runtime), "udp", stun),
         Ok((Route::Chain(stun), "allowlist_udp"))
@@ -1162,8 +1162,8 @@ fn allowlisted_destinations_are_direct_for_tcp_only() {
         route_details(&plan, Some(&runtime), "udp", other),
         Ok((Route::Chain(other), "default_chain"))
     );
-    // A whitelisted domain's alias: TCP dials the real address directly, UDP
-    // asks the chain for that real address, never for the alias.
+    // A whitelisted domain's alias is resolved to the real address. TCP dials
+    // that address directly, while UDP keeps the residential chain.
     let real = Ipv4Addr::new(203, 0, 113, 50);
     let alias = runtime
         .dns

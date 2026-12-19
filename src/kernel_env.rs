@@ -453,9 +453,19 @@ pub enum NftablesInstall {
 
 /// The apt run, as root in the target. Every outcome exits 0 and says which
 /// it was on the last line, so the host never mistakes a failure for output.
-const NFTABLES_SCRIPT: &str = r#"
+fn nftables_script(host_proxy_port: u16) -> String {
+    format!(
+        r#"
 if command -v nft >/dev/null 2>&1; then echo wpl-nft:present; exit 0; fi
 if ! command -v apt-get >/dev/null 2>&1; then echo wpl-nft:no_apt; exit 0; fi
+host_gateway=$(ip route show default 2>/dev/null | awk 'NR == 1 {{print $3}}')
+case "$host_gateway" in
+    ''|*[!0-9.]*) echo wpl-nft:proxy_required; exit 0 ;;
+esac
+export http_proxy="socks5h://$host_gateway:{host_proxy_port}"
+export https_proxy="$http_proxy"
+export HTTP_PROXY="$http_proxy"
+export HTTPS_PROXY="$http_proxy"
 export DEBIAN_FRONTEND=noninteractive
 log=/tmp/wpl-nftables-install.log
 if apt-get update >"$log" 2>&1 && apt-get install -y --no-install-recommends nftables >>"$log" 2>&1 && command -v nft >/dev/null 2>&1; then
@@ -464,15 +474,18 @@ else
     tail -n 5 "$log" | tr -cd '[:print:]\n' | cut -c1-200
     echo wpl-nft:failed
 fi
-"#;
+"#,
+        host_proxy_port = host_proxy_port,
+    )
+}
 
 /// Installs the `nftables` package in `distro` with apt. Only for a target
 /// that is not taken over; it downloads from the target's own network.
-pub fn install_nftables(distro: &Distro) -> Result<NftablesInstall, String> {
+pub fn install_nftables(distro: &Distro, host_proxy_port: u16) -> Result<NftablesInstall, String> {
     let run = || {
         crate::host::guest_script_with_timeout(
             distro,
-            NFTABLES_SCRIPT,
+            &nftables_script(host_proxy_port),
             std::time::Duration::from_secs(600),
         )
     };
@@ -496,6 +509,7 @@ fn parse_nftables_install(output: &str) -> Result<NftablesInstall, String> {
         Some("wpl-nft:present") => Ok(NftablesInstall::Present),
         Some("wpl-nft:installed") => Ok(NftablesInstall::Installed),
         Some("wpl-nft:no_apt") => Err("nftables_install_requires_apt".into()),
+        Some("wpl-nft:proxy_required") => Err("nftables_install_requires_proxy".into()),
         Some("wpl-nft:failed") => Err(format!(
             "nftables_install_failed: {}",
             lines[..lines.len() - 1].join(" / ")

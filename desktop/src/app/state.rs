@@ -190,6 +190,7 @@ pub(crate) struct Desktop {
     pub(crate) backup_dialog_open: bool,
     pub(crate) environment_backup_target: Option<String>,
     pub(crate) backup_result_path: Option<String>,
+    pub(crate) fingerprint_dialog_open: bool,
     pub(crate) timezone_dialog_open: bool,
     pub(crate) environment_zsh: bool,
     pub(crate) environment_chrome: bool,

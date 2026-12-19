@@ -404,13 +404,10 @@ fn files_hash_to_lowercase_hex() {
 }
 
 #[test]
-fn routes_try_the_host_proxy_first_then_direct() {
+fn routes_use_only_the_host_proxy() {
     let proxy: SocketAddrV4 = "127.0.0.1:7890".parse().unwrap();
-    assert_eq!(
-        routes(Some(proxy)),
-        vec![Route::Socks5(proxy), Route::Direct]
-    );
-    assert_eq!(routes(None), vec![Route::Direct]);
+    assert_eq!(routes(Some(proxy)), vec![Route::Socks5(proxy)]);
+    assert!(routes(None).is_empty());
 }
 
 #[test]
@@ -425,7 +422,7 @@ fn a_definite_answer_wins_over_network_failures() {
     .unwrap_err();
     assert_eq!(
         error,
-        UpdateError::Network("host SOCKS5 127.0.0.1:7890: down 1; direct: down 2".into())
+        UpdateError::Network("host SOCKS5 127.0.0.1:7890: down 1".into())
     );
     let error = attempt(&both, |route| -> Result<(), UpdateError> {
         match route {
@@ -440,7 +437,9 @@ fn a_definite_answer_wins_over_network_failures() {
             Route::Socks5(_) => Err(UpdateError::Network("down".into())),
             Route::Direct => Ok(7),
         }),
-        Ok(7)
+        Err(UpdateError::Network(
+            "host SOCKS5 127.0.0.1:7890: down".into()
+        ))
     );
     assert_eq!(
         attempt(&[], |_| Ok(1)),

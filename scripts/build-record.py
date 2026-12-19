@@ -5,7 +5,7 @@ It declares the release version, the MSVC target, the Cargo.lock digest and
 both executables' digests. It is the caller's declaration, not authenticated
 provenance (see docs/plans/m5/README.md).
 
-Usage: build-record.py --version X.Y.Z --backend EXE --desktop EXE --output JSON
+Usage: build-record.py --version X.Y.Z --backend EXE --desktop EXE --installer EXE --output JSON
 """
 import argparse
 import hashlib
@@ -23,7 +23,7 @@ def digest(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    for name in ("version", "backend", "desktop", "output"):
+    for name in ("version", "backend", "desktop", "installer", "output"):
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
     record = {
@@ -34,6 +34,7 @@ def main():
         "binaries": {
             "wsl-proxyctl.exe": {"version": args.version, "sha256": digest(args.backend)},
             "wsl-proxy-desktop.exe": {"version": args.version, "sha256": digest(args.desktop)},
+            "wsl-proxy-installer.exe": {"version": args.version, "sha256": digest(args.installer)},
         },
     }
     with open(args.output, "x", encoding="utf-8") as handle:

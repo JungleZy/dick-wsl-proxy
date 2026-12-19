@@ -50,8 +50,8 @@ struct Watch {
     networks: Vec<String>,
     /// Why they could not be read or synced in the last round, if so.
     network_error: Option<String>,
-    /// After a loss that leaves the target direct, the drop-only rules
-    /// (decision 33): where they stand as of the last round.
+    /// After a loss, the drop-only rules (decision 33): where they stand as
+    /// of the last round.
     block: Option<BlockState>,
 }
 
@@ -168,9 +168,14 @@ fn recovery_due(observed: &Observed) -> bool {
 /// rules are gone or no longer apply (decision 33). Not a changed
 /// environment or unprovable mappings, where the rules still stand.
 fn blockable(reason: &str) -> bool {
-    ["restarted", "rules_missing", "rules_incomplete"]
-        .iter()
-        .any(|kind| reason.starts_with(&format!("protection_lost: {kind}:")))
+    [
+        "restarted",
+        "rules_missing",
+        "rules_incomplete",
+        "container_networks_unavailable",
+    ]
+    .iter()
+    .any(|kind| reason.starts_with(&format!("protection_lost: {kind}:")))
 }
 
 /// The outcome of one guest observation, judged only by its evidence.
@@ -301,8 +306,8 @@ fn unix_seconds() -> Option<u64> {
 pub(crate) struct WatchRound {
     plan: Plan,
     generation: u64,
-    /// The loss is already recorded and leaves the target direct: this round
-    /// only (re)blocks it (decision 33).
+    /// The loss is already recorded: this round only (re)blocks the target
+    /// (decision 33).
     block: bool,
 }
 
@@ -628,12 +633,20 @@ impl Session {
             Finding::Inspected(observed, update) => {
                 self.watch.target_running = Some(true);
                 if let Some(update) = update {
+                    let network_error = update.error.clone();
                     *note = self.record_networks(update);
+                    if let Some(error) = network_error {
+                        let reason = self.lose(format!(
+                            "protection_lost: container_networks_unavailable: {error}"
+                        ));
+                        *block = Some(round.plan.clone());
+                        return reason;
+                    }
                 }
                 match observed {
                     Observed::Protected | Observed::Unverified(_) => None,
-                    // Already lost, its rules still standing: only a loss
-                    // that leaves the target direct changes anything now.
+                    // Already lost, its rules still standing: only another
+                    // loss that requires a fail-closed block changes anything.
                     Observed::Lost(reason) if self.watch.lost.is_some() && !blockable(&reason) => {
                         None
                     }
@@ -661,7 +674,7 @@ impl Session {
                 (
                     "warning",
                     format!(
-                        "读不出目标的 Docker 网络（{error}）：已有的容器规则保持不变，新建的容器网络暂时不经代理。"
+                        "读不出目标的 Docker 网络（{error}）：已进入断网恢复，不能证明新建网络仍受住宅代理保护。"
                     ),
                 )
             })
@@ -822,6 +835,10 @@ impl Session {
         if p.system_dns.is_some() != runtime.is_some() {
             return Err("policy_mode_mismatch".into());
         }
+        #[cfg(not(test))]
+        if runtime.is_none() {
+            return Err("residential_policy_required".into());
+        }
         // IPv4 domain exceptions use per-name synthetic addresses. IPv6 has no
         // equivalent alias space, so refuse this combination instead of
         // silently routing an allowlisted AAAA answer through the chain.
@@ -860,11 +877,26 @@ impl Session {
             Err(e) => {
                 if runtime.is_some() {
                     // A partial filter/NAT transaction is not proof of either a healthy or an
-                    // idle target. Keep ownership and stop all forwarding until explicit recovery.
+                    // idle target. Put the drop-only guard in place before stopping the ingress.
+                    // The persistent guard normally installed by kernel::install already does
+                    // this, and this second attempt covers failures while that guard was being
+                    // written.
+                    let block_error = kernel::block(&p, &[]).err();
+                    let terminate_error = if block_error.is_some() {
+                        host::wsl_command(
+                            &["--terminate".into(), p.target.name.clone()],
+                            None,
+                            std::time::Duration::from_secs(30),
+                        )
+                        .err()
+                    } else {
+                        None
+                    };
                     let shutdown = sockets.stop().err();
                     self.live = Some((p, sockets));
-                    let reason =
-                        format!("managed_install_unverified:{e}; ingress_stop:{shutdown:?}");
+                    let reason = format!(
+                        "managed_install_unverified:{e}; block_error:{block_error:?}; terminate_error:{terminate_error:?}; ingress_stop:{shutdown:?}"
+                    );
                     self.readiness = Some(Err(reason.clone()));
                     return Err(reason);
                 }

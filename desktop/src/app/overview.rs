@@ -479,7 +479,7 @@ fn route_counts(sessions: &[Value]) -> Option<[u128; 4]> {
 fn route_section([direct, chain, dns, rejected]: [u128; 4]) -> Stateful<Div> {
     let counts = [
         ("直连", direct, ROUTE_DIRECT),
-        ("双跳", chain, TEAL),
+        ("代理转发", chain, TEAL),
         ("DNS", dns, AMBER),
         ("拒绝", rejected, RUST),
     ];

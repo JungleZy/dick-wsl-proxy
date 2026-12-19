@@ -187,7 +187,7 @@ def main():
         "- 工具链：" + "；".join(line.strip() for line in toolchain.splitlines() if line.strip().startswith(("rustc ", "host: ", "cargo ", "Python "))),
         f"- 构建机：GitHub Actions `{os.environ.get('ImageOS', 'windows')}` 镜像 `{os.environ.get('ImageVersion', '未知')}`",
         "- 许可证：本项目 MIT（包里的 `LICENSE`）；第三方依赖的许可证见包里的 `THIRD-PARTY-NOTICES.json` 和 `licenses/`",
-        "- C 运行库：两个 EXE 的普通导入和延迟加载导入里都没有 C 运行库 DLL（`VCRUNTIME*`、`MSVCP*`、`UCRTBASE`、`api-ms-win-crt-*`），"
+        "- C 运行库：三个 EXE 的普通导入和延迟加载导入里都没有 C 运行库 DLL（`VCRUNTIME*`、`MSVCP*`、`UCRTBASE`、`api-ms-win-crt-*`），"
         "不需要另装 Visual C++ 运行库。",
     ]
     for exe, found in sorted(imports.items()):
@@ -231,8 +231,8 @@ def main():
         "",
         "1. 核对上面的 SHA-256，把 ZIP 完整解压到一个新目录（不要解压到安装目录里）。",
         "2. 升级或卸载前，先在旧版里停止接管、恢复直连，再关闭窗口（托盘菜单「退出」）。",
-        "3. 在普通 Windows PowerShell 里运行 `.\\install.ps1`（默认装到 `%LOCALAPPDATA%\\Programs\\WslProxy`，可用 `-InstallDir` 指定）；"
-        "卸载运行 `.\\uninstall.ps1`。不需要管理员权限，不要为此改执行策略。",
+        "3. 在命令行运行 `wsl-proxy-installer.exe install`（默认装到 `%LOCALAPPDATA%\\Programs\\WslProxy`，可用 `--install-dir` 指定）；"
+        "卸载运行 `wsl-proxy-installer.exe uninstall`。不需要管理员权限，也不调用 PowerShell。",
         "4. 安装器拒绝降级、同版本不同构建、被改过的包、安装目录里来历不明的文件，以及接管中或窗口未关时的操作。"
         "卸载只删程序文件，配置库 `desktop.sqlite`（含明文住宅凭据）留在原目录。",
         "",

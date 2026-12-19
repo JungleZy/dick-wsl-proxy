@@ -76,6 +76,20 @@ fn valid_environment_hostname(hostname: &str) -> bool {
             }))
 }
 
+fn valid_fingerprint_username(username: &str) -> bool {
+    let mut chars = username.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    matches!(first, 'a'..='z' | '_')
+        && username.len() <= 32
+        && chars.all(|character| matches!(character, 'a'..='z' | '0'..='9' | '_' | '-'))
+}
+
+fn valid_fingerprint_hostname(hostname: &str) -> bool {
+    !hostname.is_empty() && valid_environment_hostname(hostname)
+}
+
 impl Desktop {
     pub(crate) fn environment_install_path(base: &str, name: &str) -> String {
         let base_path = std::path::PathBuf::from(base);
@@ -700,7 +714,7 @@ impl Desktop {
         });
         let target_name = self.environment_display_name(&target);
         let message = format!(
-            "将用 {target_name} 自己的住宅代理接管 TCP、UDP 和系统 DNS，直连例外只适用于 TCP。启动前会改成住宅出口时区，安装常用时间查询脚本并重启该发行版，结束其中的程序。停止后保留时区和脚本。通过绝对路径或自定义脚本仍可能读到宿主机时区。"
+            "将用 {target_name} 自己的住宅代理接管 TCP、UDP 和系统 DNS。白名单 TCP 直连，其余流量经住宅代理，链路失败就断网，不会回落到本机出口。启动前会改成住宅出口时区，安装常用时间查询脚本并重启该发行版，结束其中的程序。停止后保留时区和脚本。通过绝对路径或自定义脚本仍可能读到宿主机时区。"
         );
         self.confirmation = Some(Confirmation {
             kind,
@@ -1228,17 +1242,16 @@ impl Desktop {
         } else {
             "SOCKS5 的用户名和密码是明文"
         };
-        // 经宿主 SOCKS5 的那一路把域名交给它解析，只有直连这一路要问本机 DNS。
         let lookup = if residential["ip"]
             .as_str()
             .is_some_and(|ip| ip.trim().parse::<std::net::Ipv4Addr>().is_err())
         {
-            "服务器填的是域名，直连那一条还会用本机 DNS 查它的地址。"
+            "服务器填的是域名，直连那一路还会用本机 DNS 查它的地址。"
         } else {
             ""
         };
         let message = format!(
-            "将用这个环境已保存的住宅代理检测两条路：一条从 Windows 直接连住宅服务器，一条经宿主 SOCKS5 连过去。两条都会登录，并让住宅代理连一次 DNS 上游，各自最多 8 秒。直连那一条不经前置代理：{credentials}，会经本地网络直接发出，住宅服务商也会看到你的真实 IP。{lookup}检测不改变接管状态和规则。"
+            "将用这个环境已保存的住宅代理检测两条路：一条从 Windows 直接连住宅服务器，一条经宿主 SOCKS5 连过去。两条都会登录，并让住宅代理连一次 DNS 上游，各自最多 8 秒。直连那一条不经前置代理：{credentials}，会经本地网络直接发出，住宅服务商会看到本机公网 IP，但最终网站仍由住宅代理出站。{lookup}检测不改变接管状态和规则。"
         );
         let ok_view = cx.entity().clone();
         let cancel_view = ok_view.clone();
@@ -1923,7 +1936,7 @@ impl Desktop {
         cx.notify();
     }
 
-    /// 后台查出了启动命令：在后台线程里写快捷方式（要跑 PowerShell，约一秒），
+    /// 后台查出了启动命令：在后台线程里通过 Windows Shell COM 写快捷方式，
     /// 写完把结果显示在应用窗口里。
     pub(crate) fn accept_app_command(
         &mut self,
@@ -2222,6 +2235,62 @@ impl Desktop {
         self.open_backup_dialog(window, cx);
     }
 
+    pub(crate) fn environment_fingerprint_reset(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.management_locked() || self.fingerprint_dialog_open {
+            return;
+        }
+        self.fields.fingerprint_username.set_value("", window, cx);
+        self.fields.fingerprint_hostname.set_value("", window, cx);
+        self.dialog_error = None;
+        self.fingerprint_dialog_open = true;
+        self.open_fingerprint_dialog(name, window, cx);
+    }
+
+    pub(crate) fn environment_fingerprint_reset_submit(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.management_locked() {
+            return false;
+        }
+        let username = Self::field_value(&self.fields.fingerprint_username, cx);
+        if !valid_fingerprint_username(&username) {
+            self.dialog_error = Some(
+                "用户名只能使用小写字母、数字、下划线或短横线，且必须以小写字母或下划线开头，最长 32 个字符。"
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        }
+        let hostname = Self::field_value(&self.fields.fingerprint_hostname, cx);
+        if !valid_fingerprint_hostname(&hostname) {
+            self.dialog_error = Some(
+                "主机名只能使用字母、数字、点和短横线，每段以字母或数字开头结尾，最长 63 个字符。"
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        }
+        self.dialog_error = None;
+        self.send(
+            Kind::EnvironmentFingerprintReset,
+            json!({
+                "command":"environment_fingerprint_reset",
+                "name":name,
+                "username":username,
+                "hostname":hostname,
+            }),
+            cx,
+        );
+        true
+    }
+
     pub(crate) fn environment_backup_submit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.management_locked() {
             return false;
@@ -2456,7 +2525,10 @@ fn confirmation_wording(kind: Kind, name: Option<String>, more: usize) -> (Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, confirmation_wording, installed_components, traffic_hint};
+    use super::{
+        Kind, confirmation_wording, installed_components, traffic_hint, valid_fingerprint_hostname,
+        valid_fingerprint_username,
+    };
     use serde_json::json;
 
     #[test]
@@ -2486,6 +2558,22 @@ mod tests {
             [false, true, true]
         );
         assert_eq!(installed_components(&json!({})), [false; 3]);
+    }
+
+    #[test]
+    fn fingerprint_inputs_match_the_guest_validation_rules() {
+        for username in ["guest", "_worker", "a-1"] {
+            assert!(valid_fingerprint_username(username), "{username}");
+        }
+        for username in ["", "Guest", "1guest", "guest.name", "guest name"] {
+            assert!(!valid_fingerprint_username(username), "{username}");
+        }
+        for hostname in ["guest-workstation", "Guest.Workstation", "a1"] {
+            assert!(valid_fingerprint_hostname(hostname), "{hostname}");
+        }
+        for hostname in ["", "-guest", "guest-", "guest_name", "guest name"] {
+            assert!(!valid_fingerprint_hostname(hostname), "{hostname}");
+        }
     }
 
     #[test]

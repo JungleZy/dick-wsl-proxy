@@ -130,9 +130,14 @@ impl Runtime {
             let (config, residential, _) = crate::desktop_store::load_runtime(path, distro_id)?;
             let validated = crate::policy::Validated::new(config)?;
             let policy = Arc::new(Policy::assemble_for_store(validated, residential)?);
+            // Prefer a direct residential transport when the endpoint accepts
+            // the startup login. The final destination remains behind that
+            // residential proxy.
+            policy.prefer_direct_residential();
             return Self::with_policy(policy);
         }
         let policy = Arc::new(Policy::from_file(path, distro_id)?);
+        policy.prefer_direct_residential();
         Self::with_policy(policy)
     }
 

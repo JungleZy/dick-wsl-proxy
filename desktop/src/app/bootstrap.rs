@@ -200,6 +200,8 @@ impl Desktop {
             environment_username: input(window, cx, "例如 dev", false),
             environment_password: input(window, cx, "设置默认用户密码", false),
             environment_timezone: input(window, cx, "例如 Asia/Shanghai 或 Etc/UTC", false),
+            fingerprint_username: input(window, cx, "例如 guest", false),
+            fingerprint_hostname: input(window, cx, "例如 guest-workstation", false),
         };
         let mut subscriptions = Vec::new();
         // 每个输入框属于哪一页的保存；环境表单的输入框不属于任何一页的保存。
@@ -227,6 +229,8 @@ impl Desktop {
             (&fields.environment_username, None),
             (&fields.environment_password, None),
             (&fields.environment_timezone, None),
+            (&fields.fingerprint_username, None),
+            (&fields.fingerprint_hostname, None),
         ] {
             if let Field::Single(field) = field {
                 subscriptions.push(cx.subscribe(field, move |this, _, event, cx| {
@@ -421,6 +425,7 @@ impl Desktop {
             backup_dialog_open: false,
             environment_backup_target: None,
             backup_result_path: None,
+            fingerprint_dialog_open: false,
             timezone_dialog_open: false,
             environment_zsh: true,
             environment_chrome: true,
@@ -669,6 +674,12 @@ impl Desktop {
                     Kind::EnvironmentUpgrade => format!(
                         "正在升级 {} 的软件包…",
                         self.environment_task.as_ref().map_or("环境", |task| task.name.as_str())
+                    ),
+                    Kind::EnvironmentFingerprintReset => format!(
+                        "正在清理 {} 的环境指纹并重启…",
+                        self.environment_task
+                            .as_ref()
+                            .map_or("环境", |task| task.name.as_str())
                     ),
                     Kind::EnvironmentDelete | Kind::EnvironmentBackup => format!("{}中…",kind.label()),
                     Kind::WslUpdate => {
@@ -1353,6 +1364,7 @@ impl Desktop {
                     | Kind::Probe
                     | Kind::EnvironmentCreate
                     | Kind::EnvironmentEdit
+                    | Kind::EnvironmentFingerprintReset
                     | Kind::EnvironmentBackup
                     | Kind::EnvironmentDelete
                     | Kind::ResetDnsAliases
@@ -1412,6 +1424,9 @@ impl Desktop {
             }
             Kind::EnvironmentEdit => {
                 format!("组件安装失败，环境设置未更新：{readable_error}")
+            }
+            Kind::EnvironmentFingerprintReset => {
+                format!("环境指纹清理失败：{readable_error}")
             }
             Kind::EnvironmentDelete => format!("环境删除失败：{readable_error}"),
             Kind::EnvironmentUpgrade => {
@@ -1513,6 +1528,7 @@ impl Desktop {
                     let operation = match job["command"].as_str() {
                         Some("environment_create") => "新建环境",
                         Some("environment_edit") => "编辑环境",
+                        Some("environment_fingerprint_reset") => "清理环境指纹",
                         Some("environment_backup") => "备份环境",
                         Some("environment_delete") => "删除环境",
                         Some("wsl_platform_update") => "升级 WSL 平台",
@@ -1845,6 +1861,18 @@ impl Desktop {
                 } else {
                     "组件安装成功，环境能力已刷新。".into()
                 };
+            }
+            Kind::EnvironmentFingerprintReset => {
+                if let Some(environment) = value.get("environment")
+                    && self
+                        .environment_selected
+                        .as_deref()
+                        .is_some_and(|selected| names_target(environment, selected))
+                {
+                    self.accept_environment_detail(environment.clone(), window, cx);
+                }
+                self.error = false;
+                self.notice = "环境指纹已清理并随机重置，环境已重启。".into();
             }
             Kind::EnvironmentUpgrade => {
                 let name = self.operation_target.as_deref().unwrap_or("环境");

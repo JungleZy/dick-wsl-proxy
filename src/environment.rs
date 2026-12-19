@@ -18,6 +18,7 @@ const IMPORT_DEADLINE: Duration = Duration::from_secs(10 * 60);
 const CONFIGURE_DEADLINE: Duration = Duration::from_secs(20 * 60);
 const EXPORT_DEADLINE: Duration = Duration::from_secs(30 * 60);
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30 * 60);
+const FINGERPRINT_RESET_DEADLINE: Duration = Duration::from_secs(2 * 60);
 /// The read-only feature view runs inline while the daemon holds the controller
 /// lock, so status and stop wait behind it. Enough for a cold distro start.
 const INSPECT_DEADLINE: Duration = Duration::from_secs(60);
@@ -32,6 +33,10 @@ pub(crate) struct InstallOptions {
     pub(crate) timezone: Option<String>,
     /// The create form's hostname; empty falls back to the environment name.
     pub(crate) hostname: Option<String>,
+    /// Port of the Windows host's loopback SOCKS5 proxy. WSL cannot reach the
+    /// Windows loopback address directly, so the setup script combines this
+    /// with the NAT gateway address before downloading packages.
+    pub(crate) host_proxy_port: Option<u16>,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -278,6 +283,108 @@ wsl_conf_set() {
 }
 "#;
 
+/// Reset the Linux identity files that commonly identify a WSL distribution.
+/// The values supplied by the desktop are quoted before they enter the script.
+/// The script runs as root, writes the same fresh machine id to both locations
+/// used by systemd and D-Bus, and disables WSL's automatic hosts-file rewrite
+/// so the Windows computer name is not put back on the next boot.
+fn fingerprint_reset_script(username: &str, hostname: &str) -> String {
+    let username = shell_quote(username);
+    let hostname = shell_quote(hostname);
+    format!(
+        r#"#!/bin/sh
+set -eu
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+environment_user={username}
+environment_hostname={hostname}
+
+{wsl_conf_set}
+
+if [ "$(id -u)" != 0 ]; then
+    echo 'fingerprint_root_required' >&2
+    exit 30
+fi
+if ! command -v od >/dev/null 2>&1 || ! command -v tr >/dev/null 2>&1; then
+    echo 'fingerprint_random_tools_missing' >&2
+    exit 31
+fi
+
+random_machine_id() {{
+    value=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    case "$value" in
+        ''|*[!0123456789abcdef]*)
+            echo 'fingerprint_random_failed' >&2
+            exit 32
+            ;;
+    esac
+    [ "${{#value}}" -eq 32 ] || {{
+        echo 'fingerprint_random_failed' >&2
+        exit 32
+    }}
+    printf '%s' "$value"
+}}
+
+# Write beside the destination and replace it, so an old symlink cannot make
+# this operation write somewhere outside the distribution's identity files.
+write_text() {{
+    path=$1
+    value=$2
+    mode=$3
+    directory=${{path%/*}}
+    [ -d "$directory" ] || mkdir -p "$directory"
+    temporary="$directory/.wsl-proxy-fingerprint.$$"
+    (umask 077; printf '%s\n' "$value" > "$temporary")
+    chmod "$mode" "$temporary"
+    mv -f "$temporary" "$path"
+}}
+
+machine_id=$(random_machine_id)
+write_text /etc/machine-id "$machine_id" 0444
+mkdir -p /var/lib/dbus
+write_text /var/lib/dbus/machine-id "$machine_id" 0444
+
+if ! id "$environment_user" >/dev/null 2>&1; then
+    if ! command -v useradd >/dev/null 2>&1; then
+        echo 'fingerprint_user_tools_missing' >&2
+        exit 33
+    fi
+    useradd --create-home --shell /bin/bash "$environment_user"
+fi
+
+write_text /etc/hostname "$environment_hostname" 0644
+hosts=$(printf '%s\n' \
+    '127.0.0.1 localhost' \
+    "127.0.1.1 $environment_hostname" \
+    '::1 localhost ip6-localhost ip6-loopback')
+write_text /etc/hosts "$hosts" 0644
+wsl_conf_set user default "$environment_user"
+wsl_conf_set network hostname "$environment_hostname"
+wsl_conf_set network generateHosts false
+
+# Change the live value when possible; the distribution is terminated below,
+# so the value is also applied to the next WSL boot.
+if command -v hostname >/dev/null 2>&1; then
+    hostname "$environment_hostname" || true
+fi
+
+# SSH host keys and systemd's saved random seed are identity material too.
+# Regenerating keys is best effort because minimal distributions may not have
+# openssh installed.
+for key in /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; do
+    [ -e "$key" ] || continue
+    rm -f "$key"
+done
+if command -v ssh-keygen >/dev/null 2>&1; then
+    ssh-keygen -A >/dev/null 2>&1 || true
+fi
+rm -f /var/lib/systemd/random-seed /run/systemd/random-seed 2>/dev/null || true
+printf '%s\n' fingerprint_reset_ok
+"#,
+        wsl_conf_set = WSL_CONF_SET,
+    )
+}
+
 fn setup_script(options: InstallOptions, hostname: Option<&str>) -> String {
     // Only `create` supplies a username. Every run enables systemd so an edited
     // distribution can become a takeover target; a newly created environment
@@ -299,6 +406,9 @@ fn setup_script(options: InstallOptions, hostname: Option<&str>) -> String {
         .map(shell_quote)
         .unwrap_or_else(|| "''".into());
     let timezone = options.timezone.as_deref().unwrap_or("");
+    let host_proxy_port = options
+        .host_proxy_port
+        .map_or_else(|| "0".to_owned(), |port| port.to_string());
     let refresh_queries = if timezone.is_empty() {
         ":".to_owned()
     } else {
@@ -319,8 +429,46 @@ environment_user={username}
 environment_password={password}
 environment_hostname={hostname}
 timezone={timezone}
+host_proxy_port={host_proxy_port}
 
 {wsl_conf_set}
+
+# WSL cannot connect to a host proxy through 127.0.0.1 in every networking
+# mode. The default route's gateway is the Windows NAT address. Passing the
+# saved first-hop port lets apt, wget and the Chrome key download use the same
+# host path as the desktop controller without putting credentials in the guest.
+host_gateway=''
+apt_proxy_active=0
+if [ "$host_proxy_port" != 0 ] && command -v ip >/dev/null 2>&1; then
+    host_gateway=$(ip route show default 2>/dev/null | awk 'NR == 1 {{print $3}}')
+    case "$host_gateway" in
+        ''|*[!0-9.]*) ;;
+        *)
+            export http_proxy="socks5h://$host_gateway:$host_proxy_port"
+            export https_proxy="$http_proxy"
+            export HTTP_PROXY="$http_proxy"
+            export HTTPS_PROXY="$http_proxy"
+            apt_proxy_active=1
+            ;;
+    esac
+fi
+
+clear_apt_proxy() {{
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+    apt_proxy_active=0
+}}
+
+# Package setup is allowed only through the configured host SOCKS5. A failed
+# proxy must stop the operation. Retrying without the proxy would expose the
+# laptop's normal Windows/WSL egress before the takeover has installed its
+# residential chain.
+apt_run() {{
+    [ "$apt_proxy_active" = 1 ] || {{
+        echo 'environment_proxy_required' >&2
+        return 1
+    }}
+    apt-get "$@"
+}}
 
 if [ -n "$timezone" ]; then
     zone="/usr/share/zoneinfo/$timezone"
@@ -351,7 +499,7 @@ if [ "$new_environment" = 1 ] && command -v apt-get >/dev/null 2>&1; then
     run_apt=1
 fi
 if [ "$run_apt" = 1 ]; then
-    apt-get update
+    apt_run update
     packages=""
     if [ "$install_zsh" = 1 ] && apt-cache show zsh >/dev/null 2>&1; then
         packages="$packages zsh"
@@ -377,26 +525,39 @@ if [ "$run_apt" = 1 ]; then
     done
     if [ -n "$packages" ]; then
         # The package list is assembled from fixed package names above.
-        apt-get install -y --no-install-recommends $packages
+        apt_run install -y --no-install-recommends $packages
     fi
 
     if [ "$install_chrome" = 1 ]; then
-        apt-get update
-        chrome_packages="ca-certificates wget gnupg"
+        apt_run update
+        chrome_packages="ca-certificates curl wget gnupg"
         for package in locales fonts-noto-cjk fonts-noto-color-emoji; do
             if apt-cache show "$package" >/dev/null 2>&1; then
                 chrome_packages="$chrome_packages $package"
             fi
         done
-        apt-get install -y --no-install-recommends $chrome_packages
+        apt_run install -y --no-install-recommends $chrome_packages
         install -d -m 0755 /etc/apt/keyrings
-        wget -qO- https://dl.google.com/linux/linux_signing_key.pub \
-            | gpg --dearmor --yes -o /etc/apt/keyrings/google-chrome.gpg
+        download_key() {{
+            [ "$apt_proxy_active" = 1 ] || {{
+                echo 'environment_proxy_required' >&2
+                return 1
+            }}
+            if command -v curl >/dev/null 2>&1; then
+                curl --fail --silent --show-error --location \
+                    --socks5-hostname "$host_gateway:$host_proxy_port" \
+                    https://dl.google.com/linux/linux_signing_key.pub
+            else
+                echo 'environment_curl_required_for_proxy' >&2
+                return 1
+            fi
+        }}
+        download_key | gpg --dearmor --yes -o /etc/apt/keyrings/google-chrome.gpg
         printf '%s\n' \
             'deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' \
             > /etc/apt/sources.list.d/google-chrome.list
-        apt-get update
-        apt-get install -y --no-install-recommends google-chrome-stable
+        apt_run update
+        apt_run install -y --no-install-recommends google-chrome-stable
         cat > /usr/local/bin/chrome <<'CHROME'
 #!/bin/sh
 set -eu
@@ -688,6 +849,7 @@ if [ -r /etc/os-release ]; then
 fi
 kernel_name=$(uname -r 2>/dev/null | head -n 1)
 architecture=$(uname -m 2>/dev/null | head -n 1)
+hostname_name=$(hostname 2>/dev/null | head -n 1)
 input_method=false
 if [ -f /etc/profile.d/wsl-proxy-chinese-input.sh ] || command -v fcitx5 >/dev/null 2>&1; then input_method=true; fi
 chrome=false
@@ -748,8 +910,8 @@ printf '"zh_locale":%s,"fcitx5_gtk":%s,"input_profile":"%s","chrome_launcher":"%
     "$zh_locale" "$fcitx5_gtk" "$input_profile" "$chrome_launcher"
 printf '"systemd_configured":%s,"pid1":"%s","iptables_legacy":%s,"ip6tables_legacy":%s,' \
     "$systemd_configured" "$(json_string "$pid1")" "$(has iptables-legacy)" "$(has ip6tables-legacy)"
-printf '"default_user":"%s","wslg":%s,"x11_socket":%s,"disk_total_kb":"%s","disk_used_kb":"%s"}\n' \
-    "$(json_string "$default_user")" "$wslg" "$x11_socket" "$disk_total_kb" "$disk_used_kb"
+printf '"default_user":"%s","hostname":"%s","wslg":%s,"x11_socket":%s,"disk_total_kb":"%s","disk_used_kb":"%s"}\n' \
+    "$(json_string "$default_user")" "$(json_string "$hostname_name")" "$wslg" "$x11_socket" "$disk_total_kb" "$disk_used_kb"
 "#
 }
 
@@ -1052,6 +1214,42 @@ pub(crate) fn edit(key: &str, options: InstallOptions) -> Result<Value, String> 
     result
 }
 
+/// Reset the distribution's guest-visible identity and restart it so services
+/// read the new values. Existing Linux accounts are kept, while the requested
+/// account becomes WSL's default and is created when it does not exist.
+pub(crate) fn reset_fingerprint(
+    key: &str,
+    username: &str,
+    hostname: &str,
+) -> Result<Value, String> {
+    if username.is_empty() {
+        return Err("fingerprint_username_required".into());
+    }
+    if !valid_username(username) {
+        return Err("fingerprint_username_invalid".into());
+    }
+    if hostname.is_empty() {
+        return Err("fingerprint_hostname_required".into());
+    }
+    if !valid_hostname(hostname) {
+        return Err("fingerprint_hostname_invalid".into());
+    }
+    let distro = locate(key)?;
+    host::guest_script_with_timeout(
+        &distro,
+        &fingerprint_reset_script(username, hostname),
+        FINGERPRINT_RESET_DEADLINE,
+    )
+    .map_err(|error| format!("fingerprint_reset_failed:{error}"))?;
+    host::wsl_command(
+        &["--terminate".into(), distro.name.clone()],
+        None,
+        IMPORT_DEADLINE,
+    )
+    .map_err(|error| format!("fingerprint_restart_failed:{error}"))?;
+    view(&distro.name)
+}
+
 pub(crate) fn backup(key: &str, destination: &str) -> Result<Value, String> {
     let distro = locate(key)?;
     let destination = absolute_path(destination, "environment_backup")?;
@@ -1085,8 +1283,8 @@ pub(crate) fn remove(key: &str) -> Result<Value, String> {
 mod tests {
     use super::{
         InstallOptions, absolute_path, created_by_request, default_hostname, environment_hostname,
-        inspect_script, setup_script, valid_distribution, valid_hostname, valid_name,
-        valid_password, valid_timezone, valid_username, within_windows_path,
+        fingerprint_reset_script, inspect_script, setup_script, valid_distribution, valid_hostname,
+        valid_name, valid_password, valid_timezone, valid_username, within_windows_path,
     };
     use crate::host::Distro;
     use std::path::Path;
@@ -1314,6 +1512,8 @@ mod tests {
                 .split("cat > /usr/local/bin/chrome")
                 .next()
                 .expect("chrome install end");
+            assert!(chrome_install.contains("chrome_packages=\"ca-certificates curl wget gnupg\""));
+            assert!(chrome_install.contains("--socks5-hostname"));
             assert!(chrome_install.contains("fonts-noto-cjk"));
             assert!(!chrome_install.contains("language-pack"));
         }
@@ -1596,6 +1796,7 @@ mod tests {
                 username: Some("dev".into()),
                 password: Some("p@ss'word".into()),
                 timezone: None,
+                host_proxy_port: None,
             },
             InstallOptions {
                 timezone: Some("Asia/Shanghai".into()),
@@ -1615,6 +1816,31 @@ mod tests {
                 .unwrap();
             assert!(child.wait().unwrap().success());
         }
+        let mut child = Command::new("sh")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(fingerprint_reset_script("new_user", "new-host.example").as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn fingerprint_reset_script_replaces_identity_material_and_escapes_inputs() {
+        let script = fingerprint_reset_script("new_user", "new-host.example");
+        assert!(script.contains("/etc/machine-id"));
+        assert!(script.contains("/var/lib/dbus/machine-id"));
+        assert!(script.contains("/etc/hostname"));
+        assert!(script.contains("ssh-keygen -A"));
+        assert!(script.contains("wsl_conf_set network generateHosts false"));
+        let quoted = fingerprint_reset_script("user'one", "host'one");
+        assert!(quoted.contains("environment_user='user'\\''one'"));
+        assert!(quoted.contains("environment_hostname='host'\\''one'"));
     }
 
     #[cfg(unix)]
@@ -1741,6 +1967,7 @@ mod tests {
             "architecture",
             "pid1",
             "default_user",
+            "hostname",
             "disk_total_kb",
             "disk_used_kb",
         ] {

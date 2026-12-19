@@ -78,7 +78,8 @@ pub(crate) enum Command {
         #[arg(long)]
         expected_generation: Option<u64>,
     },
-    /// M1 diagnostic only: local test tuples without a proxy policy or DNS interception.
+    /// Retained for wire compatibility; product builds refuse unproxied
+    /// diagnostic forwarding.
     StartScoped {
         target: String,
         #[arg(long, default_value = "43531")]
@@ -366,9 +367,20 @@ pub(crate) fn dispatch_result(
                     "Stop this target's takeover first",
                 ));
             }
-            let outcome = kernel_env::install_nftables(distro).map_err(|e| {
+            let proxy_port = desktop_store::path()
+                .and_then(|path| desktop_store::ensure(&path))
+                .and_then(|record| {
+                    record
+                        .profile
+                        .first_hop_port()
+                        .ok_or_else(|| "desktop_profile_first_hop_invalid".into())
+                })
+                .map_err(error)?;
+            let outcome = kernel_env::install_nftables(distro, proxy_port).map_err(|e| {
                 let code = if e.starts_with("nftables_install_requires_apt") {
                     "nftables_install_requires_apt"
+                } else if e.starts_with("nftables_install_requires_proxy") {
+                    "nftables_install_requires_proxy"
                 } else {
                     "nftables_install_failed"
                 };
@@ -484,20 +496,11 @@ pub(crate) fn dispatch_result(
                 expected_generation,
             );
         }
-        Command::StartScoped {
-            target,
-            port,
-            origins,
-            expected_generation,
-        } => {
-            return start(
-                controller,
-                &target,
-                Some(port),
-                origins,
-                None,
-                expected_generation,
-            );
+        Command::StartScoped { .. } => {
+            return Err(Failure::new(
+                "residential_policy_required",
+                "诊断转发已停用，必须配置住宅代理后再启动接管",
+            ));
         }
         Command::Stop {
             expected_generation,

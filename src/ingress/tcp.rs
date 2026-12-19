@@ -52,7 +52,7 @@ pub(super) fn forward_tcp(
                     .policy
                     .chain(target)
             })
-            .map_err(|_| "two-hop TCP chain connect failed".to_string())?,
+            .map_err(|_| "residential proxy TCP connect failed".to_string())?,
         Route::ChainName => {
             let runtime = runtime.expect("fake-ip route requires M2 runtime");
             let (name, lease) = runtime
@@ -63,7 +63,7 @@ pub(super) fn forward_tcp(
             shared
                 .tcp_setup
                 .measure(|| runtime.policy.chain_name(&name, origin.port()))
-                .map_err(|_| "two-hop TCP chain connect by name failed".to_string())?
+                .map_err(|_| "residential proxy TCP connect by name failed".to_string())?
         }
         Route::Dns => unreachable!("DNS handled internally"),
     };

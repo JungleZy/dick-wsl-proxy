@@ -30,11 +30,13 @@ struct UdpFlow {
 }
 
 enum UdpTransport {
+    #[cfg(test)]
     Direct(UdpSocket),
     Chain(UdpChain),
 }
 
 impl UdpTransport {
+    #[cfg(test)]
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         match self {
             Self::Direct(socket) => socket.set_nonblocking(nonblocking),
@@ -44,6 +46,7 @@ impl UdpTransport {
 
     fn send(&self, payload: &[u8]) -> io::Result<usize> {
         match self {
+            #[cfg(test)]
             Self::Direct(socket) => socket.send(payload),
             Self::Chain(chain) => chain.send(payload),
         }
@@ -51,6 +54,7 @@ impl UdpTransport {
 
     fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
+            #[cfg(test)]
             Self::Direct(socket) => socket.recv(buffer),
             Self::Chain(chain) => chain.recv(buffer),
         }
@@ -59,6 +63,7 @@ impl UdpTransport {
     #[cfg(windows)]
     fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
         match self {
+            #[cfg(test)]
             Self::Direct(socket) => {
                 use std::os::windows::io::AsRawSocket;
                 socket.as_raw_socket()
@@ -292,7 +297,7 @@ fn forward_tcp(
         shared
             .tcp_setup
             .measure(|| runtime.policy.chain_ipv6(origin))
-            .map_err(|e| format!("IPv6 two-hop chain failed: {e}"))?
+            .map_err(|e| format!("IPv6 residential proxy chain failed: {e}"))?
     };
     flow.stage("relay");
     match super::tcp::relay(client, upstream, &shared, &flow) {
@@ -486,31 +491,40 @@ fn handle_udp(
         }
         // A socket that cannot be created or configured fails this mapping
         // only, exactly like an IPv4 origin socket.
-        let socket = match direct_socket(origin) {
-            Ok(socket) => UdpTransport::Direct(socket),
-            Err(error) => {
-                shared.record_error("udp", format!("create IPv6 origin UDP socket: {error}"));
-                return;
-            }
-        };
-        if let Err(error) = socket.set_nonblocking(true) {
-            shared.record_error("udp", format!("configure IPv6 origin UDP socket: {error}"));
+        #[cfg(not(test))]
+        {
+            let _ = origin;
+            shared.record_error("udp", "IPv6 direct route disabled".into());
             return;
         }
-        let stats = shared.flows.begin("udp");
-        stats.destination(SocketAddr::V6(origin));
-        stats.selected("direct", "ip_or_cidr");
-        flows.insert(
-            peer,
-            UdpFlow {
+        #[cfg(test)]
+        {
+            let socket = match direct_socket(origin) {
+                Ok(socket) => UdpTransport::Direct(socket),
+                Err(error) => {
+                    shared.record_error("udp", format!("create IPv6 origin UDP socket: {error}"));
+                    return;
+                }
+            };
+            if let Err(error) = socket.set_nonblocking(true) {
+                shared.record_error("udp", format!("configure IPv6 origin UDP socket: {error}"));
+                return;
+            }
+            let stats = shared.flows.begin("udp");
+            stats.destination(SocketAddr::V6(origin));
+            stats.selected("direct", "ip_or_cidr");
+            flows.insert(
                 peer,
-                origin,
-                socket,
-                chained,
-                stats,
-                touched: Instant::now(),
-            },
-        );
+                UdpFlow {
+                    peer,
+                    origin,
+                    socket,
+                    chained,
+                    stats,
+                    touched: Instant::now(),
+                },
+            );
+        }
     }
     if let Some(flow) = flows.get_mut(&peer) {
         flow.stats.stage("relay");
@@ -591,6 +605,7 @@ fn install_chain(
     Some((peer, datagram))
 }
 
+#[cfg(test)]
 fn direct_socket(origin: SocketAddrV6) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0))?;
     socket.connect(SocketAddr::V6(origin))?;

@@ -2,7 +2,8 @@
 //!
 //! Only the desktop uses this, in its own unelevated process; the controller
 //! never goes online for it. Requests go through the configured host SOCKS5
-//! (the first hop) or direct, never through the residential hop.
+//! first hop. There is no direct fallback, so an unavailable proxy fails
+//! closed instead of exposing the host address.
 //!
 //! The package is unsigned. What is checked here is that the bytes are the
 //! ones the release lists in the `.sha256` file published beside the ZIP.
@@ -15,7 +16,9 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+#[cfg(test)]
+use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -519,26 +522,33 @@ fn allowed_host(host: &str) -> bool {
 fn open(route: Route, host: &str, deadline: Instant) -> Result<TcpStream, UpdateError> {
     let stream = match route {
         Route::Direct => {
-            let addresses = (host, 443)
-                .to_socket_addrs()
-                .map_err(|error| network(host, "resolve", error))?;
-            let mut last = None;
-            let mut connected = None;
-            for address in addresses {
-                match TcpStream::connect_timeout(&address, connect_budget(deadline)?) {
-                    Ok(stream) => {
-                        connected = Some(stream);
-                        break;
-                    }
-                    Err(error) => last = Some(error),
-                }
+            #[cfg(not(test))]
+            {
+                return Err(UpdateError::Network("direct update route disabled".into()));
             }
-            let stream = connected.ok_or_else(|| match last {
-                Some(error) => network(host, "connect", error),
-                None => UpdateError::Network(format!("{host}: no address")),
-            })?;
-            stalls(&stream, host)?;
-            stream
+            #[cfg(test)]
+            {
+                let addresses = (host, 443)
+                    .to_socket_addrs()
+                    .map_err(|error| network(host, "resolve", error))?;
+                let mut last = None;
+                let mut connected = None;
+                for address in addresses {
+                    match TcpStream::connect_timeout(&address, connect_budget(deadline)?) {
+                        Ok(stream) => {
+                            connected = Some(stream);
+                            break;
+                        }
+                        Err(error) => last = Some(error),
+                    }
+                }
+                let stream = connected.ok_or_else(|| match last {
+                    Some(error) => network(host, "connect", error),
+                    None => UpdateError::Network(format!("{host}: no address")),
+                })?;
+                stalls(&stream, host)?;
+                stream
+            }
         }
         Route::Socks5(proxy) => {
             let mut stream =
@@ -552,14 +562,8 @@ fn open(route: Route, host: &str, deadline: Instant) -> Result<TcpStream, Update
     Ok(stream)
 }
 
-/// The routes to try, in order: the host SOCKS5 when one is configured, since
-/// that is how this machine usually reaches GitHub, then direct.
 pub fn routes(first_hop: Option<SocketAddrV4>) -> Vec<Route> {
-    first_hop
-        .map(Route::Socks5)
-        .into_iter()
-        .chain([Route::Direct])
-        .collect()
+    first_hop.map(Route::Socks5).into_iter().collect()
 }
 
 fn connect_budget(deadline: Instant) -> Result<Duration, UpdateError> {
