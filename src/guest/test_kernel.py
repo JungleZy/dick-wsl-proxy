@@ -926,6 +926,18 @@ class FirewallTests(unittest.TestCase):
         self.assertIn('remove_forward_jumps "$tool" "$chain"', script)
         self.assertIn('rule=$("$tool" -w 2 -S FORWARD', script)
         self.assertIn('"$tool" -w 2 -D FORWARD "$@"', script)
+        self.assertIn('lock_file=/run/wsl-proxyctl-killswitch.lock', script)
+        self.assertIn('( flock -x 9; "$@" ) 9>"$lock_file"', script)
+        self.assertIn('rule_interfaces_present "$@" || return 0', script)
+        self.assertIn('[ -d "/sys/class/net/$bridge" ] || return 0', script)
+        self.assertIn('ensure_guard_rule "$tool" "$chain" -i "$bridge" -o "$bridge" -j ACCEPT', script)
+        self.assertIn('-m conntrack --ctstate DNAT --ctdir ORIGINAL -j ACCEPT', script)
+        self.assertIn('ensure_forward_jump "$tool" "$chain" br+', script)
+        self.assertIn('ensure_guard_rule "$tool" "$chain" -i br+ -o br+ -j ACCEPT', script)
+        self.assertIn('ensure_guard_rule "$tool" "$chain" -o br+ -j RETURN', script)
+        self.assertIn('ensure_table_rule "$tool" "$chain" -i br+ -o br+ -j RETURN', script)
+        self.assertNotIn('-i br+ -o eth0 -j ACCEPT', script)
+        self.assertNotIn('-i br+ -o eth0 -j RETURN', script)
         self.assertIn(
             'ensure_family /usr/sbin/iptables-nft "$v4_chain" 127.0.0.0/8 "$v4_ingress/32" "$v4_port" "$v4_output_scopes"',
             script,

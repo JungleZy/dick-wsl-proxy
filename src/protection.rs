@@ -11,9 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
-const INTERVAL: Duration = Duration::from_secs(30);
-const RETRY: Duration = Duration::from_secs(3);
-const TICK: Duration = Duration::from_secs(1);
+// Docker creates a bridge before the next network observation can install its
+// per-network rules. Keep this short so a new container network is covered in
+// a few seconds instead of leaving its first connections in a 20–30 second
+// retry window.
+const INTERVAL: Duration = Duration::from_secs(3);
+const RETRY: Duration = Duration::from_secs(1);
+const TICK: Duration = Duration::from_millis(250);
 
 pub(crate) struct ProtectionWatch {
     stop: Arc<AtomicBool>,

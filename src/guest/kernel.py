@@ -1821,6 +1821,7 @@ set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 marker={shlex.quote(marker)}
+lock_file=/run/wsl-proxyctl-killswitch.lock
 v4_chain={shlex.quote(killswitch_chain(p))}
 v6_chain={shlex.quote(killswitch_chain(p, True))}
 v4_forward_chain={shlex.quote(killswitch_chain(p) + "F")}
@@ -1846,14 +1847,34 @@ ensure_chain() {{
     fi
 }}
 
+# Docker can remove a bridge between the network API read and the iptables
+# update. Treat a disappeared interface as a no-op for rules that reference it.
+rule_interfaces_present() {{
+    previous=
+    for argument in "$@"; do
+        if [ "$previous" = -i ] || [ "$previous" = -o ]; then
+            case "$argument" in
+                *+) ;;
+                *) [ -d "/sys/class/net/$argument" ] || return 1 ;;
+            esac
+        fi
+        previous=$argument
+    done
+    return 0
+}}
+
 # Insert the final DROP before the chain is hooked. The allow rules are then
 # inserted at position one, so a partial run remains fail-closed.
 ensure_guard_rule() {{
     tool=$1
     chain=$2
     shift 2
+    rule_interfaces_present "$@" || return 0
     if ! "$tool" -w 2 -C "$chain" "$@" >/dev/null 2>&1; then
-        "$tool" -w 2 -I "$chain" 1 "$@" >/dev/null
+        if ! "$tool" -w 2 -I "$chain" 1 "$@" >/dev/null 2>&1; then
+            rule_interfaces_present "$@" || return 0
+            return 1
+        fi
     fi
 }}
 
@@ -1873,10 +1894,31 @@ ensure_forward_jump() {{
     # Keep the guard in front of Docker's filter rules. Docker may rebuild its
     # FORWARD chain after a daemon restart, so a present-but-displaced hook is
     # removed and inserted at position one on every pass.
+    case "$bridge" in
+        *+) ;;
+        *) [ -d "/sys/class/net/$bridge" ] || return 0 ;;
+    esac
     while "$tool" -w 2 -C FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
-        "$tool" -w 2 -D FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null
+        if ! "$tool" -w 2 -D FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; then
+            case "$bridge" in
+                *+) ;;
+                *) [ -d "/sys/class/net/$bridge" ] || return 0 ;;
+            esac
+            "$tool" -w 2 -C FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1 || break
+            return 1
+        fi
     done
-    "$tool" -w 2 -I FORWARD 1 -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null
+    case "$bridge" in
+        *+) ;;
+        *) [ -d "/sys/class/net/$bridge" ] || return 0 ;;
+    esac
+    if ! "$tool" -w 2 -I FORWARD 1 -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; then
+        case "$bridge" in
+            *+) ;;
+            *) [ -d "/sys/class/net/$bridge" ] || return 0 ;;
+        esac
+        return 1
+    fi
 }}
 
 # Docker can remove a bridge before the network synchronizer sees it. Remove
@@ -1892,7 +1934,15 @@ remove_forward_jumps() {{
         set -f
         set -- $rule
         set +f
-        "$tool" -w 2 -D FORWARD "$@" >/dev/null
+        if ! "$tool" -w 2 -D FORWARD "$@" >/dev/null 2>&1; then
+            # The bridge may have disappeared after -S read the rule. Docker
+            # owns the interface lifecycle, so a missing rule is already the
+            # desired state. Re-read before treating an actual iptables error
+            # as fatal.
+            retry=$("$tool" -w 2 -S FORWARD 2>/dev/null | grep "$marker" | grep -- "-j $chain" | sed -n '1s/^-A FORWARD //p')
+            [ -n "$retry" ] || continue
+            return 1
+        fi
     done
 }}
 
@@ -1908,8 +1958,12 @@ ensure_table_rule() {{
     tool=$1
     chain=$2
     shift 2
+    rule_interfaces_present "$@" || return 0
     if ! "$tool" -w 2 -t mangle -C "$chain" "$@" >/dev/null 2>&1; then
-        "$tool" -w 2 -t mangle -I "$chain" 1 "$@" >/dev/null
+        if ! "$tool" -w 2 -t mangle -I "$chain" 1 "$@" >/dev/null 2>&1; then
+            rule_interfaces_present "$@" || return 0
+            return 1
+        fi
     fi
 }}
 
@@ -1920,7 +1974,10 @@ ensure_global_jump() {{
     tool=$1
     chain=$2
     while "$tool" -w 2 -t mangle -C FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
-        "$tool" -w 2 -t mangle -D FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null
+        if ! "$tool" -w 2 -t mangle -D FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; then
+            "$tool" -w 2 -t mangle -C FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1 || break
+            return 1
+        fi
     done
     "$tool" -w 2 -t mangle -I FORWARD 1 ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null
 }}
@@ -1935,6 +1992,8 @@ ensure_family() {{
     ensure_chain "$tool" "$chain"
     ensure_guard_rule "$tool" "$chain" -j DROP
     ensure_guard_rule "$tool" "$chain" -d "$loopback" -j RETURN
+    ensure_guard_rule "$tool" "$chain" -o br+ -j RETURN
+    ensure_guard_rule "$tool" "$chain" -o docker0 -j RETURN
     for scope in $host_scopes; do
         ensure_guard_rule "$tool" "$chain" -d "$scope" -j RETURN
     done
@@ -1956,16 +2015,30 @@ ensure_forward_family() {{
     ensure_chain "$tool" "$chain"
     remove_forward_jumps "$tool" "$chain"
     ensure_guard_rule "$tool" "$chain" -j DROP
+    # A new Docker bridge can carry same-bridge traffic before the Docker API
+    # watcher reports its concrete name. These local wildcard permits prevent
+    # that traffic from waiting for a 30-second network refresh. They cannot
+    # match a bridge-to-eth0 path, so external traffic remains fail-closed.
+    ensure_guard_rule "$tool" "$chain" -i br+ -m conntrack --ctdir REPLY -j ACCEPT
+    ensure_guard_rule "$tool" "$chain" -i br+ -o br+ -j ACCEPT
+    ensure_guard_rule "$tool" "$chain" -i docker0 -m conntrack --ctdir REPLY -j ACCEPT
+    ensure_guard_rule "$tool" "$chain" -i docker0 -o docker0 -j ACCEPT
+    ensure_forward_jump "$tool" "$chain" br+
+    ensure_forward_jump "$tool" "$chain" docker0
     for bridge in $bridges; do
-        ensure_guard_rule "$tool" "$chain" -i "$bridge" -m conntrack --ctdir REPLY -j RETURN
-        ensure_guard_rule "$tool" "$chain" -i "$bridge" -o "$bridge" -j RETURN
+        # These are self-contained filter permits. Docker may temporarily
+        # remove DOCKER-FORWARD while a new network is being created, so a
+        # RETURN here would fall through to FORWARD's DROP policy and break
+        # same-bridge services such as PgBouncer to PostgreSQL.
+        ensure_guard_rule "$tool" "$chain" -i "$bridge" -m conntrack --ctdir REPLY -j ACCEPT
+        ensure_guard_rule "$tool" "$chain" -i "$bridge" -o "$bridge" -j ACCEPT
         for scope in $scopes; do
-            ensure_guard_rule "$tool" "$chain" -i "$bridge" -d "$scope" -j RETURN
+            ensure_guard_rule "$tool" "$chain" -i "$bridge" -d "$scope" -j ACCEPT
         done
         if [ -n "$ingress" ] && [ "$port" != 0 ]; then
             for protocol in tcp udp; do
                 ensure_guard_rule "$tool" "$chain" -i "$bridge" -d "$ingress" -p "$protocol" -m "$protocol" --dport "$port" \
-                    -m conntrack --ctstate DNAT --ctdir ORIGINAL -j RETURN
+                    -m conntrack --ctstate DNAT --ctdir ORIGINAL -j ACCEPT
             done
         fi
         ensure_forward_jump "$tool" "$chain" "$bridge"
@@ -1992,12 +2065,22 @@ ensure_global_family() {{
     for scope in $scopes; do
         ensure_table_rule "$tool" "$chain" -d "$scope" -j RETURN
     done
+    ensure_table_rule "$tool" "$chain" -i br+ -o br+ -j RETURN
+    ensure_table_rule "$tool" "$chain" -i docker0 -o docker0 -j RETURN
     if [ "$tool" = /usr/sbin/iptables-nft ]; then
 {v4_bridge_scopes}
     else
 {v6_bridge_scopes}
     fi
     ensure_global_jump "$tool" "$chain"
+}}
+
+run_locked() {{
+    if command -v flock >/dev/null 2>&1; then
+        ( flock -x 9; "$@" ) 9>"$lock_file"
+    else
+        "$@"
+    fi
 }}
 
 remove_family() {{
@@ -2045,9 +2128,7 @@ once() {{
     fi
 }}
 
-case "${{1:-watch}}" in
-    --once) once ;;
-    --remove)
+remove_all() {{
         remove_family /usr/sbin/iptables-nft "$v4_chain"
         remove_forward_family /usr/sbin/iptables-nft "$v4_forward_chain"
         remove_global_family /usr/sbin/iptables-nft "$v4_global_chain"
@@ -2056,10 +2137,14 @@ case "${{1:-watch}}" in
             remove_forward_family /usr/sbin/ip6tables-nft "$v6_forward_chain"
             remove_global_family /usr/sbin/ip6tables-nft "$v6_global_chain"
         fi
-        ;;
+}}
+
+case "${{1:-watch}}" in
+    --once) run_locked once ;;
+    --remove) run_locked remove_all ;;
     *)
         while :; do
-            once
+            run_locked once
             sleep 1
         done
         ;;
