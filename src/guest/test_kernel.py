@@ -910,6 +910,33 @@ class FirewallTests(unittest.TestCase):
         self.assertTrue(present)
         self.assertTrue(kernel.rules_complete(p, present, rules, rules6))
 
+    def test_killswitch_output_guard_allows_only_managed_docker_subnets(self):
+        p = comprehensive_plan()
+        p["ipv6"] = {"guest": "2001:db8:1::2", "ingress": "[fe80::1%2]:43771"}
+        networks = {
+            "docker0": {"v4": ["172.17.0.0/16"], "v6": []},
+            "br-acc14c99a879": {"v4": ["172.18.0.0/16", "not-a-network"], "v6": ["fd00:1234::/64"]},
+            "eth0": {"v4": ["192.0.2.0/24"], "v6": []},
+        }
+        script = kernel.killswitch_script(p, networks)
+        self.assertIn("v4_output_scopes='172.17.0.0/16 172.18.0.0/16'", script)
+        self.assertIn("v6_output_scopes=fd00:1234::/64", script)
+        self.assertIn('for scope in $host_scopes; do', script)
+        self.assertIn('ensure_guard_rule "$tool" "$chain" -d "$scope" -j RETURN', script)
+        self.assertIn(
+            'ensure_family /usr/sbin/iptables-nft "$v4_chain" 127.0.0.0/8 "$v4_ingress/32" "$v4_port" "$v4_output_scopes"',
+            script,
+        )
+        self.assertIn(
+            'ensure_family /usr/sbin/ip6tables-nft "$v6_chain" ::1/128 "$v6_ingress${v6_ingress:+/128}" "$v6_port" "$v6_output_scopes"',
+            script,
+        )
+        self.assertIn('-i docker0 -d 172.17.0.0/16 -j RETURN', script)
+        self.assertNotIn('-i docker0 -d 172.18.0.0/16 -j RETURN', script)
+        self.assertNotIn('192.0.2.0/24', script)
+        blocked_ipv6_script = kernel.killswitch_script(comprehensive_plan(), networks)
+        self.assertIn("v6_output_scopes=''", blocked_ipv6_script)
+
     def test_other_generations_foreign_cgroup_shapes_are_not_parsed(self):
         for p in (plan(), comprehensive_plan()):
             other = copy.deepcopy(p)

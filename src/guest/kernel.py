@@ -1786,23 +1786,36 @@ def killswitch_script(p, networks=None):
     v4_scopes = shlex.quote(" ".join(LOCAL_SCOPES["v4"]))
     v6_scopes = shlex.quote(" ".join(LOCAL_SCOPES["v6"]))
 
-    def bridge_scope_rules(family):
-        lines = []
-        for name in bridges:
-            values = (networks or {}).get(name, {})
+    def bridge_subnets(family, name=None):
+        result = set()
+        names = (name,) if name is not None else bridges
+        for bridge in names:
+            values = (networks or {}).get(bridge, {})
             for subnet in values.get(family, []) if isinstance(values, dict) else []:
                 try:
                     network = ipaddress.ip_network(subnet, strict=False)
                 except (TypeError, ValueError):
                     continue
                 if network.version == (6 if family == "v6" else 4):
-                    lines.append(
-                        f'        ensure_table_rule "$tool" "$chain" -i {shlex.quote(name)} -d {shlex.quote(str(network))} -j RETURN'
-                    )
+                    result.add(str(network))
+        return sorted(result)
+
+    def bridge_scope_rules(family):
+        lines = []
+        for name in bridges:
+            for subnet in bridge_subnets(family, name):
+                lines.append(
+                    f'        ensure_table_rule "$tool" "$chain" -i {shlex.quote(name)} -d {shlex.quote(subnet)} -j RETURN'
+                )
         return "\n".join(lines) or "        :"
 
     v4_bridge_scopes = bridge_scope_rules("v4")
     v6_bridge_scopes = bridge_scope_rules("v6")
+    v4_output_scopes = shlex.quote(" ".join(bridge_subnets("v4")))
+    # IPv6 remains fail-closed when the plan has no managed IPv6 ingress. In
+    # that mode the target itself has no permitted IPv6 path, so Docker's
+    # private IPv6 ranges must not widen the OUTPUT guard either.
+    v6_output_scopes = shlex.quote(" ".join(bridge_subnets("v6") if v6 is not None else []))
     return f"""#!/bin/sh
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -1822,6 +1835,8 @@ mark={shlex.quote("0x" + f"{p['cookie']:x}")}
 bridges={bridge_words}
 v4_scopes={v4_scopes}
 v6_scopes={v6_scopes}
+v4_output_scopes={v4_output_scopes}
+v6_output_scopes={v6_output_scopes}
 
 ensure_chain() {{
     tool=$1
@@ -1899,9 +1914,13 @@ ensure_family() {{
     loopback=$3
     ingress=$4
     port=$5
+    host_scopes=$6
     ensure_chain "$tool" "$chain"
     ensure_guard_rule "$tool" "$chain" -j DROP
     ensure_guard_rule "$tool" "$chain" -d "$loopback" -j RETURN
+    for scope in $host_scopes; do
+        ensure_guard_rule "$tool" "$chain" -d "$scope" -j RETURN
+    done
     if [ -n "$ingress" ] && [ "$port" != 0 ]; then
         for protocol in tcp udp; do
             ensure_guard_rule "$tool" "$chain" -d "$ingress" -p "$protocol" -m "$protocol" --dport "$port" \
@@ -2002,11 +2021,11 @@ remove_global_family() {{
 }}
 
 once() {{
-    ensure_family /usr/sbin/iptables-nft "$v4_chain" 127.0.0.0/8 "$v4_ingress/32" "$v4_port"
+    ensure_family /usr/sbin/iptables-nft "$v4_chain" 127.0.0.0/8 "$v4_ingress/32" "$v4_port" "$v4_output_scopes"
     ensure_forward_family /usr/sbin/iptables-nft "$v4_forward_chain" "$v4_ingress/32" "$v4_port" "$v4_scopes"
     ensure_global_family /usr/sbin/iptables-nft "$v4_global_chain" "$v4_ingress/32" "$v4_port" "$v4_scopes"
     if command -v ip6tables-nft >/dev/null 2>&1; then
-        ensure_family /usr/sbin/ip6tables-nft "$v6_chain" ::1/128 "$v6_ingress${{v6_ingress:+/128}}" "$v6_port"
+        ensure_family /usr/sbin/ip6tables-nft "$v6_chain" ::1/128 "$v6_ingress${{v6_ingress:+/128}}" "$v6_port" "$v6_output_scopes"
         ensure_forward_family /usr/sbin/ip6tables-nft "$v6_forward_chain" "$v6_ingress${{v6_ingress:+/128}}" "$v6_port" "$v6_scopes"
         ensure_global_family /usr/sbin/ip6tables-nft "$v6_global_chain" "$v6_ingress${{v6_ingress:+/128}}" "$v6_port" "$v6_scopes"
     fi
