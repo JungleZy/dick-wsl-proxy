@@ -11,7 +11,7 @@
 
 ### 修复
 
-- 修复 Docker 发布端口经过 `docker-proxy` 访问容器内 PostgreSQL 或 PgBouncer 时被断网保护链丢弃的问题，继续阻止所有非管理网段的直连
+- 修复 Docker 发布端口经过 `docker-proxy` 访问容器内 PostgreSQL 或 PgBouncer 时被断网保护链丢弃的问题，继续阻止所有非管理网段的直连（`fa7ca85`）
 
 ## 0.9.2
 
