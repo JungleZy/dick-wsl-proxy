@@ -139,7 +139,9 @@ jobs:
           # Name every shipped target explicitly.  This keeps a newly added
           # installer/helper binary from silently disappearing from the
           # release just because Cargo's default target selection changes.
-          cargo build --locked --release -p wsl-proxyctl --bin wsl-proxyctl --bin wsl-proxy-installer -p wsl-proxy-desktop
+          cargo build --locked --release -p wsl-proxyctl --bin wsl-proxyctl --bin wsl-proxy-installer
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked --release -p wsl-proxy-desktop
           if ($LASTEXITCODE) { exit 1 }
           $reported = (& target/release/wsl-proxyctl.exe --version | Out-String).Trim()
           if ($reported -cne 'wsl-proxyctl ${{ steps.version.outputs.version }}') { throw "Backend reports '$reported'" }
