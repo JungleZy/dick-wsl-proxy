@@ -883,6 +883,33 @@ class FirewallTests(unittest.TestCase):
         self.assertTrue(kernel.mark_mentions(["--mark", "0x12000000/0xff000000"], plan()["cookie"]))
         self.assertFalse(kernel.mark_mentions(["--mark", "0x0"], plan()["cookie"]))
 
+    def test_authenticated_killswitch_rules_do_not_collide_with_the_redirect_mark(self):
+        p = comprehensive_plan()
+        cookie = f"{p['cookie']:08x}"
+        marker = f"wpl-killswitch-{cookie}"
+        snapshots = []
+        for ipv6, tables in ((False, self.snapshot(p)), (True, ipv6_snapshot(p))):
+            prefix = "WPLKV_" if ipv6 else "WPLK_"
+            chains = (prefix + cookie, prefix + cookie + "F", prefix + cookie + "M")
+            tables.setdefault("filter", {"chains": {}, "rules": []})["chains"].update({chains[0]: "-", chains[1]: "-"})
+            tables.setdefault("mangle", {"chains": {}, "rules": []})["chains"][chains[2]] = "-"
+            tables["filter"]["rules"].extend([
+                ["-A", "OUTPUT", "-m", "comment", "--comment", marker, "-j", chains[0]],
+                ["-A", chains[0], "-m", "connmark", "--mark", "0x" + cookie, "-j", "RETURN"],
+                ["-A", "FORWARD", "-m", "comment", "--comment", marker, "-j", chains[1]],
+                ["-A", chains[1], "-m", "connmark", "--mark", "0x" + cookie, "-j", "RETURN"],
+            ])
+            tables["mangle"]["rules"].extend([
+                ["-A", "FORWARD", "-m", "comment", "--comment", marker, "-j", chains[2]],
+                ["-A", chains[2], "-m", "connmark", "--mark", "0x" + cookie, "-j", "RETURN"],
+            ])
+            snapshots.append(tables)
+        with patch.object(kernel, "killswitch_owned", return_value=True):
+            present, rules = kernel.inspect_firewall(p, snapshots[0], True)
+            _, rules6 = kernel.inspect_firewall(p, snapshots[1], True, ipv6=True)
+        self.assertTrue(present)
+        self.assertTrue(kernel.rules_complete(p, present, rules, rules6))
+
     def test_other_generations_foreign_cgroup_shapes_are_not_parsed(self):
         for p in (plan(), comprehensive_plan()):
             other = copy.deepcopy(p)

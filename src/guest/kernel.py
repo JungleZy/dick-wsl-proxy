@@ -707,6 +707,32 @@ def all_instance_chains(cookie):
     return {prefix + cookie for prefix in prefixes}
 
 
+def killswitch_chains(cookie):
+    """The persistent fail-closed guard's chains for this takeover.
+
+    The guard is installed in the shared iptables-nft tables before the
+    private redirect tables. Its global chains intentionally contain the same
+    connmark as the redirect rules, so an ownership scan must recognize these
+    chains as this takeover's separate, already-authenticated artifacts.
+    """
+    return {
+        prefix + cookie + suffix
+        for prefix in ("WPLK_", "WPLKV_")
+        for suffix in ("", "F", "M")
+    }
+
+
+def killswitch_owned(p):
+    """Whether both persistent guard files attest this plan's cookie."""
+    if p.get("system_dns") is None:
+        return False
+    marker = killswitch_id(p)
+    return all(
+        os.path.isfile(path) and marker in read_text(path)
+        for path in (KILLSWITCH_SCRIPT, KILLSWITCH_UNIT)
+    )
+
+
 def legacy_rules(p, ipv6=False):
     """Rules an older version installed for this plan: in place of today's
     bridge and FORWARD hooks, PREROUTING ! -i eth0 straight into the redirect
@@ -1124,6 +1150,7 @@ def inspect_firewall(p, tables, existing, ipv6=False, backend="nft"):
     observed_chains = set()
     present = False
     prefixes = tuple("wsl-proxyctl-" + mode + ":" + cookie + ":" for mode in ("m1", "m2", "m2v6", "m2n", "m2v6n", "m2k", "m2v6k"))
+    guard_chains = killswitch_chains(cookie) if killswitch_owned(p) else set()
     for name, table in tables.items():
         for owned_chain in reserved.intersection(table["chains"]):
             require(existing and chains.get(owned_chain) == name and table["chains"][owned_chain] == "-", "instance_chain_collision")
@@ -1131,6 +1158,12 @@ def inspect_firewall(p, tables, existing, ipv6=False, backend="nft"):
             observed_chains.add(owned_chain)
             present |= owned_chain == chain
         for rule in table["rules"]:
+            # The persistent fail-closed guard lives in the shared tables and
+            # deliberately uses this instance's mark. It is authenticated by
+            # the two marker files above and removed separately, so it must not
+            # be mistaken for a foreign mark while inspecting redirect rules.
+            if guard_chains and (rule[1] in guard_chains or any(token in guard_chains for token in rule)):
+                continue
             if blocking is not None and blocking in rule:
                 key = rule_key(rule)
                 require(
