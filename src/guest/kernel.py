@@ -1879,6 +1879,23 @@ ensure_forward_jump() {{
     "$tool" -w 2 -I FORWARD 1 -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null
 }}
 
+# Docker can remove a bridge before the network synchronizer sees it. Remove
+# every hook owned by this guard by marker, including hooks whose old bridge
+# interface no longer exists. `iptables -C` cannot match an unknown -i value,
+# so read the exact saved rule and delete that rule as argv tokens.
+remove_forward_jumps() {{
+    tool=$1
+    chain=$2
+    while :; do
+        rule=$("$tool" -w 2 -S FORWARD 2>/dev/null | grep "$marker" | grep -- "-j $chain" | sed -n '1s/^-A FORWARD //p')
+        [ -n "$rule" ] || break
+        set -f
+        set -- $rule
+        set +f
+        "$tool" -w 2 -D FORWARD "$@" >/dev/null
+    done
+}}
+
 ensure_table_chain() {{
     tool=$1
     chain=$2
@@ -1937,6 +1954,7 @@ ensure_forward_family() {{
     port=$4
     scopes=$5
     ensure_chain "$tool" "$chain"
+    remove_forward_jumps "$tool" "$chain"
     ensure_guard_rule "$tool" "$chain" -j DROP
     for bridge in $bridges; do
         ensure_guard_rule "$tool" "$chain" -i "$bridge" -m conntrack --ctdir REPLY -j RETURN
@@ -1997,11 +2015,7 @@ remove_family() {{
 remove_forward_family() {{
     tool=$1
     chain=$2
-    for bridge in $bridges; do
-        while "$tool" -w 2 -C FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
-            "$tool" -w 2 -D FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null
-        done
-    done
+    remove_forward_jumps "$tool" "$chain"
     if "$tool" -w 2 -S "$chain" >/dev/null 2>&1; then
         "$tool" -w 2 -F "$chain" >/dev/null
         "$tool" -w 2 -X "$chain" >/dev/null

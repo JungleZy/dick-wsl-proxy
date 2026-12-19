@@ -923,6 +923,9 @@ class FirewallTests(unittest.TestCase):
         self.assertIn("v6_output_scopes=fd00:1234::/64", script)
         self.assertIn('for scope in $host_scopes; do', script)
         self.assertIn('ensure_guard_rule "$tool" "$chain" -d "$scope" -j RETURN', script)
+        self.assertIn('remove_forward_jumps "$tool" "$chain"', script)
+        self.assertIn('rule=$("$tool" -w 2 -S FORWARD', script)
+        self.assertIn('"$tool" -w 2 -D FORWARD "$@"', script)
         self.assertIn(
             'ensure_family /usr/sbin/iptables-nft "$v4_chain" 127.0.0.0/8 "$v4_ingress/32" "$v4_port" "$v4_output_scopes"',
             script,
