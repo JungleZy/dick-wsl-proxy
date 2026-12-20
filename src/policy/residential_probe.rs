@@ -380,13 +380,13 @@ mod tests {
     }
 
     /// Serves one HTTP CONNECT, answers `reply`, and returns the request.
-    fn http_session(stream: TcpStream, reply: &str) -> String {
+    fn http_session(stream: TcpStream, reply: impl AsRef<[u8]>) -> String {
         let mut stream = timed(stream);
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
             header.push(read_exact::<1>(&mut stream)[0]);
         }
-        stream.write_all(reply.as_bytes()).unwrap();
+        stream.write_all(reply.as_ref()).unwrap();
         String::from_utf8(header).unwrap()
     }
 
@@ -447,9 +447,9 @@ mod tests {
         let residential = TcpListener::bind("127.0.0.1:0").unwrap();
         let policy = http_policy(closed_port(), endpoint(&residential));
         let server = thread::spawn(move || {
-            let mut stream = timed(residential.accept().unwrap().0);
-            read_exact::<1>(&mut stream);
-            stream.write_all(&[5, 0xff]).unwrap();
+            // Drain the CONNECT header. Closing with unread data can reset
+            // the socket on Windows before the client sees the SOCKS5 reply.
+            http_session(residential.accept().unwrap().0, [5, 0xff]);
         });
         let report = policy.probe_residential();
         server.join().unwrap();
