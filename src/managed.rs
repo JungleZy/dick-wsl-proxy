@@ -202,6 +202,17 @@ impl Runtime {
         reason
     }
 
+    /// Check the selected SOCKS5 control path before accepting application
+    /// datagrams. A failed association must close the gate for both families.
+    fn check_udp_capability(&self) -> Result<(), String> {
+        let result = self
+            .policy
+            .chain_udp(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 443))
+            .map(drop);
+        self.record_udp_capability(result.is_ok());
+        result
+    }
+
     fn record_udp_capability(&self, supported: bool) {
         self.udp_chain_unsupported
             .store(!supported, Ordering::Release);
@@ -268,11 +279,7 @@ impl Runtime {
         // TCP applications can still use the managed path and UDP callers can
         // receive an explicit flow error instead of taking a direct fallback.
         // The probe bypasses the gate so a fresh check is never short-circuited.
-        let udp_supported = self
-            .policy
-            .chain_udp(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 443))
-            .is_ok();
-        self.record_udp_capability(udp_supported);
+        let udp_supported = self.check_udp_capability().is_ok();
         let host = self.policy.health_domain();
         if self.policy.allows_domain(host) {
             return Err("health_domain_is_direct_not_chain".into());
@@ -404,13 +411,17 @@ mod tests {
         .unwrap();
         let policy = Policy::assemble_for_store(
             crate::policy::Validated::new(config).unwrap(),
-            crate::credential::fixture(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9)),
+            crate::credential::http_fixture(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9)),
         )
         .unwrap();
         let runtime = Runtime::with_policy(Arc::new(policy)).unwrap();
         assert!(!runtime.udp_chain_unsupported.load(Ordering::Acquire));
 
-        runtime.record_udp_capability(false);
+        assert_eq!(
+            runtime.check_udp_capability().unwrap_err(),
+            crate::policy::RESIDENTIAL_HTTP_NO_UDP
+        );
+        assert_eq!(runtime.udp_chain_refusal(), Some(UDP_CHAIN_UNSUPPORTED));
         let v4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 443);
         let v6: SocketAddr = "[2001:db8::9]:443".parse().unwrap();
         for target in [SocketAddr::V4(v4), v6] {
