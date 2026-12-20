@@ -656,7 +656,7 @@ def gate_table(backend="nft"):
 
 
 def gate_rule(rule):
-    return rule[1] == "FORWARD" or rule[1].startswith(GATE_CHAINS)
+    return rule[1] in ("FORWARD", "PREROUTING", "POSTROUTING") or rule[1].startswith(GATE_CHAINS)
 
 
 def split_guards(rules, backend="nft"):
@@ -680,9 +680,33 @@ def base_tables(p, ipv6=False, backend="nft"):
     else:
         nat, guards = [], ipv6_guards(p)
     tables = split_guards(guards, backend)
+    if backend == "nft" and p.get("system_dns") is not None and (not ipv6 or p.get("ipv6")):
+        tables["mangle"].append(reply_guard(p, ipv6))
+        tables["mangle"].append(unreachable_guard(p, ipv6))
     if nat:
         tables["nat"] = list(nat)
     return tables
+
+
+def reply_guard(p, ipv6):
+    # The final Windows TCP segments can outlive a Docker network. After
+    # reverse SNAT the former container address would now route out eth0.
+    # Drop before ip_forward can emit a redirect, even when Docker itself
+    # would later drop the forwarded packet. Only match our own reply leg.
+    tag = private_tags(p, ipv6)[0]
+    return ["-A", "PREROUTING", "-i", "eth0", "-m", "conntrack", "--ctdir", "REPLY",
+            "--ctstate", "DNAT", "-m", "connmark", "--mark", f"0x{p['cookie']:x}",
+            "-m", "uplink_route", "-m", "comment", "--comment", tag, "-j", "DROP"]
+
+
+def unreachable_guard(p, ipv6):
+    # The bridge route can still be present when its last endpoint leaves.
+    # A neighbour lookup or a closed UDP socket then generates an ICMP
+    # error without a userspace cgroup. Suppress only these marked errors
+    # after reverse NAT, leaving packet-too-big / fragmentation-needed alone.
+    return ["-A", "POSTROUTING", "-o", "eth0", "-m", "conntrack", "--ctstate", "DNAT",
+            "-m", "connmark", "--mark", f"0x{p['cookie']:x}", "-m", "stale_endpoint",
+            "-m", "comment", "--comment", private_tags(p, ipv6)[0], "-j", "DROP"]
 
 
 def instance_chains(p, ipv6=False, backend="nft"):
@@ -1301,12 +1325,16 @@ PRIVATE_BASES = {
     "cg_block": ("out_block", "filter", "output", -1, True),
     "cg_nat": ("out_nat", "nat", "output", -199, True),
     "pre": ("pre_nat", "nat", "prerouting", -199, False),
+    "reply": ("pre_reply", "filter", "prerouting", -90, False),
+    "unreachable": ("post_error", "filter", "postrouting", 101, False),
     "post": ("post_nat", "nat", "postrouting", -199, False),
     "fwd_main": ("fwd_gate", "filter", "forward", -150, False),
     "fwd_block": ("fwd_block_hook", "filter", "forward", -151, False),
 }
 PRIVATE_VIRTUAL = {"cg_filter": ("filter", "OUTPUT"), "cg_block": ("filter", "OUTPUT"), "cg_nat": ("nat", "OUTPUT"),
                    "pre": ("nat", "PREROUTING"), "post": ("nat", "POSTROUTING"),
+                   "reply": ("mangle", "PREROUTING"),
+                   "unreachable": ("mangle", "POSTROUTING"),
                    "fwd_main": ("mangle", "FORWARD"), "fwd_block": ("mangle", "FORWARD")}
 CGROUP_JUMP_COMMENT = "wpm:cgroup"
 HOOK_JUMP_COMMENT = "wpm:hook"
@@ -1327,9 +1355,9 @@ def private_chain(p, table, rule, ipv6):
     if chain == "OUTPUT":
         return "cg_block" if blocking else ("cg_nat" if table == "nat" else "cg_filter")
     if chain == "PREROUTING":
-        return "pre"
+        return "reply" if table == "mangle" else "pre"
     if chain == "POSTROUTING":
-        return "post"
+        return "unreachable" if table == "mangle" else "post"
     if chain == "FORWARD":
         return "fwd_block" if blocking else "fwd_main"
     require(chain.startswith(("WPM1_", "WPM2")), "private_unknown_chain")
@@ -1424,6 +1452,17 @@ def nft_statement(p, rule, ipv6, strip_cgroup):
             parts.append(f"{'iifname' if token == '-i' else 'oifname'} {neq}\"{value}\"")
         elif token == "-m":
             module = value
+            if module == "stale_endpoint":
+                require(rule == unreachable_guard(p, ipv6), "invalid_unreachable_guard")
+                parts.append("icmpv6 type destination-unreachable icmpv6 code { 3, 4 }" if ipv6 else
+                             "icmp type destination-unreachable icmp code { 1, 3 }")
+                index += 2
+                continue
+            if module == "uplink_route":
+                require(rule == reply_guard(p, ipv6), "invalid_reply_guard")
+                parts.append('fib daddr type != local fib daddr oifname "eth0"')
+                index += 2
+                continue
             if value == "cgroup":
                 require(strip_cgroup and tokens[index + 2:index + 4] == ["--path", "/"], "private_cgroup_outside_output")
                 index += 4
@@ -1518,6 +1557,12 @@ def private_rules(p, ipv6):
         if "chain" in item:
             chain = item["chain"]["name"]
             if chain in base_names:
+                _, kind, hook, priority, _ = PRIVATE_BASES[base_names[chain]]
+                # A matching rule fingerprint cannot attest when (or even
+                # whether) a base chain runs relative to reverse NAT.
+                header = item["chain"]
+                intact &= (header.get("type"), header.get("hook"), header.get("prio"),
+                           header.get("policy")) == (kind, hook, priority, "accept")
                 bases.setdefault(chain, [])
             else:
                 chains.setdefault(chain, [])
@@ -2818,7 +2863,7 @@ def execute(request, revoked=None):
                         complete = killswitch_complete(p)
                     ownership = {
                         "identity_matches": identity_matches,
-                        "rules_present": present or any(rules.values()) or bool(ipv6_rules and any(ipv6_rules.values())) or old,
+                        "rules_present": present or any(rules.values()) or bool(ipv6_rules and any(ipv6_rules.values())) or old or killswitch_owned(p),
                         "rules_complete": complete,
                         "mappings_present": bool(entries or ipv6_entries),
                         "unproven_mappings": unproven,
@@ -2869,7 +2914,9 @@ def execute(request, revoked=None):
                 # Keep the drop guard in place until every redirect and
                 # conntrack artifact has been proven gone. Removing it is the
                 # final step that intentionally restores ordinary networking.
-                if identity_matches:
+                # A target-only reboot invalidates the old cgroup but leaves
+                # this instance's persistent drop service behind.
+                if identity_matches or killswitch_owned(p):
                     remove_killswitch(p)
                 unproven_left = unproven
             elif operation == "block":

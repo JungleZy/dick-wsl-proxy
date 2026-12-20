@@ -2,7 +2,6 @@
 //! GUID. The registry lock only protects handle lookup and insertion.
 
 use super::Session;
-use crate::managed::Runtime;
 use crate::{kernel, plan::Plan, transition};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -23,11 +22,24 @@ pub(crate) struct Sessions(Arc<Mutex<BTreeMap<String, SessionHandle>>>);
 #[derive(Clone)]
 pub(crate) struct SessionHandle {
     state: Arc<Mutex<Session>>,
+    observation: Arc<Mutex<()>>,
     pub(crate) command: Arc<Mutex<()>>,
     previous: Arc<Mutex<Option<Value>>>,
 }
 
 impl SessionHandle {
+    // A worker already scheduled before stop must never launch a stale
+    // guest inspection after teardown. Serialize just this environment's
+    // slow observation with stop, keeping ordinary status reads responsive.
+    pub(crate) fn observation(&self) -> MutexGuard<'_, ()> {
+        self.observation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn stop(&self, shutdown: Option<super::lifecycle::Shutdown>) -> Result<(), String> {
+        let _observation = self.observation();
+        self.lock().stop(shutdown)
+    }
+
     pub(crate) fn lock(&self) -> MutexGuard<'_, Session> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -84,6 +96,7 @@ impl Sessions {
             .entry(scope.to_owned())
             .or_insert_with(|| SessionHandle {
                 state: Arc::new(Mutex::new(Session::new(scope))),
+                observation: Arc::default(),
                 command: Arc::default(),
                 previous: Arc::default(),
             })
@@ -174,16 +187,6 @@ impl Controller {
         Ok(self.sessions.live(&scope)
             || super::journal::load(&scope)?.is_some()
             || transition::load(&scope)?.pending.is_some())
-    }
-
-    pub fn start(
-        &self,
-        p: Plan,
-        runtime: Option<Arc<Runtime>>,
-        expected: Option<u64>,
-    ) -> Result<(), String> {
-        let scope = transition::scope(&p.target.id)?;
-        self.session(&scope).lock().start(p, runtime, expected)
     }
 
     pub fn live_ingress(&self, scope: &str) -> Option<SocketAddrV4> {

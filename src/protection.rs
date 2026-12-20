@@ -91,8 +91,15 @@ impl Check {
 
     fn run(self, handle: SessionHandle, store: Option<&Path>, stop: &AtomicBool) {
         let target = self.target().to_owned();
+        let observation = handle.observation();
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let (lost, note, block_note) = match self {
             Self::Live(round) => {
+                if !handle.lock().watch_is_current(&round) {
+                    return;
+                }
                 let finding = round.observe();
                 // Do not discard a completed observation on lock contention.
                 // finish_watch rechecks generation, cookie and pending operations.
@@ -126,7 +133,7 @@ impl Check {
                 (outcome.lost, outcome.note, block_note)
             }
             Self::Recovery(round) => {
-                if !round.due() {
+                if !round.current() || !round.due() {
                     return;
                 }
                 let mut session = handle.lock();
@@ -136,6 +143,7 @@ impl Check {
                 (None, None, session.finish_recovery(round))
             }
         };
+        drop(observation);
         // No session lock during SQLite writes.
         if let Some(reason) = lost {
             log(

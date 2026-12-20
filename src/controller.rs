@@ -604,14 +604,8 @@ impl Session {
         }
     }
 
-    fn record_watch(
-        &mut self,
-        round: WatchRound,
-        finding: WatchFinding,
-        note: &mut Option<(&'static str, String)>,
-        block: &mut Option<Plan>,
-    ) -> Option<String> {
-        let unchanged = matches!(&self.live, Some((plan, _)) if *plan == round.plan)
+    pub(crate) fn watch_is_current(&self, round: &WatchRound) -> bool {
+        matches!(&self.live, Some((plan, _)) if *plan == round.plan)
             && self.readiness.as_ref().is_some_and(Result::is_ok)
             && self.watch.cookie == round.plan.cookie
             && (if round.block {
@@ -621,8 +615,17 @@ impl Session {
             })
             && transition::load(&self.scope).is_ok_and(|record| {
                 record.pending.is_none() && record.generation == round.generation
-            });
-        if !unchanged {
+            })
+    }
+
+    fn record_watch(
+        &mut self,
+        round: WatchRound,
+        finding: WatchFinding,
+        note: &mut Option<(&'static str, String)>,
+        block: &mut Option<Plan>,
+    ) -> Option<String> {
+        if !self.watch_is_current(&round) {
             return None;
         }
         let finding = finding.0;

@@ -438,8 +438,7 @@ fn run(mut command: Command) -> Result<u8, Failure> {
     for scope in controller.live_scopes() {
         controller
             .session(&scope)
-            .lock()
-            .stop()
+            .stop(None)
             .map_err(|e| Failure::new("restore_failed", e))?;
     }
     Ok(0)

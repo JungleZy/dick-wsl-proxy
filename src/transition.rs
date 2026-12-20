@@ -61,6 +61,9 @@ pub enum Kind {
 pub enum Stage {
     ReleasingOld,
     OldRestored,
+    /// Only the --system deny rules may exist. Neither a target guest
+    /// invocation to install a service nor a private table is authorized.
+    EarlyOnly,
     StartingNew,
 }
 
@@ -85,13 +88,23 @@ fn validate(record: &Record) -> Result<(), String> {
     }
     let valid = match intent.kind {
         Kind::Start => {
-            intent.old.is_none() && intent.new.is_some() && intent.stage == Stage::StartingNew
+            intent.old.is_none()
+                && intent.new.as_ref().is_some_and(|p| match intent.stage {
+                    Stage::EarlyOnly => p.system_dns.is_some() && p.ipv6.is_none(),
+                    Stage::StartingNew => true,
+                    _ => false,
+                })
         }
         Kind::Stop => {
-            intent.old.is_some() && intent.new.is_none() && intent.stage != Stage::StartingNew
+            intent.old.is_some()
+                && intent.new.is_none()
+                && matches!(intent.stage, Stage::ReleasingOld | Stage::OldRestored)
         }
-        Kind::Switch => matches!((&intent.old,&intent.new),(Some(old),Some(new))
-            if !old.target.id.eq_ignore_ascii_case(&new.target.id) && old.cookie!=new.cookie),
+        Kind::Switch => {
+            intent.stage != Stage::EarlyOnly
+                && matches!((&intent.old,&intent.new),(Some(old),Some(new))
+                    if !old.target.id.eq_ignore_ascii_case(&new.target.id) && old.cookie!=new.cookie)
+        }
     };
     if !valid {
         return Err("transition_invalid_intent".into());
@@ -404,13 +417,7 @@ fn persist(path: &Path, expected: &Record, next: &Record) -> Result<(), String> 
     persist_with(path, expected, next, atomic_replace)
 }
 
-fn begin_at(
-    path: &Path,
-    expected: &Record,
-    kind: Kind,
-    old: Option<&Plan>,
-    new: Option<&Plan>,
-) -> Result<Record, String> {
+fn begin_intent_at(path: &Path, expected: &Record, intent: Intent) -> Result<Record, String> {
     if expected.pending.is_some() {
         return Err("transition_pending_intent".into());
     }
@@ -420,7 +427,23 @@ fn begin_at(
             .checked_add(1)
             .ok_or("transition_generation_exhausted")?,
         active_boot: None,
-        pending: Some(Intent {
+        pending: Some(intent),
+    };
+    persist(path, expected, &next)?;
+    Ok(next)
+}
+
+fn begin_at(
+    path: &Path,
+    expected: &Record,
+    kind: Kind,
+    old: Option<&Plan>,
+    new: Option<&Plan>,
+) -> Result<Record, String> {
+    begin_intent_at(
+        path,
+        expected,
+        Intent {
             kind,
             stage: if kind == Kind::Start {
                 Stage::StartingNew
@@ -429,10 +452,25 @@ fn begin_at(
             },
             old: old.cloned(),
             new: new.cloned(),
-        }),
-    };
-    persist(path, expected, &next)?;
-    Ok(next)
+        },
+    )
+}
+
+fn begin_early_at(path: &Path, expected: &Record, plan: &Plan) -> Result<Record, String> {
+    begin_intent_at(
+        path,
+        expected,
+        Intent {
+            kind: Kind::Start,
+            stage: Stage::EarlyOnly,
+            old: None,
+            new: Some(plan.clone()),
+        },
+    )
+}
+
+pub(crate) fn begin_early(scope: &str, expected: &Record, plan: &Plan) -> Result<Record, String> {
+    begin_early_at(&journal(scope)?, expected, plan)
 }
 
 /// Persist the next generation before any release, install, or activation of ownership.
@@ -444,6 +482,74 @@ pub fn begin(
     new: Option<&Plan>,
 ) -> Result<Record, String> {
     begin_at(&journal(scope)?, expected, kind, old, new)
+}
+
+/// Replace only the guest evidence collected before the timezone restart.
+/// Both snapshots name the same managed takeover. The operation stays pending
+/// in the same generation, including after a crash during publication.
+fn replace_start_at(
+    path: &Path,
+    record_scope: &str,
+    expected: &Record,
+    plan: &Plan,
+    from: Stage,
+) -> Result<Record, String> {
+    let mut next = expected.clone();
+    let Some(Intent {
+        kind: Kind::Start,
+        stage,
+        old: None,
+        new: Some(previous),
+    }) = &mut next.pending
+    else {
+        return Err("transition_start_required".into());
+    };
+    if *stage != from {
+        return Err("transition_invalid_stage_change".into());
+    }
+    if scope(&plan.target.id)? != record_scope
+        || previous.target != plan.target
+        || previous.cookie != plan.cookie
+        || previous.ingress.port() != plan.ingress.port()
+        || previous.system_dns.is_none()
+        || plan.system_dns.is_none()
+        || plan
+            .ipv6
+            .as_ref()
+            .is_some_and(|v6| v6.ingress.port() != plan.ingress.port())
+    {
+        return Err("transition_start_owner_changed".into());
+    }
+    // The first preflight may discover IPv6 and a different resolver, but
+    // it must be in precisely the cgroup already fenced by --system.
+    if from == Stage::EarlyOnly
+        && (previous.boot_id != plan.boot_id
+            || previous.cgroup_ns != plan.cgroup_ns
+            || previous.cgroup_root != plan.cgroup_root
+            || previous.ingress != plan.ingress
+            || previous.guest != plan.guest)
+    {
+        return Err("startup_system_identity_changed".into());
+    }
+    *stage = Stage::StartingNew;
+    *previous = plan.clone();
+    // persist compares the entire original intent with disk before the
+    // atomic replacement, even if the two guest snapshots happen to match.
+    persist(path, expected, &next)?;
+    Ok(next)
+}
+
+/// Publish the possibility of a persistent guest guard before invoking
+/// its installer. A launcher failure can then never select early-only cleanup.
+pub(crate) fn promote_early(scope: &str, expected: &Record, plan: &Plan) -> Result<Record, String> {
+    if crate::controller::journal::load(scope)?.is_some() {
+        return Err("operation_owner_mismatch".into());
+    }
+    replace_start_at(&journal(scope)?, scope, expected, plan, Stage::EarlyOnly)
+}
+
+pub(crate) fn refresh_start(scope: &str, expected: &Record, plan: &Plan) -> Result<Record, String> {
+    replace_start_at(&journal(scope)?, scope, expected, plan, Stage::StartingNew)
 }
 
 fn advance_at(path: &Path, expected: &Record, stage: Stage) -> Result<Record, String> {
@@ -509,6 +615,7 @@ fn commit_start_at(
 ) -> Result<Record, String> {
     let Some(Intent {
         kind: Kind::Start,
+        stage: Stage::StartingNew,
         new: Some(plan),
         ..
     }) = &expected.pending
@@ -550,7 +657,9 @@ fn expire_in(
     let Some(plan) = journal::load_in(directory, scope)? else {
         return Ok(None);
     };
-    if active.cookie.get() != plan.cookie || !can_release(&plan)? {
+    // A Windows reboot destroys the VM, but not the managed guard in /etc.
+    // Only an explicit stop can verify its removal and retire its cookie.
+    if plan.system_dns.is_some() || active.cookie.get() != plan.cookie || !can_release(&plan)? {
         return Ok(None);
     }
     let path = directory.join(format!("{FILE_PREFIX}{scope}.json"));
@@ -611,5 +720,116 @@ pub fn abandon(scope: &str, expected: &Record) -> Result<Record, String> {
 pub fn finish(scope: &str, expected: &Record) -> Result<Record, String> {
     finish_at(&journal(scope)?, expected)
 }
+
+#[test]
+fn prepared_start_refresh_keeps_the_generation_and_rejects_a_different_owner() {
+    let before = Plan {
+        target: host::Distro {
+            id: "{01234567-89ab-cdef-0123-456789abcdef}".into(),
+            name: "StartupFixture".into(),
+            base_path: r"D:\WSL\StartupFixture".into(),
+            version: 2,
+        },
+        cgroup_ns: "cgroup:[42]".into(),
+        cgroup_root: "1:2".into(),
+        boot_id: "00000000-0000-0000-0000-000000000001".into(),
+        guest: "172.20.0.2".parse().unwrap(),
+        ingress: "172.20.0.1:43531".parse().unwrap(),
+        origins: vec![],
+        cookie: 41,
+        system_dns: Some("10.0.0.1".parse().unwrap()),
+        ipv6: None,
+    };
+    let after = Plan {
+        cgroup_ns: "cgroup:[43]".into(),
+        cgroup_root: "1:3".into(),
+        boot_id: "00000000-0000-0000-0000-000000000002".into(),
+        guest: "172.21.0.2".parse().unwrap(),
+        ingress: "172.21.0.1:43531".parse().unwrap(),
+        system_dns: Some("10.0.0.2".parse().unwrap()),
+        ..before.clone()
+    };
+    let scope = scope(&before.target.id).unwrap();
+    let dir = std::env::temp_dir().join(format!("wsl-proxy-guard-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join(format!("{FILE_PREFIX}{scope}.json"));
+    let early = begin_early_at(&path, &Record::default(), &before).unwrap();
+    assert_eq!(load_at(&path).unwrap(), early);
+    assert_eq!(early.pending.as_ref().unwrap().stage, Stage::EarlyOnly);
+    let mut invalid = early.clone();
+    let intent = invalid.pending.as_mut().unwrap();
+    intent.kind = Kind::Stop;
+    intent.old = intent.new.take();
+    assert!(validate(&invalid).is_err());
+    let mut invalid = early.clone();
+    let intent = invalid.pending.as_mut().unwrap();
+    intent.kind = Kind::Switch;
+    let mut other = before.clone();
+    other.cookie += 1;
+    other.target.id = "{00000000-0000-0000-0000-000000000002}".into();
+    intent.old = Some(other);
+    assert!(validate(&invalid).is_err());
+    assert!(commit_start_at(&path, &early, None).is_err());
+    assert!(advance_at(&path, &early, Stage::StartingNew).is_err());
+    let promote = |plan: &Plan| replace_start_at(&path, &scope, &early, plan, Stage::EarlyOnly);
+    let refresh = |record: &Record, plan: &Plan| {
+        replace_start_at(&path, &scope, record, plan, Stage::StartingNew)
+    };
+    assert!(refresh(&early, &after).is_err());
+    assert!(promote(&after).is_err());
+    let mut wrong_owner = before.clone();
+    wrong_owner.cookie += 1;
+    assert!(promote(&wrong_owner).is_err());
+    assert_eq!(load_at(&path).unwrap(), early);
+    let mut preflight = before.clone();
+    preflight.system_dns = Some("10.0.0.3".parse().unwrap());
+    let first = promote(&preflight).unwrap();
+    assert_eq!(first.generation, early.generation);
+    assert_eq!(first.pending.as_ref().unwrap().stage, Stage::StartingNew);
+    assert!(promote(&before).is_err());
+    assert!(finish_at(&path, &early).is_err());
+    assert_eq!(load_at(&path).unwrap(), first);
+    let refuse = |changed: &Plan| {
+        assert!(refresh(&first, changed).is_err());
+        assert_eq!(load_at(&path).unwrap(), first);
+    };
+    let mut changed = after.clone();
+    changed.cookie += 1;
+    refuse(&changed);
+    let mut changed = after.clone();
+    changed.ingress.set_port(43532);
+    refuse(&changed);
+    let mut changed = after.clone();
+    changed.target.base_path.push_str("-moved");
+    refuse(&changed);
+    let mut changed = after.clone();
+    changed.target.name.push_str("-renamed");
+    refuse(&changed);
+    let mut changed = after.clone();
+    changed.target.id = "{00000000-0000-0000-0000-000000000002}".into();
+    refuse(&changed);
+    let mut scoped = after.clone();
+    scoped.system_dns = None;
+    scoped.origins.push("172.21.0.2:18080".parse().unwrap());
+    refuse(&scoped);
+    assert!(replace_start_at(&path, "other", &first, &after, Stage::StartingNew).is_err());
+    let next = refresh(&first, &after).unwrap();
+    assert_eq!(next.generation, first.generation);
+    assert_eq!(next.pending.as_ref().unwrap().new.as_ref(), Some(&after));
+    // An old caller has the same generation and cookie but stale evidence.
+    assert_eq!(
+        refresh(&first, &after).unwrap_err(),
+        "transition_stale_record"
+    );
+    assert!(commit_start_at(&path, &first, None).is_err());
+    assert_eq!(load_at(&path).unwrap(), next);
+    let committed = commit_start_at(&path, &next, NonZeroU32::new(7)).unwrap();
+    assert_eq!(committed.active_boot.unwrap().cookie.get(), before.cookie);
+    assert!(refresh(&next, &before).is_err());
+    assert_eq!(load_at(&path).unwrap(), committed);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
 #[cfg(test)]
 mod tests;

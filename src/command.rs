@@ -1,6 +1,6 @@
 use crate::{
-    controller, credential, desktop_store, environment, host, kernel_env, managed, managed_dns,
-    plan, ports, probe, transition, wsl_platform,
+    controller, credential, desktop_store, environment, host, kernel, kernel_env, managed,
+    managed_dns, plan, ports, probe, transition, wsl_platform,
 };
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ pub(crate) enum Command {
     List,
     /// Report live state (or a recorded instance requiring recovery).
     Status,
-    /// Inspect only the named target (WSL may start it).
+    /// Inspect a running target. Leave a cold guest stopped until guarded start.
     Preflight {
         target: String,
         #[arg(long, default_value = "43531")]
@@ -295,6 +295,7 @@ pub(crate) fn wsl_update_ready(
 pub(crate) fn dispatch_result(
     request: Command,
     controller: &controller::Controller,
+    shutdown: Option<controller::lifecycle::Shutdown>,
 ) -> Result<(u8, serde_json::Value), Failure> {
     let registry = || host::distributions().map_err(|e| Failure::new("enumeration_failed", e));
     let error = |e: String| Failure::new("controller_error", e);
@@ -307,8 +308,25 @@ pub(crate) fn dispatch_result(
             // Checking a target that is taken over must not test-bind over
             // its own exclusive sockets; every other environment has a port
             // of its own (decision 40).
-            let candidate = find(&all, &target)?.id.clone();
+            let distro = find(&all, &target)?;
+            let candidate = distro.id.clone();
             let reserved = controller.live_ingress(&transition::scope(&candidate).map_err(error)?);
+            // The desktop may be looking at a system-only launcher or a
+            // workload that is shutting down. Never open a first guest
+            // session from a prepare prompt before the managed start.
+            if (shutdown.is_some() && reserved.is_none())
+                || !host::running_distributions()
+                    .map_err(error)?
+                    .contains(&distro.name)
+            {
+                return Ok((
+                    0,
+                    serde_json::json!({
+                        "schema_version": 1, "controller": state, "target": {"distribution": distro},
+                        "passed": false, "deferred": true, "blockers": []
+                    }),
+                ));
+            }
             let result = preflight(&all, &target, port, state, reserved)?;
             return Ok((if result.passed { 0 } else { 2 }, serde_json::json!(result)));
         }
@@ -487,14 +505,7 @@ pub(crate) fn dispatch_result(
             profile,
             expected_generation,
         } => {
-            return start(
-                controller,
-                &target,
-                port,
-                Vec::new(),
-                Some(profile),
-                expected_generation,
-            );
+            return start(controller, &target, port, profile, expected_generation);
         }
         Command::StartScoped { .. } => {
             return Err(Failure::new(
@@ -508,7 +519,7 @@ pub(crate) fn dispatch_result(
         } => {
             let scope = scope_of(controller, target.as_deref())?;
             controller::lifecycle::checked(&scope, expected_generation).map_err(error)?;
-            controller.session(&scope).lock().stop().map_err(error)?;
+            controller.session(&scope).stop(shutdown).map_err(error)?;
             let status = controller.session_status(&scope).map_err(error)?;
             with_unproven_left(controller, &scope, status)
         }
@@ -545,137 +556,123 @@ pub(crate) fn dispatch_result(
     Ok((0, response))
 }
 
-/// Starts a managed (`profile`) or scoped (`origins`) takeover. A failed
-/// preflight is returned with exit code 2, as the CLI reports it.
+/// Resolve credentials on Windows; only enter the workload distribution
+/// after its boot-time egress guard has been installed and read back.
 fn start(
     controller: &controller::Controller,
     target: &str,
     port: Option<NonZeroU16>,
-    origins: Vec<SocketAddrV4>,
-    profile: Option<PathBuf>,
+    profile: PathBuf,
     expected_generation: Option<u64>,
 ) -> Result<(u8, serde_json::Value), Failure> {
     let error = |e: String| Failure::new("controller_error", e);
-    let all = host::distributions().map_err(|e| Failure::new("enumeration_failed", e))?;
-    let distro_id = find(&all, target)?.id.clone();
-    // Other environments may be taken over (decision 40); this one may not.
-    let scope = transition::scope(&distro_id).map_err(error)?;
+    let all = host::distributions().map_err(error)?;
+    let distro = find(&all, target)?;
+    let id = &distro.id;
+    let scope = transition::scope(id).map_err(error)?;
     controller::lifecycle::checked(&scope, expected_generation).map_err(error)?;
-    if controller.owned(&distro_id).map_err(error)? {
+    if controller.owned(id).map_err(error)? {
         return Err(Failure::new(
             "target_already_owned",
             "Explicitly stop this target's takeover before starting it again",
         ));
     }
-    let distro = find(&all, target)?;
-    if let Some(other) = controller.other_with_containers(&distro.id, false)
-        && runs_docker(distro)?
-    {
-        return Err(docker_conflict(&other, &distro.name));
-    }
-    let port = match (port, profile.as_deref()) {
-        (Some(port), _) => port,
-        (None, Some(path)) if managed::is_store(path) => {
-            // A store from before decision 40 still holds one shared proxy.
-            desktop_store::adopt_legacy_residential(path, &all).map_err(error)?;
-            let row = desktop_store::environment(path, &distro_id)
+    let port = match port {
+        Some(port) => port,
+        None if managed::is_store(&profile) => {
+            desktop_store::adopt_legacy_residential(&profile, &all).map_err(error)?;
+            let row = desktop_store::environment(&profile, id)
                 .map_err(error)?
                 .ok_or_else(|| error("residential_credential_incomplete".into()))?;
             NonZeroU16::new(row.ingress_port).ok_or_else(|| error("invalid_ingress_port".into()))?
         }
-        (None, _) => default_port(),
+        None => default_port(),
     };
-    let first = preflight(
-        &all,
-        target,
-        port,
-        controller.status().map_err(error)?,
-        None,
-    )?;
+    let state = controller.status().map_err(error)?;
+    let runtime = managed::Runtime::from_file(&profile, id).map_err(error)?;
+    // WSL shares FORWARD across distributions. Don't let another Docker
+    // activation start while a deny-only forwarding gate is in place.
+    let _activation = controller
+        .docker_start
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(other) = controller.other_with_containers(id, true) {
+        return Err(docker_conflict(&other, &distro.name));
+    }
+    let early = kernel::early::snapshot(distro, port).map_err(error)?;
+    let handle = controller.session(&scope);
+    let mut session = handle.lock();
+    let intent = session
+        .begin_prepared(&early, expected_generation)
+        .map_err(error)?;
+    kernel::early::arm(&early).map_err(error)?;
+    let first = preflight(&all, id, port, state.clone(), None)?;
     if !first.passed {
         return Ok((2, serde_json::json!(first)));
     }
-    let runtime = profile
-        .as_deref()
-        .map(|path| managed::Runtime::from_file(path, &distro_id))
-        .transpose()
-        .map_err(error)?;
-    let restarted;
-    let mut synced_timezone = None;
-    let mut start_exit = None;
-    let result = match &runtime {
-        Some(runtime) => {
-            let exit = environment::timezone::sync_and_restart(runtime, first.target.distribution)
-                .map_err(|e| Failure::new("timezone_sync_failed", e))?;
-            // The restart made the snapshot stale: everything below uses a fresh one.
-            restarted = host::distributions().map_err(|e| Failure::new("enumeration_failed", e))?;
-            let result = preflight(
-                &restarted,
-                target,
-                port,
-                controller.status().map_err(error)?,
-                None,
-            )?;
-            if !result.passed {
-                let mut refused = serde_json::json!(result);
-                refused["timezone_synced"] = serde_json::json!(exit.timezone);
-                return Ok((2, refused));
-            }
-            synced_timezone = Some(exit.timezone);
-            start_exit = exit.ip.map(|ip| (ip, exit.country));
-            result
-        }
-        None => first,
-    };
-    let resolver = match &runtime {
-        Some(runtime) => {
-            runtime
-                .dns
-                .set_search_suffixes(managed::search_suffixes(&result.target.snapshot));
-            Some(managed::resolver(&result.target.snapshot).map_err(error)?)
-        }
-        None => None,
-    };
-    let plan = plan::Plan::new(
-        result.target.distribution,
-        &result.target.snapshot,
-        port,
-        origins,
-        resolver,
-    )
-    .map_err(error)?;
-    // Timezone sync may have restarted the distro. Serialize only Docker
-    // activations, checking again with the reservation held until commit.
-    let _docker = if runs_docker(result.target.distribution)? {
-        let guard = controller
-            .docker_start
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(other) = controller.other_with_containers(&distro_id, true) {
-            return Err(docker_conflict(&other, &result.target.distribution.name));
-        }
-        Some(guard)
-    } else {
-        None
-    };
-    controller
-        .start(plan, runtime, expected_generation)
-        .map_err(error)?;
-    // The exit the timezone lookup saw is shown until an explicit check
-    // replaces it, so the takeover does not start with an empty exit.
-    if let Some((ip, country)) = start_exit {
-        controller
-            .session(&scope)
-            .lock()
-            .note_start_exit(ip, &country);
+    let before = guarded_plan(&early, &first, port).map_err(error)?;
+    let intent = transition::promote_early(&scope, &intent, &before).map_err(error)?;
+    kernel::arm_startup(&before).map_err(error)?;
+    kernel::early::disarm(&early).map_err(error)?;
+    let (exit, reboot) = environment::timezone::sync_and_restart(&runtime, &before)
+        .map_err(|e| Failure::new("timezone_sync_failed", e))?;
+    let restarted = host::distributions().map_err(error)?;
+    if !restarted.contains(distro) {
+        return Err(error("startup_target_registration_changed".into()));
     }
+    let result = preflight(&restarted, id, port, state, None)?;
+    if !result.passed {
+        let mut refused = serde_json::json!(result);
+        refused["timezone_synced"] = serde_json::json!(exit.timezone);
+        return Ok((2, refused));
+    }
+    let plan = guarded_plan(&reboot, &result, port).map_err(error)?;
+    kernel::verify_startup(&plan).map_err(error)?;
+    kernel::early::disarm(&reboot).map_err(error)?;
+    runtime
+        .dns
+        .set_search_suffixes(managed::search_suffixes(&result.target.snapshot));
+    session
+        .start_prepared(plan, runtime, &intent)
+        .map_err(error)?;
+    if let Some(ip) = exit.ip {
+        session.note_start_exit(ip, &exit.country);
+    }
+    drop(session);
     Ok((
         0,
         with_timezone(
             controller.session_status(&scope).map_err(error)?,
-            synced_timezone,
+            Some(exit.timezone),
         ),
     ))
+}
+
+fn guarded_plan(
+    early: &plan::Plan,
+    current: &Preflight<'_>,
+    port: NonZeroU16,
+) -> Result<plan::Plan, String> {
+    let snapshot = &current.target.snapshot;
+    let mut plan = plan::Plan::new(
+        current.target.distribution,
+        snapshot,
+        port,
+        Vec::new(),
+        Some(managed::resolver(snapshot)?),
+    )?;
+    if plan.target != early.target
+        || plan.cgroup_ns != early.cgroup_ns
+        || plan.cgroup_root != early.cgroup_root
+        || plan.boot_id != early.boot_id
+        || plan.ingress != early.ingress
+        || plan.guest != early.guest
+    {
+        return Err("startup_system_identity_changed".into());
+    }
+    plan.cookie = early.cookie;
+    plan.validate()?;
+    Ok(plan)
 }
 
 /// Tells the caller which timezone the target was set to before its restart.
@@ -690,21 +687,9 @@ pub(crate) fn dispatch(
     request: Command,
     controller: &controller::Controller,
 ) -> Result<u8, Failure> {
-    let (rc, response) = dispatch_result(request, controller)?;
+    let (rc, response) = dispatch_result(request, controller, None)?;
     emit(&response)?;
     Ok(rc)
-}
-
-/// At most one environment taken over at a time runs Docker (decision 40):
-/// two would share the `docker0` bridge name and its address range in the
-/// one network stack. Refused before anything changes in the target.
-fn runs_docker(distro: &host::Distro) -> Result<bool, Failure> {
-    let active = host::guest_script(
-        distro,
-        "systemctl is-active --quiet docker.service && echo active || echo inactive",
-    )
-    .map_err(|e| Failure::new("probe_failed", format!("{}: {e}", distro.name)))?;
-    Ok(active.trim() == "active")
 }
 
 fn docker_conflict(other: &str, name: &str) -> Failure {

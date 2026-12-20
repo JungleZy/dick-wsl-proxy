@@ -115,6 +115,9 @@ def tables_of(p, ipv6=False, backend="nft"):
         tables["nat"] = {"chains": {"OUTPUT": "ACCEPT"}, "rules": copy.deepcopy(hooks + body)}
     for table, rules in kernel.split_guards(guards, backend).items():
         tables[table] = {"chains": {"OUTPUT": "ACCEPT"}, "rules": copy.deepcopy(rules)}
+    if backend == "nft" and p.get("system_dns") is not None and (not ipv6 or p.get("ipv6")):
+        tables["mangle"]["rules"].append(kernel.reply_guard(p, ipv6))
+        tables["mangle"]["rules"].append(kernel.unreachable_guard(p, ipv6))
     for name, table in kernel.instance_chains(p, ipv6, backend).items():
         tables.setdefault(table, {"chains": {"OUTPUT": "ACCEPT"}, "rules": []})["chains"][name] = "-"
     return tables
@@ -1345,6 +1348,14 @@ class FakeTables:
 class BlockTests(unittest.TestCase):
     """Decision 33: the drop-only rules of a lost managed takeover."""
 
+    def test_explicit_stop_retires_the_same_persistent_owner_after_a_reboot(self):
+        p = comprehensive_plan()
+        for owned in (True, False):
+            with (self.subTest(owned=owned), patch.object(kernel, "killswitch_owned", return_value=owned),
+                  patch.object(kernel, "remove_killswitch") as remove):
+                self.execute(p, "remove", FakeTables(), drift="boot_changed")
+                self.assertEqual(remove.call_count, int(owned))
+
     def execute(self, p, operation_name, fake, drift="boot_changed", bridges=None):
         operation = request(p)
         operation["operation"] = operation_name
@@ -1547,6 +1558,15 @@ class NftBackendTests(unittest.TestCase):
 class PrivateTableTests(unittest.TestCase):
     """Decision 41: this instance's rules live in its own nft tables."""
 
+    def test_reply_chain_must_run_at_the_attested_hook_after_reverse_nat(self):
+        header = dict(name="pre_reply", type="filter", hook="prerouting", prio=-90, policy="accept")
+        jump = dict(chain="pre_reply", handle=1, comment=kernel.HOOK_JUMP_COMMENT,
+                    expr=[{"jump": {"target": "reply"}}])
+        for override in ({}, {"prio": -110}, {"hook": "forward"}, {"type": "nat"}, {"policy": "drop"}):
+            items = [{"chain": dict(header, **override)}, {"chain": {"name": "reply"}}, {"rule": jump}]
+            with self.subTest(override=override), patch.object(kernel, "nft_json", return_value=items):
+                self.assertEqual(kernel.private_rules(comprehensive_plan(), False)[2], not override)
+
     def test_nft_writes_go_to_the_private_table_and_cleanup_to_the_shared_ones(self):
         with patch.object(kernel, "private_commit") as private, patch.object(kernel, "run") as run:
             kernel.transaction("nat", [["-N", "WPM2_12345678"]])
@@ -1578,6 +1598,36 @@ class PrivateTableTests(unittest.TestCase):
         before = {"c": [("h:1", kernel.plain_expr([{"counter": {"packets": 0, "bytes": 0}}, {"return": None}]))]}
         after = {"c": [("h:1", kernel.plain_expr([{"counter": {"packets": 9, "bytes": 540}}, {"return": None}]))]}
         self.assertEqual(kernel.fingerprint(before), kernel.fingerprint(after))
+
+    def test_orphaned_container_replies_are_checked_after_reverse_nat_before_routing(self):
+        p = comprehensive_plan()
+        self.assertNotIn("uplink_route", str(kernel.base_tables(p, True)))
+        self.assertNotIn("uplink_route", str(kernel.base_tables(p, backend="shared")))
+        p["ipv6"] = {"guest": "2001:db8:1::2", "ingress": "[fe80::1%2]:43771"}
+        for ipv6 in (False, True):
+            rule = kernel.reply_guard(p, ipv6)
+            self.assertIn(rule, kernel.base_tables(p, ipv6)["mangle"])
+            self.assertEqual(kernel.private_chain(p, "mangle", rule, ipv6), "reply")
+            self.assertEqual(kernel.PRIVATE_BASES["reply"][1:4], ("filter", "prerouting", -90))
+            statement = kernel.nft_statement(p, rule, ipv6, False)
+            self.assertEqual(statement, 'iifname "eth0" ct direction reply ct status dnat ct mark 0x12345678 '
+                             'fib daddr type != local fib daddr oifname "eth0" counter drop')
+            with self.assertRaisesRegex(kernel.Failure, "invalid_reply_guard"):
+                kernel.nft_statement(p, [x if x != "REPLY" else "ORIGINAL" for x in rule], ipv6, False)
+
+    def test_marked_unreachable_errors_exclude_path_mtu_discovery(self):
+        p = comprehensive_plan()
+        p["ipv6"] = {"guest": "2001:db8:1::2", "ingress": "[fe80::1%2]:43771"}
+        for ipv6, match in ((False, "icmp type destination-unreachable icmp code { 1, 3 }"),
+                            (True, "icmpv6 type destination-unreachable icmpv6 code { 3, 4 }")):
+            rule = kernel.unreachable_guard(p, ipv6)
+            self.assertIn(rule, kernel.base_tables(p, ipv6)["mangle"])
+            self.assertEqual(kernel.private_chain(p, "mangle", rule, ipv6), "unreachable")
+            self.assertEqual(kernel.PRIVATE_BASES["unreachable"][1:4], ("filter", "postrouting", 101))
+            self.assertEqual(kernel.nft_statement(p, rule, ipv6, False),
+                             'oifname "eth0" ct status dnat ct mark 0x12345678 ' + match + ' counter drop')
+            with self.assertRaisesRegex(kernel.Failure, "invalid_unreachable_guard"):
+                kernel.nft_statement(p, [x if x != "DROP" else "RETURN" for x in rule], ipv6, False)
 
     def test_rules_translate_to_native_nft(self):
         p = comprehensive_plan()
@@ -1699,6 +1749,9 @@ class InspectionTests(unittest.TestCase):
         kernel.inspect_firewall(p, snapshot(p), True)
 
     def test_changed_identity_can_only_attest_independently_proved_absence(self):
+        with patch.object(kernel, "killswitch_owned", return_value=True):
+            with self.assertRaisesRegex(kernel.Failure, "stale_identity_has_owned_artifacts"):
+                self.observe(comprehensive_plan(), [{}, {}], identity_error="boot_changed")
         for reason in ("boot_changed", "cgroup_namespace_changed", "cgroup_root_changed", "guest_address_changed"):
             p = comprehensive_plan()
             other = copy.deepcopy(p)

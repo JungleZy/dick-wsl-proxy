@@ -1,5 +1,6 @@
-//! Serialize changes under the Windows controller lock. The operation log records
-//! ordering; only authenticated kernel evidence and the owner journal authorize cleanup.
+//! Serialize changes under the Windows controller lock. A pending early guard
+//! only authorizes cleanup of its exact system rules. Full activation and
+//! cleanup use the independent owner journal.
 use super::{Session, journal};
 use crate::{
     host, kernel, lease,
@@ -15,6 +16,8 @@ use std::time::{Duration, Instant};
 /// asks for status every two seconds, and each look runs the guest
 /// inspection; the protection round looks at most this often too.
 const RECOVERY_LOOK_TTL: Duration = Duration::from_secs(30);
+
+pub(crate) type Shutdown = fn(&str) -> Result<String, String>;
 
 /// What the recovery status last saw of a target, and for which operation
 /// generation and takeover.
@@ -53,6 +56,15 @@ fn registered(p: &Plan) -> Result<(), String> {
     }
 }
 
+/// Startup can only bind a fresh snapshot of the selected registration.
+/// Recovery below still permits a rename or move of the original GUID.
+fn check_start_target(scope: &str, p: &Plan) -> Result<(), String> {
+    if transition::scope(&p.target.id)? != scope || !host::distributions()?.contains(&p.target) {
+        return Err("startup_target_registration_changed".into());
+    }
+    Ok(())
+}
+
 pub(super) fn registration_present(p: &Plan) -> Result<bool, String> {
     Ok(host::distributions()?
         .iter()
@@ -84,13 +96,52 @@ pub(crate) fn verify_gone(p: &Plan) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Before activation a startup guard may be the only guest artifact. A
+/// clean private table alone cannot prove its removal, and disarming alone
+/// cannot prove a clean guest.
+fn retire_prepared(
+    scope: &str,
+    p: &Plan,
+    disarm: impl FnOnce(&Plan) -> Result<(), String>,
+    verify: impl FnOnce(&Plan) -> Result<(), String>,
+) -> Result<(), String> {
+    if transition::scope(&p.target.id)? != scope {
+        return Err("operation_owner_mismatch".into());
+    }
+    disarm(p)?;
+    verify(p)
+}
+
 fn stage_owner(intent: &Intent) -> Option<&Plan> {
     match intent.stage {
         Stage::ReleasingOld => intent.old.as_ref(),
         Stage::OldRestored => None,
-        Stage::StartingNew => intent.new.as_ref(),
+        Stage::EarlyOnly | Stage::StartingNew => intent.new.as_ref(),
     }
 }
+
+/// An early intent has no active journal, port lease or private tables.
+/// Never apply its reduced cleanup path to a later takeover.
+fn early_owner<'a>(
+    scope: &str,
+    record: &'a Record,
+    has_owner: bool,
+) -> Result<Option<&'a Plan>, String> {
+    let Some(intent) = record
+        .pending
+        .as_ref()
+        .filter(|i| i.stage == Stage::EarlyOnly)
+    else {
+        return Ok(None);
+    };
+    let p = intent.new.as_ref().ok_or("missing_new_owner")?;
+    if has_owner || transition::scope(&p.target.id)? != scope {
+        return Err("operation_owner_mismatch".into());
+    }
+    Ok(Some(p))
+}
+
 /// The scope's operation record, refused when `expected` names another
 /// generation: each environment has its own (decision 40).
 pub fn checked(scope: &str, expected: Option<u64>) -> Result<Record, String> {
@@ -125,6 +176,7 @@ impl Session {
     pub fn status(&self) -> Result<Value, String> {
         let op = transition::load(&self.scope)?;
         let owner = journal::load(&self.scope)?;
+        let early = early_owner(&self.scope, &op, self.live.is_some() || owner.is_some())?;
         if self
             .live
             .as_ref()
@@ -152,6 +204,11 @@ impl Session {
         let mut protected_target = None;
         let target_registered = subject.and_then(|p| registration_present(p).ok());
         let evidence = subject.map(|p| {
+            if early.is_some() {
+                // Even a read-only guest probe can start PID 1. Until
+                // promotion we have no proof of a working guest toolchain.
+                return json!({"target":p.target.name,"unverified":"early_only"});
+            }
             let (evidence, protected) = self.recovery_look(p, op.generation);
             if protected {
                 protected_target = Some(&p.target.name);
@@ -159,7 +216,7 @@ impl Session {
             evidence
         });
         Ok(
-            json!({"phase":"recovery_required","operation_generation":op.generation,"active_target":protected_target,"recorded_target":owner.as_ref().map(|p|&p.target.name),"config_generation":owner.as_ref().map(|p|p.cookie),"dns_managed":false,"pending":intent.map(|i|json!({"kind":i.kind,"stage":i.stage,"old":i.old.as_ref().map(|p|&p.target.name),"new":i.new.as_ref().map(|p|&p.target.name)})),"observation":evidence,"target_registered":target_registered,"issue":self.readiness.as_ref().and_then(|r|r.as_ref().err()),"protection_check":owner.as_ref().map(|p|self.recovery_block_view(p))}),
+            json!({"phase":"recovery_required","operation_generation":op.generation,"active_target":protected_target,"recorded_target":subject.map(|p|&p.target.name),"config_generation":owner.as_ref().map(|p|p.cookie),"dns_managed":false,"pending":intent.map(|i|json!({"kind":i.kind,"stage":i.stage,"old":i.old.as_ref().map(|p|&p.target.name),"new":i.new.as_ref().map(|p|&p.target.name)})),"observation":evidence,"target_registered":target_registered,"issue":self.readiness.as_ref().and_then(|r|r.as_ref().err()),"protection_check":owner.as_ref().map(|p|self.recovery_block_view(p))}),
         )
     }
     /// The recovery status's look at `p`'s target, and whether its rules
@@ -227,37 +284,43 @@ impl Session {
         }
         Ok((p, runtime))
     }
-    pub fn start(
-        &mut self,
-        p: Plan,
-        runtime: Option<Arc<Runtime>>,
-        expected: Option<u64>,
-    ) -> Result<(), String> {
+    /// Persist the authority to disarm a startup guard before touching the
+    /// guest. No active journal or install grant spans the timezone restart.
+    pub(crate) fn begin_prepared(&self, p: &Plan, expected: Option<u64>) -> Result<Record, String> {
         let current = checked(&self.scope, expected)?;
-        if current.pending.is_some() || self.live.is_some() || journal::load(&self.scope)?.is_some()
+        if current.pending.is_some()
+            || current.active_boot.is_some()
+            || self.live.is_some()
+            || journal::load(&self.scope)?.is_some()
         {
             return Err("recover_or_stop_existing_target_first".into());
         }
-        let window = kernel::precheck(&p)?;
-        let record = transition::begin(&self.scope, &current, Kind::Start, None, Some(&p))?;
-        self.activate_and_commit(p, runtime, &record, window)
+        if p.system_dns.is_none() {
+            return Err("policy_mode_mismatch".into());
+        }
+        check_start_target(&self.scope, p)?;
+        transition::begin_early(&self.scope, &current, p)
     }
-    fn activate_and_commit(
+
+    pub(crate) fn start_prepared(
         &mut self,
         p: Plan,
-        runtime: Option<Arc<Runtime>>,
+        runtime: Arc<Runtime>,
         record: &Record,
-        window: kernel::GrantWindow,
     ) -> Result<(), String> {
-        let result = self.activate(p, runtime, window);
-        // If any guest mutation is still possible, activate has kept its owner journal.
-        if result.is_ok() {
-            transition::commit_start(&self.scope, record)?;
-        } else if journal::load(&self.scope)?.is_none() && self.live.is_none() {
-            transition::finish(&self.scope, record)?;
+        if self.live.is_some() || journal::load(&self.scope)?.is_some() {
+            return Err("recover_or_stop_existing_target_first".into());
         }
-        result
+        check_start_target(&self.scope, &p)?;
+        let refreshed = transition::refresh_start(&self.scope, record, &p)?;
+        // A failed precheck or bind can still leave the startup guard in
+        // place. Only explicit recovery may retire that pending intent.
+        let window = kernel::precheck(&p)?;
+        self.activate(p, Some(runtime), window)?;
+        transition::commit_start(&self.scope, &refreshed)?;
+        Ok(())
     }
+
     /// Explicit operator release of a takeover whose target distribution is no
     /// longer registered, so no guest exists to restore or inspect. Frees this
     /// instance's Windows ports and recovery records only. Rules it installed
@@ -265,6 +328,7 @@ impl Session {
     pub fn abandon(&mut self, expected: Option<u64>) -> Result<Value, String> {
         let record = checked(&self.scope, expected)?;
         let owner = journal::load(&self.scope)?;
+        let early = early_owner(&self.scope, &record, self.live.is_some() || owner.is_some())?;
         let Some(plan) = owner
             .clone()
             .or_else(|| record.pending.as_ref().and_then(stage_owner).cloned())
@@ -284,7 +348,9 @@ impl Session {
             self.watch.stop_links();
             let _ = ingress.stop();
         }
-        lease::release(&plan)?;
+        if early.is_none() {
+            lease::release(&plan)?;
+        }
         if owner.is_some() {
             journal::forget(&plan)?;
         }
@@ -302,13 +368,20 @@ impl Session {
     /// The cookie of the takeover this environment's records name, if any.
     pub(crate) fn recorded_cookie(&self) -> Result<Option<u32>, String> {
         let record = transition::load(&self.scope)?;
-        Ok(journal::load(&self.scope)?
+        let owner = journal::load(&self.scope)?;
+        if early_owner(&self.scope, &record, self.live.is_some() || owner.is_some())?.is_some() {
+            // An unregistered early-only target has no private tables to
+            // delete from a sibling distribution.
+            return Ok(None);
+        }
+        Ok(owner
             .or_else(|| record.pending.as_ref().and_then(stage_owner).cloned())
             .map(|plan| plan.cookie))
     }
 
-    pub fn stop(&mut self) -> Result<(), String> {
+    pub fn stop(&mut self, shutdown: Option<Shutdown>) -> Result<(), String> {
         let mut record = checked(&self.scope, None)?;
+        let retry = record.pending.is_some();
         if record.pending.is_none() {
             let Some(p) = journal::load(&self.scope)? else {
                 return if self.live.is_none() {
@@ -320,7 +393,37 @@ impl Session {
             record = transition::begin(&self.scope, &record, Kind::Stop, Some(&p), None)?;
         }
         let pending = record.pending.as_ref().ok_or("missing_operation")?;
+        if pending.stage == Stage::EarlyOnly {
+            let has_owner = self.live.is_some() || journal::load(&self.scope)?.is_some();
+            let p = early_owner(&self.scope, &record, has_owner)?.ok_or("missing_new_owner")?;
+            // Installation may have failed because a match is unavailable.
+            // No guest cleanup is required. Terminate under whatever rules
+            // were installed instead of requiring the failed match again.
+            if let Some(shutdown) = shutdown {
+                shutdown(&self.scope).map_err(|e| format!("early_termination_failed: {e}"))?;
+            }
+            kernel::early::disarm(p)?;
+            transition::finish(&self.scope, &record)?;
+            return Ok(());
+        }
+        // Persist the operation before touching either network family. Keep
+        // the workload blocked across guest teardown, verification and WSL
+        // termination. On a retry OldRestored can still own this seal.
+        let owner = stage_owner(pending).or(pending.old.as_ref());
+        let seal = if let Some(p) = owner
+            && p.system_dns.is_some()
+            && (shutdown.is_some() || retry)
+            && registration_present(p)?
+        {
+            if transition::scope(&p.target.id)? != self.scope {
+                return Err("operation_owner_mismatch".into());
+            }
+            Some(kernel::early::StopGuard::arm(p)?)
+        } else {
+            None
+        };
         match pending.stage {
+            Stage::EarlyOnly => unreachable!("handled before arming the stop guard"),
             Stage::ReleasingOld => {
                 self.retire(pending.old.as_ref().ok_or("missing_old_owner")?)?;
                 record = transition::advance(&self.scope, &record, Stage::OldRestored)?;
@@ -335,8 +438,24 @@ impl Session {
                 if let Some(old) = &pending.old {
                     verify_restored(old)?;
                 }
-                self.retire(pending.new.as_ref().ok_or("missing_new_owner")?)?;
+                let p = pending.new.as_ref().ok_or("missing_new_owner")?;
+                if pending.kind == Kind::Start
+                    && p.system_dns.is_some()
+                    && self.live.is_none()
+                    && journal::load(&self.scope)?.is_none()
+                {
+                    registered(p)?;
+                    retire_prepared(&self.scope, p, kernel::disarm_startup, verify_gone)?;
+                } else {
+                    self.retire(p)?;
+                }
             }
+        }
+        if let Some(seal) = seal {
+            if let Some(shutdown) = shutdown {
+                shutdown(&self.scope).map_err(|e| format!("stop_guard_termination_failed: {e}"))?;
+            }
+            seal.disarm()?;
         }
         transition::finish(&self.scope, &record)?;
         Ok(())
@@ -366,6 +485,48 @@ mod tests {
             system_dns: Some(Ipv4Addr::new(10, 0, 0, 1)),
             ipv6: None,
         }
+    }
+
+    #[test]
+    fn early_cleanup_is_limited_to_its_own_pending_stage_and_scope() {
+        let p = plan();
+        let scope = transition::scope(&p.target.id).unwrap();
+        let mut record = Record {
+            generation: 1,
+            pending: Some(Intent {
+                kind: Kind::Start,
+                stage: Stage::EarlyOnly,
+                old: None,
+                new: Some(p.clone()),
+            }),
+            active_boot: None,
+        };
+        assert_eq!(early_owner(&scope, &record, false).unwrap(), Some(&p));
+        assert!(early_owner("other", &record, false).is_err());
+        assert!(early_owner(&scope, &record, true).is_err());
+        record.pending.as_mut().unwrap().stage = Stage::StartingNew;
+        assert!(early_owner(&scope, &record, false).unwrap().is_none());
+        assert!(early_owner(&scope, &record, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_start_requires_both_guard_removal_and_proof_of_cleanup() {
+        let p = plan();
+        let scope = transition::scope(&p.target.id).unwrap();
+        let unexpected = |_: &Plan| -> Result<(), String> { panic!("unexpected guest call") };
+        assert_eq!(
+            retire_prepared("other", &p, unexpected, unexpected).unwrap_err(),
+            "operation_owner_mismatch"
+        );
+        assert_eq!(
+            retire_prepared(&scope, &p, |_| Err("guard".into()), unexpected).unwrap_err(),
+            "guard"
+        );
+        assert_eq!(
+            retire_prepared(&scope, &p, |_| Ok(()), |_| Err("lease".into())).unwrap_err(),
+            "lease"
+        );
+        retire_prepared(&scope, &p, |_| Ok(()), |_| Ok(())).unwrap();
     }
 
     #[test]

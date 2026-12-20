@@ -1657,7 +1657,7 @@ impl Desktop {
         self.fields.environment_timezone.set_value("", window, cx);
         self.send(
             Kind::EnvironmentView,
-            json!({"command":"environment_view","name":name}),
+            json!({"command":"environment_view","name":name,"wake":true}),
             cx,
         );
     }
@@ -1788,14 +1788,25 @@ impl Desktop {
         self.load_environment_fields(window, cx);
     }
 
-    /// 读当前环境详情对应环境里装的图形应用。静默读取，同一时间只读一次。
+    /// 用户主动打开应用窗口或点击重新读取时可以启动发行版。
     pub(crate) fn refresh_environment_apps(&mut self, cx: &mut Context<Self>) {
+        self.request_environment_apps(true, cx);
+    }
+
+    pub(super) fn refresh_open_launcher(&mut self, cx: &mut Context<Self>) {
+        if super::launcher::is_open() {
+            self.request_environment_apps(false, cx);
+        }
+    }
+
+    fn request_environment_apps(&mut self, wake: bool, cx: &mut Context<Self>) {
         if self.environment_apps_loading {
             return;
         }
         let Some(name) = self
             .environment_detail
             .as_ref()
+            .filter(|detail| wake || detail["deferred"] != true)
             .and_then(|detail| detail["name"].as_str())
             .map(str::to_owned)
         else {
@@ -1804,7 +1815,7 @@ impl Desktop {
         self.environment_apps_requested = Some(name.clone());
         self.send(
             Kind::EnvironmentApps,
-            json!({"command":"environment_apps","name":name}),
+            json!({"command":"environment_apps","name":name,"wake":wake}),
             cx,
         );
     }

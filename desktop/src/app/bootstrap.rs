@@ -516,6 +516,24 @@ impl Desktop {
                     .as_str()
                     .map(|target| self.environment_display_name(target));
             }
+            // 加载应用图标会访问 WSL 的共享路径。关闭环境前丢弃图标和在途列表。
+            if kind == Kind::Stop
+                && let Some(target) = self.operation_target.as_deref()
+            {
+                if self
+                    .environment_detail
+                    .as_ref()
+                    .is_some_and(|d| names_target(d, target))
+                {
+                    self.environment_apps = None;
+                    self.environment_apps_requested = None;
+                    self.detail_requests.cancel();
+                }
+                if self.island_apps_for.as_deref() == Some(target) {
+                    self.island_apps = None;
+                    self.island_apps_requested = None;
+                }
+            }
             self.confirmation = None;
             self.confirmation_pending = false;
         } else if kind == Kind::EnvironmentView {
@@ -1634,6 +1652,7 @@ impl Desktop {
             },
             Kind::Preflight => {
                 let passed = value["passed"] == true;
+                let deferred = value["deferred"] == true && self.pending_prepare.is_some();
                 let port = self.pending_prepare.as_ref().map(|pending| pending.port);
                 let blockers = value["blockers"]
                     .as_array()
@@ -1646,7 +1665,7 @@ impl Desktop {
                     })
                     .unwrap_or_default();
                 self.preflight = Some(value);
-                if passed {
+                if passed || deferred {
                     self.kernel_prepare_offered = false;
                     self.error = false;
                     if let Some(pending) = self.pending_prepare.take() {
@@ -1657,7 +1676,12 @@ impl Desktop {
                         if self.generation_for(&pending.target) == Some(pending.generation)
                             && selection_matches
                         {
-                            self.notice = "预检通过，请确认后启动接管。".into();
+                            self.notice = if deferred {
+                                "确认后先启用出站保护，再检查环境并启动接管。"
+                            } else {
+                                "预检通过，请确认后启动接管。"
+                            }
+                            .into();
                             self.open_prepare_confirmation(pending, cx);
                         } else {
                             self.fail("启动前状态已变化，请重新启动接管。", cx);
@@ -1884,9 +1908,7 @@ impl Desktop {
                 self.notice = format!("{message}。");
                 self.error = false;
                 // 升级可能装上或去掉图形应用。
-                if super::launcher::is_open() {
-                    self.refresh_environment_apps(cx);
-                }
+                self.refresh_open_launcher(cx);
             }
             Kind::EnvironmentBackup => {
                 self.backup_result_path = value["backup"]["path"].as_str().map(str::to_owned);
@@ -2198,7 +2220,9 @@ impl Desktop {
     /// 这次结果不是当前环境的：丢掉，按当前环境再读一次。
     fn accept_environment_apps(&mut self, result: Result<Value, String>, cx: &mut Context<Self>) {
         self.environment_apps_loading = false;
-        let requested = self.environment_apps_requested.take();
+        let Some(requested) = self.environment_apps_requested.take() else {
+            return;
+        };
         let Some(current) = self
             .environment_detail
             .as_ref()
@@ -2207,11 +2231,8 @@ impl Desktop {
         else {
             return;
         };
-        if !requested
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&current))
-        {
-            self.refresh_environment_apps(cx);
+        if !requested.eq_ignore_ascii_case(&current) {
+            self.refresh_open_launcher(cx);
             return;
         }
         match result {
@@ -2229,11 +2250,13 @@ impl Desktop {
     /// 还在接管就按当前目标再读一次。
     fn accept_island_apps(&mut self, result: Result<Value, String>, cx: &mut Context<Self>) {
         self.island_apps_loading = false;
-        let requested = self.island_apps_requested.take();
+        let Some(requested) = self.island_apps_requested.take() else {
+            return;
+        };
         if self.island_apps_for.is_none() {
             return;
         }
-        if requested != self.island_apps_for {
+        if Some(&requested) != self.island_apps_for.as_ref() {
             self.request_island_apps(cx);
             return;
         }
@@ -2308,16 +2331,17 @@ impl Desktop {
             .and_then(|apps| apps["name"].as_str())
             .zip(value["name"].as_str())
             .is_some_and(|(listed, name)| listed.eq_ignore_ascii_case(name));
-        if !same_environment {
+        if !same_environment || value["deferred"] == true {
             self.environment_apps = None;
             self.environment_launch_result = None;
+        }
+        if value["deferred"] == true {
+            self.environment_apps_requested = None;
         }
         self.environment_apps_error = None;
         self.environment_detail = Some(value.clone());
         // 应用窗口开着时跟着详情换环境、刷新；没开着就不在发行版里多跑一次列表脚本。
-        if super::launcher::is_open() {
-            self.refresh_environment_apps(cx);
-        }
+        self.refresh_open_launcher(cx);
         if let Some(features) = value.get("features") {
             [
                 self.environment_zsh,

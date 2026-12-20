@@ -1,10 +1,11 @@
-//! Before a managed takeover installs any rule, the target's timezone is set to
+//! With the deny-only startup guard in place, the target's timezone is set to
 //! where the residential exit is, and only that distribution is restarted, so
 //! every process in it starts again with that timezone. A failed step refuses
 //! the takeover; the timezone is never restored when the takeover stops.
 
-use crate::host::{self, Distro};
+use crate::host;
 use crate::managed::Runtime;
+use crate::{kernel, plan::Plan};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
@@ -46,25 +47,40 @@ pub(crate) struct ExitInfo {
 /// into the target together with `[time] useWindowsTimezone=false` (otherwise
 /// WSL puts the Windows timezone back at the next start), then restarts only
 /// the target and waits for its boot to settle. Returns what the lookup found.
-pub(crate) fn sync_and_restart(runtime: &Runtime, target: &Distro) -> Result<ExitInfo, String> {
+pub(crate) fn sync_and_restart(
+    runtime: &Runtime,
+    owner: &Plan,
+) -> Result<(ExitInfo, Plan), String> {
     let exit = exit_info(runtime)?;
-    set_and_restart(target, &exit.timezone)?;
-    Ok(exit)
+    let reboot = set_and_restart(owner, &exit.timezone)?;
+    Ok((exit, reboot))
 }
 
-fn set_and_restart(target: &Distro, timezone: &str) -> Result<(), String> {
+fn set_and_restart(owner: &Plan, timezone: &str) -> Result<Plan, String> {
+    let target = &owner.target;
     host::guest_script_with_timeout(target, &apply_script(timezone)?, APPLY_DEADLINE)
         .map_err(|error| format!("timezone_apply_failed: {}", host::failure_tail(&error)))
         .and_then(|output| match output.trim() {
             "ok" => Ok(()),
             _ => Err("timezone_apply_failed: unexpected guest output".to_string()),
         })?;
+    if !host::distributions()?.contains(target) {
+        return Err("startup_target_registration_changed".into());
+    }
     host::wsl_command(
         &["--terminate".into(), target.name.clone()],
         None,
         TERMINATE_DEADLINE,
     )
     .map_err(|error| format!("target_restart_failed: {}", host::failure_tail(&error)))?;
+    // --system enters the selected cgroup before its workload PID 1.
+    // Block there too, even if the systemd unit is delayed or damaged.
+    let mut reboot = kernel::early::snapshot(
+        target,
+        std::num::NonZeroU16::new(owner.ingress.port()).ok_or("zero_ingress")?,
+    )?;
+    reboot.cookie = owner.cookie;
+    kernel::early::arm(&reboot)?;
     // Starting it again here, not in the next probe, keeps a slow boot out of
     // the takeover's own short guest deadlines.
     host::guest_script_with_timeout(target, BOOT_WAIT, BOOT_DEADLINE)
@@ -77,7 +93,7 @@ fn set_and_restart(target: &Distro, timezone: &str) -> Result<(), String> {
     if output.trim() != "ok" {
         return Err("timezone_verify_failed: unexpected guest output".into());
     }
-    Ok(())
+    Ok(reboot)
 }
 
 /// Waits for systemd to finish booting, if the target runs it. A degraded or

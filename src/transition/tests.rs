@@ -70,6 +70,27 @@ fn save_owner(dir: &TempDir, owner: &Plan) {
 }
 
 #[test]
+fn a_windows_reboot_preserves_the_persistent_managed_guard_owner() {
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let mut p = plan(1);
+    p.origins.clear();
+    p.system_dns = Some("10.0.0.1".parse().unwrap());
+    let pending = begin_at(&path, &load_at(&path).unwrap(), Kind::Start, None, Some(&p)).unwrap();
+    save_owner(&dir, &p);
+    let active = commit_start_at(&path, &pending, NonZeroU32::new(41)).unwrap();
+    assert_eq!(
+        expire_in(&dir.0, TARGET, &active, NonZeroU32::new(42), |_| Ok(true)).unwrap(),
+        None
+    );
+    assert_eq!(
+        crate::controller::journal::load_in(&dir.0, TARGET).unwrap(),
+        Some(p)
+    );
+    assert_eq!(load_at(&path).unwrap(), active);
+}
+
+#[test]
 fn a_later_windows_boot_retires_only_the_completed_takeover_and_allows_restart() {
     use crate::controller::journal::load_in;
     let dir = TempDir::new();

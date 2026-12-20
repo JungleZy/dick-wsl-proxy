@@ -581,6 +581,11 @@ fn command_log(command: &str, response: &Value) -> (&'static str, String, String
             "desktop_store".into(),
             "未分配的住宅代理已丢弃".into(),
         ),
+        "preflight" if response["deferred"] == true => (
+            "info",
+            "preflight".into(),
+            "将在出站保护生效后预检发行版。".into(),
+        ),
         "preflight" if response["passed"] == true => {
             ("info", "preflight".into(), "预检通过".into())
         }
@@ -864,15 +869,17 @@ const IN_DISTRIBUTION: [&str; 4] = [
 fn without_controller(cmd: &str, request: &mut Value) -> Result<Value, crate::command::Failure> {
     let bad = |m: String| crate::command::Failure::new("desktop_request_failed", m);
     match cmd {
-        "environment_view" => {
-            let req: EnvironmentKey = fields(request, "invalid_environment_fields")?;
-            environment::view(&req.name).map_err(bad)
-        }
-        // Neither needs an idle controller: starting apps inside the
-        // environment being taken over is the point.
-        "environment_apps" => {
-            let req: EnvironmentKey = fields(request, "invalid_environment_fields")?;
-            environment::apps::list(&req.name).map_err(bad)
+        "environment_view" | "environment_apps" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Inspection {
+                name: String,
+                #[serde(default)]
+                wake: bool,
+            }
+            let req: Inspection = fields(request, "invalid_environment_fields")?;
+            environment::desktop_inspection(&req.name, cmd == "environment_apps", req.wake)
+                .map_err(bad)
         }
         "environment_launch" => {
             let req: EnvironmentLaunch = fields(request, "invalid_environment_fields")?;
@@ -1015,6 +1022,8 @@ fn execute_request(request: Value, controller: &controller::Controller) -> (Valu
     if let Some(target) = stop_target
         && response["phase"] == "idle"
     {
+        // A managed stop has already terminated the workload behind its
+        // guard. Recheck after the system-only cleanup and cover idle stops.
         let outcome = shut_down_environment(&target);
         match &outcome {
             Ok(_) => response["terminated"] = true.into(),
@@ -1324,7 +1333,8 @@ pub fn handle(mut request: Value, controller: &controller::Controller) -> (Value
                 }
                 let req = serde_json::from_value::<crate::command::Command>(request)
                     .map_err(|_| bad("invalid_request_fields".into()))?;
-                let (_, mut value) = crate::command::dispatch_result(req, controller)?;
+                let (_, mut value) =
+                    crate::command::dispatch_result(req, controller, Some(shut_down_environment))?;
                 // A reopened window learns that an environment operation is running.
                 if cmd == "status"
                     && let Some(job) = environment_job().as_ref()

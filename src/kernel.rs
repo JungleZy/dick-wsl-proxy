@@ -4,6 +4,53 @@ use std::fmt::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 const SCRIPT: &str = include_str!("guest/kernel.py");
+pub(crate) mod early;
+
+/// The boot guard is intentionally separate from the query bridge's
+/// read-only protocol and from grants for a specific post-restart Plan.
+fn startup(p: &Plan, action: &str) -> Result<(), String> {
+    validate(p)?;
+    if p.system_dns.is_none() || !matches!(action, "arm" | "verify" | "disarm") {
+        return Err("invalid_startup_request".into());
+    }
+    let encoded = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+    let mut hex = String::with_capacity(encoded.len() * 2);
+    for byte in encoded {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    let module = include_str!("guest/startup.py");
+    // Run each embedded module in its own namespace: kernel.main() expects
+    // a normal one-shot request and must not be used to issue an install.
+    let program = format!(
+        "exec /usr/bin/python3 -I - <<'WPL_EARLY_PY'\n\
+         import json\n\
+         k = {{'__name__': 'guard_kernel'}}\n\
+         exec(compile({}, '<kernel>', 'exec'), k)\n\
+         {module}\n\
+         {action}(k, json.loads(bytes.fromhex('{hex}')))\n\
+         print('ok')\nWPL_EARLY_PY\n",
+        serde_json::to_string(SCRIPT).unwrap(),
+    );
+    let output = crate::host::guest_script(&p.target, &program)
+        .map_err(|e| format!("startup_{action}: {}", crate::host::failure_tail(&e)))?;
+    if output.trim() != "ok" {
+        return Err("startup_guard_reply_invalid".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn arm_startup(p: &Plan) -> Result<(), String> {
+    startup(p, "arm")
+}
+
+pub(crate) fn verify_startup(p: &Plan) -> Result<(), String> {
+    startup(p, "verify")
+}
+
+pub(crate) fn disarm_startup(p: &Plan) -> Result<(), String> {
+    startup(p, "disarm")?;
+    early::disarm(p)
+}
 
 /// One-shot window issued by the very guest that enforces its expiry. Never journal or renew it.
 pub struct GrantWindow {

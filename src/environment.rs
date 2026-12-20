@@ -1064,6 +1064,48 @@ fn install_online_distribution(
     Ok(())
 }
 
+/// Page selection, recovery navigation and automatic app refreshes run
+/// under the per-distribution command lock. Check here so an earlier
+/// request queued behind a stop cannot wake the target after teardown.
+pub(crate) fn desktop_inspection(key: &str, apps: bool, wake: bool) -> Result<Value, String> {
+    let distro = locate(key)?;
+    let scope = crate::transition::scope(&distro.id)?;
+    let pending = crate::transition::load(&scope)?.pending.is_some();
+    let running = !pending
+        && !wake
+        && host::running_distributions()
+            .is_ok_and(|names| names.iter().any(|n| n.eq_ignore_ascii_case(&distro.name)));
+    inspect_if_available(&distro, apps, wake, pending, running, || {
+        if apps {
+            apps::list(&distro.id)
+        } else {
+            Ok(distro_view(&distro, feature_view(&distro)?))
+        }
+    })
+}
+
+fn inspect_if_available(
+    distro: &Distro,
+    apps: bool,
+    wake: bool,
+    pending: bool,
+    running: bool,
+    inspect: impl FnOnce() -> Result<Value, String>,
+) -> Result<Value, String> {
+    if pending && wake {
+        return Err("operation_pending".into());
+    }
+    if pending || (!wake && !running) {
+        let mut metadata = serde_json::to_value(distro).map_err(|e| e.to_string())?;
+        metadata["deferred"] = true.into();
+        if apps {
+            metadata["apps"] = json!([]);
+        }
+        return Ok(metadata);
+    }
+    inspect()
+}
+
 pub(crate) fn view(key: &str) -> Result<Value, String> {
     let distro = locate(key)?;
     let features = feature_view(&distro)?;
@@ -1288,6 +1330,38 @@ mod tests {
     };
     use crate::host::Distro;
     use std::path::Path;
+
+    #[test]
+    fn cold_views_and_queued_app_refreshes_never_enter_the_guest() {
+        let distro = Distro {
+            id: "{11111111-1111-1111-1111-111111111111}".into(),
+            name: "Fixture".into(),
+            base_path: r"D:\WSL\Fixture".into(),
+            version: 2,
+        };
+        for apps in [true, false] {
+            let blocked = |wake, pending, running| {
+                super::inspect_if_available(&distro, apps, wake, pending, running, || {
+                    panic!("cold or pending distribution was entered")
+                })
+            };
+            for metadata in [blocked(false, false, false), blocked(false, true, true)] {
+                let metadata = metadata.unwrap();
+                assert_eq!(metadata["name"], distro.name);
+                assert_eq!(metadata["deferred"], true);
+                assert!(metadata.get("features").is_none());
+                assert_eq!(metadata["apps"].is_array(), apps);
+            }
+            assert!(blocked(true, true, false).is_err());
+            for (wake, running) in [(true, false), (false, true)] {
+                let result =
+                    super::inspect_if_available(&distro, apps, wake, false, running, || {
+                        Ok(serde_json::json!("inspected"))
+                    });
+                assert_eq!(result.unwrap(), "inspected");
+            }
+        }
+    }
 
     #[test]
     fn rollback_only_claims_a_new_registration_stored_at_this_destination() {
