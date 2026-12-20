@@ -300,6 +300,27 @@ impl UdpTarget {
 }
 
 impl UdpChain {
+    #[cfg(test)]
+    pub(crate) fn for_test(socket: UdpSocket, target: SocketAddr, control: TcpStream) -> Self {
+        Self {
+            socket,
+            residential_relay: None,
+            target: UdpTarget::Address(target),
+            _held: None,
+            _first_control: None,
+            _residential_control: control,
+        }
+    }
+
+    /// The address encoded in the proxy envelope. Name targets keep their
+    /// fake-IP lease pinned for the lifetime of the association.
+    pub(crate) fn target_address(&self) -> Option<SocketAddr> {
+        match &self.target {
+            UdpTarget::Address(address) => Some(*address),
+            UdpTarget::Name { .. } => None,
+        }
+    }
+
     pub(crate) fn holding(mut self, held: Box<dyn std::any::Any + Send + Sync>) -> Self {
         self._held = Some(held);
         self

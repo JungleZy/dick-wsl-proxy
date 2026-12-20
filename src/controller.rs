@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 pub(crate) mod journal;
 pub(crate) mod lifecycle;
+#[cfg(windows)]
+mod network_watch;
 mod sessions;
 pub use sessions::Controller;
 pub(crate) use sessions::{SessionHandle, Sessions};
@@ -48,6 +50,8 @@ struct Watch {
     last_error: Option<String>,
     /// The target's Docker bridge networks this takeover covers (decision 24).
     networks: Vec<String>,
+    #[cfg(windows)]
+    links: Option<network_watch::NetworkWatch>,
     /// Why they could not be read or synced in the last round, if so.
     network_error: Option<String>,
     /// After a loss, the drop-only rules (decision 33): where they stand as
@@ -326,6 +330,26 @@ enum Finding {
 }
 
 impl Watch {
+    fn ensure_links(&mut self, plan: &Plan) {
+        #[cfg(windows)]
+        if plan.system_dns.is_some()
+            && !self
+                .links
+                .as_mut()
+                .is_some_and(network_watch::NetworkWatch::running)
+        {
+            self.stop_links();
+            self.links = network_watch::NetworkWatch::start(plan, &self.networks);
+        }
+        #[cfg(not(windows))]
+        let _ = plan;
+    }
+
+    fn stop_links(&mut self) {
+        #[cfg(windows)]
+        self.links.take();
+    }
+
     /// A confirmed loss is a completed observation. Do not carry an earlier
     /// transient failure into every later round that maintains the block.
     fn record_attempt(&mut self, finding: &Finding) {
@@ -644,7 +668,15 @@ impl Session {
                     }
                 }
                 match observed {
-                    Observed::Protected | Observed::Unverified(_) => None,
+                    Observed::Protected => {
+                        // Retry a failed notifier only after a fresh, healthy
+                        // guest inspection. Never wake a stopped distribution.
+                        if self.watch.lost.is_none() {
+                            self.watch.ensure_links(&round.plan);
+                        }
+                        None
+                    }
+                    Observed::Unverified(_) => None,
                     // Already lost, its rules still standing: only another
                     // loss that requires a fail-closed block changes anything.
                     Observed::Lost(reason) if self.watch.lost.is_some() && !blockable(&reason) => {
@@ -667,7 +699,19 @@ impl Session {
     /// Keeps the round's view of the target's Docker networks and says what
     /// is worth a log line: each change, and a read failure when it first
     /// appears or changes, not again every round.
-    fn record_networks(&mut self, update: NetworkUpdate) -> Option<(&'static str, String)> {
+    fn record_networks(&mut self, mut update: NetworkUpdate) -> Option<(&'static str, String)> {
+        // The guest may already have committed the change between rounds.
+        // Include those deltas even when the host had nothing left to sync.
+        for (current, previous, delta) in [
+            (&update.current, &self.watch.networks, &mut update.added),
+            (&self.watch.networks, &update.current, &mut update.removed),
+        ] {
+            for name in current {
+                if !previous.contains(name) && !delta.contains(name) {
+                    delta.push(name.clone());
+                }
+            }
+        }
         self.watch.networks = update.current;
         let note = if let Some(error) = &update.error {
             (self.watch.network_error.as_ref() != Some(error)).then(|| {
@@ -698,6 +742,7 @@ impl Session {
     }
 
     fn lose(&mut self, reason: String) -> Option<String> {
+        self.watch.stop_links();
         self.watch.lost = Some(reason.clone());
         Some(reason)
     }
@@ -945,6 +990,7 @@ impl Session {
                 }
             }
         }
+        self.watch.ensure_links(&p);
         self.runtime = runtime;
         self.live = Some((p, sockets));
         Ok(())
@@ -971,6 +1017,7 @@ impl Session {
         // Revoke even an armed install that has not committed a rule yet. A stale
         // identity is never permission to mutate; retire it only on a separate
         // read-only proof that the old generation is already completely absent.
+        self.watch.stop_links();
         let unproven = match kernel::remove(&p) {
             Ok(unproven) => unproven,
             Err(error) => match kernel::inspect(&p) {
@@ -1044,6 +1091,13 @@ mod tests {
             error: error.map(str::to_owned),
         };
         let mut controller = Session::new("01234567-89ab-cdef-0123-456789abcdef");
+        assert_eq!(
+            controller.record_networks(update(&[], &[], None)),
+            Some((
+                "info",
+                "目标的 Docker 网络有变化：已纳入 br-0123456789ab。".into()
+            ))
+        );
         assert_eq!(controller.record_networks(update(&[], &[], None)), None);
         let (level, message) = controller
             .record_networks(update(&["br-0123456789ab"], &["docker0"], None))

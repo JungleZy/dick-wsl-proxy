@@ -281,6 +281,7 @@ impl Session {
                 return Err("journal_ownership_changed".into());
             }
             // An earlier forwarding failure is no reason to keep the ports.
+            self.watch.stop_links();
             let _ = ingress.stop();
         }
         lease::release(&plan)?;

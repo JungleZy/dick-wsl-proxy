@@ -8,13 +8,14 @@ import struct
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if os.name == "nt":
     from test_windows_compat import WindowsPosixOS, prepare_import
 
     prepare_import()
 import kernel
+import network_watch
 
 if os.name == "nt":
     WindowsPosixOS().install(kernel)
@@ -1808,6 +1809,84 @@ def with_networks(tables, p, networks, ipv6=False):
     return tables
 
 
+class NetworkWatchTests(unittest.TestCase):
+    def setUp(self):
+        self.request = dict(operation="sync_networks", plan=comprehensive_plan(), protocol=None, peer=None)
+        self.scan = Mock(return_value=WANTED)
+        self.sync = Mock(return_value={"synced": {"current": sorted(WANTED)}})
+        self.kernel = {"docker_networks": self.scan, "execute": self.sync, "Failure": kernel.Failure}
+        self.changes = network_watch.Changes(["docker0"])
+        self.links = {"docker0": 2, "br-acc14c99a879": 3}
+
+    def tick(self, stopped=False):
+        self.changes.observe(dict(self.links), time.monotonic())
+        self.changes.reconcile(self.kernel, self.request, lambda: stopped)
+
+    def test_link_precedes_docker_publication_and_veth_events_are_coalesced(self):
+        self.scan.side_effect = [kernel.Failure("not_ready"), {"docker0": WANTED["docker0"]}, WANTED]
+        for _ in range(2):
+            self.tick()
+            self.sync.assert_not_called()
+            self.assertIsNotNone(self.changes.due)
+        self.tick()
+        self.sync.assert_called_once()
+        self.assertEqual(self.sync.call_args.args, (self.request,))
+        self.assertFalse(self.sync.call_args.kwargs["revoked"]())
+        self.changes.observe(self.links, time.monotonic())
+        self.assertIsNone(self.changes.due)
+
+    def test_unknown_bridges_and_daemon_outages_cannot_grant_or_remove_access(self):
+        for inventory in (None, {"docker0": WANTED["docker0"]}):
+            self.changes = network_watch.Changes(["docker0"])
+            self.scan.return_value = inventory
+            for _ in range(len(self.changes.RETRY) + 1):
+                self.tick()
+            self.assertIsNone(self.changes.due)
+            self.sync.assert_not_called()
+
+    def test_replaced_link_and_removed_network_use_authoritative_sync(self):
+        self.tick()
+        self.links["docker0"] = 12
+        self.tick()
+        self.assertIsNotNone(self.changes.due)
+        self.assertEqual(self.sync.call_count, 1)
+        self.scan.return_value = dict(WANTED, docker0={"v4": ["172.19.0.0/16"], "v6": []})
+        self.tick()
+        self.assertIsNone(self.changes.due)
+        del self.links["docker0"]
+        del self.scan.return_value["docker0"]
+        self.sync.return_value = {"synced": {"current": list(self.links)}}
+        self.tick()
+        self.assertEqual(self.sync.call_count, 3)
+        self.assertEqual(self.changes.installed, self.links.keys())
+        self.assertIsNone(self.changes.due)
+
+    def test_eof_wins_over_a_pending_event_and_is_checked_after_discovery(self):
+        with patch.object(network_watch.select, "select", return_value=([0, 9], [], [])):
+            network_watch.listen(9, self.kernel, self.request, self.changes)
+        self.scan.assert_not_called()
+        self.tick(stopped=True)
+        self.sync.assert_not_called()
+
+    def test_sync_refusal_does_not_advance_cache(self):
+        self.sync.side_effect = kernel.Failure("boot_changed")
+        with self.assertRaisesRegex(kernel.Failure, "boot_changed"):
+            self.tick()
+        self.assertEqual(self.changes.installed, {"docker0"})
+        self.assertIsNone(self.changes.snapshot)
+
+    def test_revoke_while_waiting_for_guest_lock_prevents_the_first_write(self):
+        p = self.request["plan"]
+        with (patch.object(kernel, "guest_lock") as lock, patch.object(kernel, "guard"),
+              patch.object(kernel, "Conntrack"), patch.object(kernel, "docker_networks", return_value=WANTED),
+              patch.object(kernel, "firewall", side_effect=[snapshot(p), ipv6_snapshot(p)]),
+              patch.object(kernel, "refresh_killswitch") as guard, patch.object(kernel, "transaction") as commit):
+            with self.assertRaisesRegex(kernel.Failure, "network_watch_revoked"):
+                kernel.execute(self.request, revoked=lambda: lock.return_value.__enter__.called)
+            guard.assert_not_called()
+            commit.assert_not_called()
+
+
 class ContainerNetworkTests(unittest.TestCase):
     def test_docker_networks_are_asked_only_while_dockerd_runs(self):
         with patch.object(kernel, "dockerd_running", return_value=False), patch.object(kernel, "docker_request") as ask:
@@ -1971,7 +2050,7 @@ class ContainerNetworkTests(unittest.TestCase):
             result = kernel.execute(operation)
         return result, [(call.args[0], call.kwargs.get("ipv6", False), call.args[1]) for call in transact.call_args_list]
 
-    def test_sync_adds_new_networks_and_removes_gone_ones_in_a_safe_order(self):
+    def test_sync_replaces_networks_atomically_per_family(self):
         p = comprehensive_plan()
         old = {"docker0": WANTED["docker0"]}
         new = {"br-acc14c99a879": WANTED["br-acc14c99a879"]}
@@ -1979,21 +2058,31 @@ class ContainerNetworkTests(unittest.TestCase):
         tables6 = with_networks(ipv6_snapshot(p), p, old, ipv6=True)
         result, calls = self.sync(p, tables, tables6, new)
         self.assertEqual(result["synced"], {"current": ["br-acc14c99a879"], "added": ["br-acc14c99a879"], "removed": ["docker0"]})
-        # Removals: redirection (nat) before the drops; additions: drops first.
-        self.assertEqual([(table, ipv6, lines[0][0]) for table, ipv6, lines in calls], [("nat", False, "-D"), ("filter", False, "-D"), ("mangle", False, "-D"), ("mangle", True, "-D"), ("filter", False, "-I"), ("mangle", False, "-I"), ("mangle", True, "-I"), ("nat", False, "-I")])
+        self.assertEqual([(table, ipv6) for table, ipv6, _ in calls], [(None, False), (None, True)])
         removed = [line for _, _, lines in calls for line in lines if line[0] == "-D"]
         self.assertTrue(all("docker0" in line for line in removed))
-        for table, ipv6, lines in calls:
-            if lines[0][0] != "-I":
-                continue
+        for _, ipv6, lines in calls:
+            self.assertEqual((lines[0][0], lines[-1][0]), ("-D", "-I"))
             # Inserted at the top in reverse, so they end up in rule order.
-            final = [["-A", line[1], *line[3:]] for line in reversed(lines)]
+            final = [["-A", line[1], *line[3:]] for line in reversed(lines) if line[0] == "-I"]
             nat, filtered = kernel.network_rules(p, new, ipv6)
-            expected = nat if table == "nat" else kernel.split_guards(filtered)[table]
+            expected = nat + [rule for group in kernel.split_guards(filtered).values() for rule in group]
             self.assertEqual(final, expected)
         # Nothing to do when the rules already match.
         result, calls = self.sync(p, tables, tables6, old)
         self.assertEqual((result["synced"]["added"], result["synced"]["removed"], calls), ([], [], []))
+
+    def test_atomic_update_refuses_foreign_or_unverified_chains(self):
+        p = comprehensive_plan()
+        nat, _ = kernel.network_rules(p, WANTED)
+        with patch.object(kernel, "run") as run:
+            for table, rule in (("filter", nat[0]), ("nat", ["-A", "OUTPUT", "-j", "ACCEPT"])):
+                with self.assertRaisesRegex(kernel.Failure, "invalid_network_transaction"):
+                    kernel.commit_network_changes(p, False, [], [(table, rule)])
+            with patch.object(kernel, "private_state", return_value=({nat[0][1]: []}, {}, False)):
+                with self.assertRaisesRegex(kernel.Failure, "network_sync_without_complete_rules"):
+                    kernel.private_commit(p, None, [["-I", nat[0][1], "1", *nat[0][2:]]], False, False)
+            run.assert_not_called()
 
     def installed(self, p, networks):
         """The tables `install_rules` leaves behind, applied as iptables

@@ -474,6 +474,117 @@ fn metadata_plan() -> Plan {
     }
 }
 
+/// The fourth packet changes destination. The fifth returns to the original
+/// address after that association has been invalidated. Neither may be sent.
+pub(super) fn queued_udp_fixture<K: Ord + Copy + Send + 'static>(
+    shared: &Arc<Shared>,
+    peer: K,
+    origin: SocketAddr,
+) -> (ChainSetups<K, UdpChain>, UdpSocket) {
+    let mut changed = origin;
+    changed.set_port(origin.port() + 1);
+    *lock(&shared.bridge) = Some(MetadataLanes::udp_fixture(move |keys| {
+        assert_eq!(keys.len(), 5);
+        Ok(crate::query_bridge::BatchOrigins {
+            origins: [origin, origin, origin, changed, origin].map(Some).to_vec(),
+            kernel_read_us: 0,
+            decode_lookup_us: 0,
+        })
+    }));
+    let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.connect(relay.local_addr().unwrap()).unwrap();
+    let chain = UdpChain::for_test(socket, origin, tcp_pair().0);
+    let mut setups = ChainSetups::new();
+    setups
+        .start(peer, origin, &[0], shared.flows.begin("udp"), move || {
+            Ok(chain)
+        })
+        .map_err(|(_, error)| error)
+        .unwrap();
+    for i in 1..5 {
+        assert_eq!(
+            setups.hold(peer, origin, &[i], Instant::now()),
+            Hold::Queued
+        );
+    }
+    (setups, relay)
+}
+
+pub(super) fn check_udp_fixture(shared: &Shared, relay: UdpSocket, header_size: usize) {
+    let counters = lock(&shared.counters);
+    assert_eq!(counters.metadata_queries, 5);
+    assert_eq!(counters.udp_failures, 2);
+    drop(counters);
+    relay
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut packet = [0; 64];
+    for i in 0..3 {
+        let size = relay.recv(&mut packet).unwrap();
+        assert_eq!(&packet[header_size..size], &[i]);
+    }
+    relay.set_nonblocking(true).unwrap();
+    assert_eq!(
+        relay.recv(&mut packet).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn ipv4_handshake_fifo_rechecks_each_datagram_and_cannot_retarget_after_reuse() {
+    let mut plan = metadata_plan();
+    plan.system_dns = Some("10.0.0.53".parse().unwrap());
+    let peer = SocketAddrV4::new(plan.guest, 49152);
+    let origin = "203.0.113.7:3478".parse().unwrap();
+    let shared = Arc::new(Shared::new());
+    let (setups, relay) = queued_udp_fixture(&shared, peer, origin);
+    let ingress = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    ingress.set_nonblocking(true).unwrap();
+    let runtime = crate::managed::Runtime::for_test(false);
+    let worker_shared = shared.clone();
+    let worker = thread::spawn(move || {
+        relay_udp(
+            Arc::new(plan),
+            ingress,
+            worker_shared,
+            Some(runtime),
+            setups,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while lock(&shared.counters).udp_failures < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    shared.request_stop();
+    worker.join().unwrap().unwrap();
+    check_udp_fixture(&shared, relay, 10);
+}
+
+#[test]
+fn a_changed_dns_alias_cannot_reuse_an_existing_udp_chain() {
+    let origin = "198.18.0.2:443".parse().unwrap();
+    let target: SocketAddrV4 = "203.0.113.7:443".parse().unwrap();
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let chain = UdpChain::for_test(socket, target.into(), tcp_pair().0);
+    let flow = UdpFlow::from_chain(origin, chain, Shared::new().flows.begin("udp")).unwrap();
+    assert!(flow.matches_route(Route::Chain(target)));
+    assert!(!flow.matches_route(Route::Chain("203.0.113.8:443".parse().unwrap())));
+    assert!(!flow.matches_route(Route::Direct(target)));
+    assert!(!flow.matches_route(Route::ChainName));
+    assert!(!flow.matches_route(Route::Dns));
+}
+
+#[test]
+fn handshake_queue_rejects_the_same_origin_on_a_different_generation() {
+    assert!(verify_held_origin(Some(2), 7, Some((3, 7))).is_err());
+    assert!(verify_held_origin(Some(2), 7, None).is_err());
+    assert_eq!(verify_held_origin(None, 7, None), Ok(7));
+    let shared = Shared::new();
+    assert!(held_by_setup(Hold::Full, &shared));
+    assert_eq!(lock(&shared.counters).udp_chain_buffer_drops, 1);
+}
+
 #[test]
 fn ipv4_udp_and_dns_rechecks_continue_while_tcp_lookup_is_stalled() {
     use crate::query_bridge::{BatchOrigins, LookupBatch};

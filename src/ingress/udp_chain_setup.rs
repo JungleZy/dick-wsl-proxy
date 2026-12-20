@@ -2,10 +2,9 @@
 //! full setup deadline. Build them off the ingress thread so one slow hop cannot
 //! freeze TCP accepts, the other UDP mappings or DNS intake.
 //!
-//! A mapping's first datagram waits for its setup and is authorized against the
-//! kernel again before it is sent; later datagrams are dropped meanwhile (UDP
-//! senders retransmit). A failed setup refuses the same mapping for a short
-//! backoff instead of rebuilding the chain for every retransmission.
+//! Each mapping holds a bounded FIFO during setup. Every held datagram needs a
+//! fresh kernel authorization before send. A failed setup refuses the same
+//! mapping for a short backoff instead of rebuilding it for every retransmission.
 use super::Flow;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -15,6 +14,11 @@ use std::time::{Duration, Instant};
 
 /// Setups running at once; further new chained mappings are refused.
 pub(super) const MAX_SETUPS: usize = 16;
+// Drain each FIFO intact before new arrivals for its peer. Reserve at least half
+// the next batch for other traffic, including DNS. Running and ready setups
+// share one cap, so each family holds at most 2 MiB of datagram payloads.
+const MAX_HELD_PACKETS: usize = super::UDP_BATCH / 2;
+const MAX_HELD_BYTES: usize = 128 * 1024;
 /// How long a mapping whose setup failed is refused before the next attempt.
 pub(super) const FAILURE_BACKOFF: Duration = Duration::from_secs(3);
 
@@ -23,8 +27,8 @@ pub(super) const FAILURE_BACKOFF: Duration = Duration::from_secs(3);
 pub(super) enum Hold {
     /// No setup is running or recently failed for this mapping.
     No,
-    /// Its setup is running; the first datagram is already held.
-    Pending,
+    Queued,
+    Full,
     /// Its setup failed moments ago.
     BackedOff,
 }
@@ -50,12 +54,12 @@ impl Refused {
     }
 }
 
-/// A finished setup and the mapping's held first datagram.
+/// A finished setup and its FIFO in receive order.
 pub(super) struct Ready<K, T> {
     pub(super) peer: K,
     pub(super) origin: SocketAddr,
     pub(super) stats: Flow,
-    pub(super) datagram: Vec<u8>,
+    pub(super) datagrams: Vec<Vec<u8>>,
     pub(super) result: Result<T, String>,
 }
 
@@ -63,7 +67,7 @@ struct Pending {
     token: u64,
     origin: SocketAddr,
     stats: Flow,
-    datagram: Vec<u8>,
+    datagrams: Vec<Vec<u8>>,
     worker: JoinHandle<()>,
 }
 
@@ -71,6 +75,9 @@ type Message<K, T> = (u64, K, Result<T, String>);
 
 pub(super) struct ChainSetups<K, T> {
     pending: BTreeMap<K, Pending>,
+    // A source port can be reused while its old handshake is still in flight.
+    // Retire that worker off the receive path and keep counting it against the cap.
+    retiring: Vec<JoinHandle<()>>,
     backoff: BTreeMap<K, (SocketAddr, Instant)>,
     ready: VecDeque<Ready<K, T>>,
     sender: Sender<Message<K, T>>,
@@ -83,6 +90,7 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
         let (sender, results) = mpsc::channel();
         Self {
             pending: BTreeMap::new(),
+            retiring: Vec::new(),
             backoff: BTreeMap::new(),
             ready: VecDeque::new(),
             sender,
@@ -93,7 +101,10 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
 
     /// Failed setups also need a turn to retire their backoff records.
     pub(super) fn idle(&self) -> bool {
-        self.pending.is_empty() && self.ready.is_empty() && self.backoff.is_empty()
+        self.pending.is_empty()
+            && self.retiring.is_empty()
+            && self.ready.is_empty()
+            && self.backoff.is_empty()
     }
 
     /// Incoming datagrams wake WSAPoll. Only a setup completion arrives on a
@@ -107,13 +118,39 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
     }
 
     /// Checked before a datagram opens a connection record for `peer`.
-    pub(super) fn hold(&mut self, peer: K, origin: SocketAddr, now: Instant) -> Hold {
-        if self
+    pub(super) fn hold(
+        &mut self,
+        peer: K,
+        origin: SocketAddr,
+        datagram: &[u8],
+        now: Instant,
+    ) -> Hold {
+        let active = self
             .pending
-            .get(&peer)
-            .is_some_and(|pending| pending.origin == origin)
-        {
-            return Hold::Pending;
+            .get_mut(&peer)
+            .map(|p| (p.origin, &mut p.datagrams))
+            .or_else(|| {
+                self.ready
+                    .iter_mut()
+                    .find(|item| item.peer == peer)
+                    .map(|r| (r.origin, &mut r.datagrams))
+            });
+        if let Some((expected, packets)) = active {
+            if expected == origin {
+                // A failed completion waiting behind another FIFO has already
+                // discarded its packets and must never acquire another one.
+                if packets.is_empty() {
+                    return Hold::BackedOff;
+                }
+                if packets.len() >= MAX_HELD_PACKETS
+                    || datagram.len() > MAX_HELD_BYTES - packets.iter().map(Vec::len).sum::<usize>()
+                {
+                    return Hold::Full;
+                }
+                packets.push(datagram.to_vec());
+                return Hold::Queued;
+            }
+            self.invalidate(peer);
         }
         match self.backoff.get(&peer) {
             Some((failed, until)) if *failed == origin && now < *until => Hold::BackedOff,
@@ -122,6 +159,19 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
                 Hold::No
             }
             None => Hold::No,
+        }
+    }
+
+    /// Once a mapping disappears or changes, even a later observation of the
+    /// old address cannot revive the buffered payloads.
+    pub(super) fn invalidate(&mut self, peer: K) {
+        if let Some(pending) = self.pending.remove(&peer) {
+            pending.stats.failed();
+            self.retiring.push(pending.worker);
+        }
+        if let Some(index) = self.ready.iter().position(|item| item.peer == peer) {
+            let ready = self.ready.remove(index).unwrap();
+            ready.stats.failed();
         }
     }
 
@@ -135,10 +185,12 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
         stats: Flow,
         connect: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Result<(), (Flow, Refused)> {
-        if self.pending.contains_key(&peer) {
+        if self.pending.contains_key(&peer) || self.ready.iter().any(|item| item.peer == peer) {
             return Err((stats, Refused::Busy));
         }
-        if self.pending.len() >= MAX_SETUPS {
+        if self.pending.len() + self.ready.len() + self.retiring.len() >= MAX_SETUPS
+            || datagram.len() > MAX_HELD_BYTES
+        {
             return Err((stats, Refused::Full));
         }
         let token = self.next_token;
@@ -158,7 +210,7 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
                         token,
                         origin,
                         stats,
-                        datagram: datagram.to_vec(),
+                        datagrams: vec![datagram.to_vec()],
                         worker,
                     },
                 );
@@ -168,9 +220,12 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
         }
     }
 
-    /// Up to `limit` finished setups, oldest first. A failure starts the backoff.
-    pub(super) fn finished(&mut self, now: Instant, limit: usize) -> Vec<Ready<K, T>> {
+    /// Oldest completed setups first, bounded by datagrams rather than workers.
+    pub(super) fn finished(&mut self, now: Instant) -> Vec<Ready<K, T>> {
         self.backoff.retain(|_, (_, until)| now < *until);
+        for worker in self.retiring.extract_if(.., |worker| worker.is_finished()) {
+            let _ = worker.join();
+        }
         // A worker sends its result before it exits. Look at the exited ones
         // first, then drain: an exited worker without a result has panicked.
         let exited: Vec<K> = self
@@ -193,7 +248,18 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
                 self.complete(peer, Err("UDP chain setup worker panicked".into()), now);
             }
         }
-        let count = limit.min(self.ready.len());
+        let mut available = MAX_HELD_PACKETS;
+        let count = self
+            .ready
+            .iter()
+            .take_while(|item| {
+                if item.datagrams.len() > available {
+                    return false;
+                }
+                available -= item.datagrams.len();
+                true
+            })
+            .count();
         self.ready.drain(..count).collect()
     }
 
@@ -210,7 +276,11 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
             peer,
             origin: pending.origin,
             stats: pending.stats,
-            datagram: pending.datagram,
+            datagrams: if result.is_ok() {
+                pending.datagrams
+            } else {
+                Vec::new()
+            },
             result,
         });
     }
@@ -226,6 +296,9 @@ impl<K, T> Drop for ChainSetups<K, T> {
         }
         for ready in self.ready.drain(..) {
             ready.stats.stopped();
+        }
+        for worker in self.retiring.drain(..) {
+            let _ = worker.join();
         }
     }
 }
@@ -244,7 +317,7 @@ mod tests {
     fn wait_ready(setups: &mut ChainSetups<u16, u8>, now: Instant) -> Ready<u16, u8> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Some(ready) = setups.finished(now, 1).pop() {
+            if let Some(ready) = setups.finished(now).pop() {
                 return ready;
             }
             assert!(Instant::now() < deadline, "setup did not finish");
@@ -271,25 +344,133 @@ mod tests {
         assert!(setups.poll_timeout() < idle_wait);
         assert!(!setups.idle());
         let now = Instant::now();
-        assert_eq!(setups.hold(1, address(443), now), Hold::Pending);
-        assert_eq!(setups.hold(1, address(444), now), Hold::No);
-        assert_eq!(setups.hold(2, address(443), now), Hold::No);
+        assert_eq!(setups.hold(1, address(443), b"second", now), Hold::Queued);
+        assert_eq!(setups.hold(1, address(443), b"", now), Hold::Queued);
+        assert_eq!(setups.hold(1, address(443), b"last", now), Hold::Queued);
+        assert_eq!(setups.hold(2, address(443), b"other", now), Hold::No);
         let (stats_back, refused) = setups
             .start(1, address(444), b"x", stats.begin("udp"), || Ok(0))
             .unwrap_err();
         assert_eq!(refused, Refused::Busy);
         stats_back.failed();
-        assert!(setups.finished(now, 16).is_empty());
+        assert!(setups.finished(now).is_empty());
 
         release.send(()).unwrap();
         let ready = wait_ready(&mut setups, now);
         assert_eq!(setups.poll_timeout(), idle_wait);
         assert!(setups.idle());
         assert_eq!(ready.peer, 1);
-        assert_eq!(ready.datagram, b"first");
+        assert_eq!(
+            ready.datagrams,
+            [b"first".as_slice(), b"second", b"", b"last"]
+        );
         assert_eq!(ready.result, Ok(7));
-        assert_eq!(setups.hold(1, address(443), now), Hold::No);
+        assert_eq!(setups.hold(1, address(443), b"next", now), Hold::No);
         drop(ready);
+    }
+
+    #[test]
+    fn packet_and_byte_caps_drop_only_the_excess_and_keep_fifo_order() {
+        let stats = Arc::new(FlowStats::new());
+        let mut setups: ChainSetups<u16, u8> = ChainSetups::new();
+        let now = Instant::now();
+        for peer in 1..=2 {
+            setups
+                .start(peer, address(443), &[0], stats.begin("udp"), || Ok(1))
+                .map_err(|(_, error)| error)
+                .unwrap();
+        }
+        for i in 1..MAX_HELD_PACKETS {
+            assert_eq!(setups.hold(1, address(443), &[i as u8], now), Hold::Queued);
+        }
+        assert_eq!(setups.hold(1, address(443), b"", now), Hold::Full);
+        let large = vec![1; 65_000];
+        for _ in 0..2 {
+            assert_eq!(setups.hold(2, address(443), &large, now), Hold::Queued);
+        }
+        assert_eq!(setups.hold(2, address(443), &large, now), Hold::Full);
+        assert_eq!(setups.hold(2, address(443), b"tail", now), Hold::Queued);
+        let mut completed = [wait_ready(&mut setups, now), wait_ready(&mut setups, now)];
+        completed.sort_by_key(|item| item.peer);
+        assert_eq!(
+            completed[0].datagrams,
+            (0..MAX_HELD_PACKETS)
+                .map(|i| vec![i as u8])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            completed[1].datagrams,
+            [vec![0], large.clone(), large, b"tail".to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_deferred_completion_stays_bounded_and_keeps_new_packets_behind_the_first() {
+        let stats = Arc::new(FlowStats::new());
+        let mut setups: ChainSetups<u16, u8> = ChainSetups::new();
+        let now = Instant::now();
+        for peer in 1..=MAX_SETUPS as u16 {
+            setups.ready.push_back(Ready {
+                peer,
+                origin: address(443),
+                stats: stats.begin("udp"),
+                datagrams: vec![vec![1]; if peer == 1 { MAX_HELD_PACKETS } else { 1 }],
+                result: Ok(1),
+            });
+        }
+        let (_, refused) = setups
+            .start(99, address(443), b"x", stats.begin("udp"), || Ok(0))
+            .unwrap_err();
+        assert_eq!(refused, Refused::Full);
+        let first = setups.finished(now);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].peer, 1);
+        assert_eq!(setups.hold(2, address(443), &[2], now), Hold::Queued);
+        let next = setups.finished(now);
+        assert_eq!(next[0].peer, 2);
+        assert_eq!(next[0].datagrams, [vec![1], vec![2]]);
+        assert!(
+            next.iter().map(|item| item.datagrams.len()).sum::<usize>()
+                <= super::super::UDP_BATCH / 2
+        );
+        setups.invalidate(MAX_SETUPS as u16);
+        assert!(
+            !setups
+                .ready
+                .iter()
+                .any(|item| item.peer == MAX_SETUPS as u16)
+        );
+    }
+
+    #[test]
+    fn a_port_reuse_discards_the_old_fifo_without_waiting_for_its_worker() {
+        let stats = Arc::new(FlowStats::new());
+        let mut setups: ChainSetups<u16, u8> = ChainSetups::new();
+        let (release, gate) = mpsc::channel::<()>();
+        let now = Instant::now();
+        setups
+            .start(1, address(443), b"old", stats.begin("udp"), move || {
+                gate.recv_timeout(Duration::from_secs(4)).unwrap();
+                Ok(1)
+            })
+            .map_err(|(_, error)| error)
+            .unwrap();
+        assert_eq!(setups.hold(1, address(443), b"old2", now), Hold::Queued);
+        assert_eq!(setups.hold(1, address(444), b"new", now), Hold::No);
+        setups
+            .start(1, address(444), b"new", stats.begin("udp"), || Ok(2))
+            .map_err(|(_, error)| error)
+            .unwrap();
+        let ready = wait_ready(&mut setups, now);
+        assert_eq!(ready.datagrams, [b"new".as_slice()]);
+        assert_eq!(ready.result, Ok(2));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !setups.idle() {
+            assert!(setups.finished(now).is_empty());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -303,15 +484,17 @@ mod tests {
             .map_err(|(_, refused)| refused)
             .unwrap();
         let now = Instant::now();
+        assert_eq!(setups.hold(1, address(443), b"another", now), Hold::Queued);
         let ready = wait_ready(&mut setups, now);
         assert!(ready.result.is_err());
+        assert!(ready.datagrams.is_empty());
         ready.stats.failed();
         assert!(!setups.idle());
-        assert_eq!(setups.hold(1, address(443), now), Hold::BackedOff);
+        assert_eq!(setups.hold(1, address(443), b"q", now), Hold::BackedOff);
         // A different destination from the same socket is a different mapping.
-        assert_eq!(setups.hold(1, address(53), now), Hold::No);
+        assert_eq!(setups.hold(1, address(53), b"dns", now), Hold::No);
         assert_eq!(
-            setups.hold(1, address(443), now + FAILURE_BACKOFF),
+            setups.hold(1, address(443), b"q", now + FAILURE_BACKOFF),
             Hold::No
         );
     }

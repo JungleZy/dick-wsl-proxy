@@ -1009,6 +1009,21 @@ def network_changes(p, found, wanted, ipv6=False):
     return removals, additions
 
 
+def commit_network_changes(p, ipv6, removals, additions):
+    # The iptables table names are logical views of a single private nft
+    # table. Only existing, unambiguous per-instance chains can be combined.
+    # No intermediate state with just the redirect or just the gate is live.
+    owned = instance_chains(p, ipv6)
+    for table, rule in removals + additions:
+        require(rule[1] in owned and owned[rule[1]] == table and
+                network_rule_owner(p, rule, ipv6) is not None, "invalid_network_transaction")
+    lines = [["-D", *rule[1:]] for _, rule in removals]
+    # Inserting at position 1 in reverse keeps subnet exceptions ahead of drops.
+    lines.extend(["-I", rule[1], "1", *rule[2:]] for _, rule in reversed(additions))
+    if lines:
+        transaction(None, lines, ipv6=ipv6)
+
+
 def network_report(p, rules, ipv6_rules):
     """For the periodic check: the bridges with rules now, and whether they
     match the target's Docker networks, without changing anything."""
@@ -1608,7 +1623,12 @@ def private_commit(p, table, lines, test, ipv6):
     commits the result in one `nft -f` transaction; then writes or renews
     the netlink cgroup jumps the hooks need."""
     family, name = private_family(ipv6), private_name(p)
-    chains, bases, intact = private_state(p, ipv6, verify=False)
+    network_update = table is None
+    chains, bases, intact = private_state(p, ipv6, verify=network_update)
+    if network_update:
+        require(intact and all(line[0] in ("-I", "-D") and line[1] in chains
+                               and line[1] not in PRIVATE_VIRTUAL for line in lines),
+                "network_sync_without_complete_rules")
     before = {chain: list(rules) for chain, rules in chains.items()}
     touched = set()
     for line in lines:
@@ -1649,11 +1669,14 @@ def private_commit(p, table, lines, test, ipv6):
         for base in bases:
             if base not in wanted_bases:
                 script += [f"flush chain {family} {name} {base}", f"delete chain {family} {name} {base}"]
-        for chain, rules in chains.items():
+        # A network update cannot change a hook, cgroup jump or base chain.
+        # Keep unrelated chains and their counters in place.
+        changed = [chain for chain in chains if not network_update or chain in touched]
+        for chain in changed:
             script.append(f"add chain {family} {name} {chain}")
             script.append(f"flush chain {family} {name} {chain}")
-        for chain, rules in chains.items():
-            for rule in rules:
+        for chain in changed:
+            for rule in chains[chain]:
                 statement = nft_statement(p, rule, ipv6, chain in ("cg_filter", "cg_block", "cg_nat"))
                 script.append(f"add rule {family} {name} {chain} {statement} comment \"{encode_rule(p, rule, ipv6)}\"")
         for chain in before:
@@ -2693,7 +2716,7 @@ def resolve(p, entries, protocol, peer):
     return origin
 
 
-def execute(request):
+def execute(request, revoked=None):
     p = validate(request)
     global PLAN
     PLAN = p
@@ -2905,23 +2928,14 @@ def execute(request):
                     for name, families in installed_network_map(p, found, ipv6).items():
                         guard_networks.setdefault(name, {"v4": [], "v6": []})["v6" if ipv6 else "v4"] = families["v6" if ipv6 else "v4"]
                 guard_networks.update(wanted)
+                # A link notification may have queued behind another owner
+                # operation. Recheck the host pipe inside the lock before
+                # the first mutation, then finish the protected transaction.
+                require(revoked is None or not revoked(), "network_watch_revoked")
                 refresh_killswitch(p, guard_networks)
                 changes = [(False, *network_changes(p, rules, wanted)), (True, *network_changes(p, ipv6_rules, wanted, ipv6=True))]
-                # Redirection goes before the drops it relies on when removing,
-                # and after them when adding, as for the base rules.
-                for table in ("nat", "filter", "mangle"):
-                    for ipv6, removals, _ in changes:
-                        lines = [["-D", *rule[1:]] for kind, rule in removals if kind == table]
-                        if lines:
-                            transaction(table, lines, ipv6=ipv6)
-                for table in ("filter", "mangle", "nat"):
-                    for ipv6, _, additions in changes:
-                        rules_here = [rule for kind, rule in additions if kind == table]
-                        # Each -I ... 1 lands on top, so insert backwards to
-                        # keep the subnet RETURNs ahead of their jump or drop.
-                        lines = [["-I", rule[1], "1", *rule[2:]] for rule in reversed(rules_here)]
-                        if lines:
-                            transaction(table, lines, ipv6=ipv6)
+                for ipv6, removals, additions in changes:
+                    commit_network_changes(p, ipv6, removals, additions)
                 if guard_networks != wanted:
                     refresh_killswitch(p, wanted)
                 added, removed = set(), set()

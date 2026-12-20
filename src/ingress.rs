@@ -363,6 +363,7 @@ struct HealthCounters {
     udp_capacity_rejections: u64,
     udp_chain_setup_rejections: u64,
     udp_chain_backoff_drops: u64,
+    udp_chain_buffer_drops: u64,
     udp_quiet_reclaims: u64,
     udp_idle_expirations: u64,
     udp_idle_with_response_debt: u64,
@@ -1075,7 +1076,7 @@ fn run(
     run_halves(
         || shared.request_stop(),
         || accept_tcp(&plan, &listener, &shared, runtime.as_ref()),
-        move || relay_udp(relay.0, udp, relay.1, relay.2),
+        move || relay_udp(relay.0, udp, relay.1, relay.2, ChainSetups::new()),
     )
 }
 
@@ -1227,12 +1228,46 @@ fn wait_acceptable(_listener: &TcpListener, timeout: Duration) -> Result<(), Str
     Ok(())
 }
 
+/// A queued packet can only use the association built for it. In particular
+/// it cannot initiate another setup or become a DNS request after port reuse.
+fn verify_held_origin<A: Eq + Copy>(
+    generation: Option<u64>,
+    observed: A,
+    installed: Option<(u64, A)>,
+) -> Result<A, String> {
+    if let Some(expected) = generation
+        && installed != Some((expected, observed))
+    {
+        return Err("UDP mapping changed during chain setup".into());
+    }
+    Ok(observed)
+}
+
+fn held_by_setup(hold: Hold, shared: &Shared) -> bool {
+    match hold {
+        Hold::No => return false,
+        Hold::Queued => {}
+        Hold::Full => {
+            let mut counters = lock(&shared.counters);
+            counters.udp_chain_buffer_drops = counters.udp_chain_buffer_drops.saturating_add(1);
+            counters.last_error = Some("UDP chain setup datagram queue full".into());
+        }
+        Hold::BackedOff => {
+            let mut counters = lock(&shared.counters);
+            counters.udp_chain_backoff_drops = counters.udp_chain_backoff_drops.saturating_add(1);
+        }
+    }
+    true
+}
+
 /// Relays guest UDP: datagrams in, replies back, and system DNS queries.
 fn relay_udp(
     plan: Arc<Plan>,
     udp: UdpSocket,
     shared: Arc<Shared>,
     runtime: Option<Arc<crate::managed::Runtime>>,
+    // Dropped on every exit, including `?`: joins running setups.
+    mut chain_setups: ChainSetups<SocketAddrV4, UdpChain>,
 ) -> Result<(), String> {
     let mut dns_workers = TcpWorkers {
         shared: Arc::clone(&shared),
@@ -1243,29 +1278,29 @@ fn relay_udp(
     let mut queries = UdpQueries::default();
     let mut pending = Vec::with_capacity(UDP_BATCH);
     let mut keys = Vec::with_capacity(UDP_BATCH);
-    // Dropped on every exit, including `?`: joins running setups.
-    let mut chain_setups: ChainSetups<SocketAddrV4, UdpChain> = ChainSetups::new();
     while !shared.is_stopping() {
         let mut made_progress = false;
         dns_workers.reap()?;
         keys.clear();
-        // A finished setup installs its flow; its held datagram joins this batch
-        // so it gets a fresh kernel authorization before anything is sent.
-        let mut held = 0;
-        for ready in chain_setups.finished(Instant::now(), UDP_BATCH) {
+        // A whole FIFO precedes new arrivals. Each packet gets its own fresh
+        // kernel authorization and remains bound to the installed generation.
+        for ready in chain_setups.finished(Instant::now()) {
             made_progress = true;
-            if let Some((peer, size)) =
-                install_chain_v4(ready, &mut flows, &shared, pump.buffers.writable(held))
+            if let Some((peer, generation, datagrams)) =
+                install_chain_v4(ready, &mut flows, &shared)
             {
-                pending.push((held, size, peer));
-                keys.push(Lookup {
-                    protocol: "udp",
-                    peer: SocketAddr::V4(peer),
-                });
-                held += 1;
+                for datagram in datagrams {
+                    let slot = pending.len();
+                    pump.buffers.writable(slot)[..datagram.len()].copy_from_slice(&datagram);
+                    pending.push((slot, datagram.len(), peer, Some(generation)));
+                    keys.push(Lookup {
+                        protocol: "udp",
+                        peer: SocketAddr::V4(peer),
+                    });
+                }
             }
         }
-        for slot in held..UDP_BATCH {
+        for slot in pending.len()..UDP_BATCH {
             if shared.is_stopping() {
                 break;
             }
@@ -1290,22 +1325,29 @@ fn relay_udp(
                 Err(error) => return Err(format!("UDP ingress receive failed: {error}")),
             };
             made_progress = true;
-            pending.push((slot, size, peer));
+            pending.push((slot, size, peer, None));
             keys.push(Lookup {
                 protocol: "udp",
                 peer: SocketAddr::V4(peer),
             });
         }
         let mut observations = (!pending.is_empty()).then(|| queries.lookup(&plan, &keys, &shared));
-        for (slot, size, peer) in pending.drain(..) {
+        for (slot, size, peer, generation) in pending.drain(..) {
             let datagram = pump.buffers.payload(slot, size);
             let origin = match observations
                 .as_mut()
                 .expect("received UDP group")
                 .next(&plan, &shared)
-            {
+                .and_then(|origin| {
+                    verify_held_origin(
+                        generation,
+                        origin,
+                        flows.get(&peer).map(|flow| (flow.generation, flow.origin)),
+                    )
+                }) {
                 Ok(origin) => origin,
                 Err(error) => {
+                    chain_setups.invalidate(peer);
                     if let Some(flow) = flows.remove(&peer) {
                         flow.stats.stage("metadata");
                         flow.stats.failed();
@@ -1316,21 +1358,15 @@ fn relay_udp(
                     continue;
                 }
             };
-            // This mapping's two-hop setup is running (its first datagram is
-            // held) or failed moments ago: no new record per retransmission.
-            if !flows.contains_key(&peer) {
-                match chain_setups.hold(peer, SocketAddr::V4(origin), Instant::now()) {
-                    Hold::No => {}
-                    Hold::Pending => continue,
-                    Hold::BackedOff => {
-                        let mut counters = lock(&shared.counters);
-                        counters.udp_chain_backoff_drops =
-                            counters.udp_chain_backoff_drops.saturating_add(1);
-                        continue;
-                    }
-                }
+            if !flows.contains_key(&peer)
+                && held_by_setup(
+                    chain_setups.hold(peer, SocketAddr::V4(origin), datagram, Instant::now()),
+                    &shared,
+                )
+            {
+                continue;
             }
-            let mut new_stats = if flows.get(&peer).is_some_and(|flow| flow.origin == origin) {
+            let new_stats = if flows.get(&peer).is_some_and(|flow| flow.origin == origin) {
                 None
             } else {
                 flows.remove(&peer);
@@ -1340,81 +1376,82 @@ fn relay_udp(
             };
             let stats = new_stats.as_ref().unwrap_or_else(|| &flows[&peer].stats);
             stats.stage("policy");
-            let (target, chained) =
-                match select_route(&plan, runtime.as_deref(), "udp", origin, stats, &shared) {
-                    #[cfg(not(test))]
-                    Ok(Route::Direct(target)) => {
-                        let _ = target;
-                        shared.record_error("udp", "direct UDP route disabled".into());
-                        continue;
-                    }
-                    #[cfg(test)]
-                    Ok(Route::Direct(target)) => (Some(target), None),
-                    Ok(Route::Dns) => {
-                        stats.stage("dns");
-                        let runtime = runtime.as_ref().expect("DNS route requires M2 runtime");
-                        // Fake-ip and unexpired cached answers need no
-                        // upstream: give them here, ahead of the workers, so
-                        // a stalled upstream holding every worker cannot hold
-                        // them up too (decision 36).
-                        if let Some(answer) = runtime.dns.answer_now(datagram) {
-                            stats.tx(size);
-                            match udp.send_to(&answer, peer) {
-                                Ok(sent) if sent == answer.len() => stats.rx(sent),
-                                _ => {
-                                    stats.failed();
-                                    shared
-                                        .record_error("udp", "managed UDP DNS reply failed".into());
-                                }
-                            }
-                            continue;
-                        }
-                        // A query no worker can take gets SERVFAIL at once
-                        // rather than nothing (decision 36).
-                        let servfail = || {
-                            if let Some(reply) = runtime.dns.servfail(datagram) {
-                                let _ = udp.send_to(&reply, peer);
-                            }
-                        };
-                        if dns_workers.handles.len() >= MAX_DNS_UDP {
-                            servfail();
-                            stats.failed();
-                            let mut counters = lock(&shared.counters);
-                            counters.dns_udp_capacity_rejections =
-                                counters.dns_udp_capacity_rejections.saturating_add(1);
-                            counters.last_error = Some("UDP DNS worker capacity reached".into());
-                            continue;
-                        }
-                        // A worker that cannot start fails this query only.
-                        if let Err(error) = schedule_dns_udp(
-                            &plan,
-                            runtime,
-                            &udp,
-                            (origin, peer),
-                            datagram,
-                            new_stats.expect("DNS is never a retained direct UDP flow"),
-                            &mut dns_workers,
-                        ) {
-                            servfail();
-                            shared.record_error("udp", error);
-                        }
-                        continue;
-                    }
-                    Ok(Route::Chain(destination)) => (None, Some(SocketAddr::V4(destination))),
-                    Ok(Route::ChainName) => (None, Some(SocketAddr::V4(origin))),
-                    Err(error) => {
-                        flows.remove(&peer);
-                        shared.record_error("udp", error);
-                        continue;
-                    }
-                };
-            if flows
-                .get(&peer)
-                .is_some_and(|flow| flow.origin != origin || flow.target != target)
-                && let Some(previous) = flows.remove(&peer)
+            let selected = select_route(&plan, runtime.as_deref(), "udp", origin, stats, &shared);
+            if let Ok(route) = selected
+                && let Some(flow) = flows.get(&peer)
+                && !flow.matches_route(route)
             {
-                new_stats = Some(previous.stats);
+                flow.stats.failed();
+                flows.remove(&peer);
+                shared.record_error("udp", "UDP route changed before send".into());
+                continue;
             }
+            let (target, chained): (Option<SocketAddrV4>, Option<SocketAddr>) = match selected {
+                #[cfg(not(test))]
+                Ok(Route::Direct(target)) => {
+                    let _ = target;
+                    shared.record_error("udp", "direct UDP route disabled".into());
+                    continue;
+                }
+                #[cfg(test)]
+                Ok(Route::Direct(target)) => (Some(target), None),
+                Ok(Route::Dns) => {
+                    stats.stage("dns");
+                    let runtime = runtime.as_ref().expect("DNS route requires M2 runtime");
+                    // Fake-ip and unexpired cached answers need no
+                    // upstream: give them here, ahead of the workers, so
+                    // a stalled upstream holding every worker cannot hold
+                    // them up too (decision 36).
+                    if let Some(answer) = runtime.dns.answer_now(datagram) {
+                        stats.tx(size);
+                        match udp.send_to(&answer, peer) {
+                            Ok(sent) if sent == answer.len() => stats.rx(sent),
+                            _ => {
+                                stats.failed();
+                                shared.record_error("udp", "managed UDP DNS reply failed".into());
+                            }
+                        }
+                        continue;
+                    }
+                    // A query no worker can take gets SERVFAIL at once
+                    // rather than nothing (decision 36).
+                    let servfail = || {
+                        if let Some(reply) = runtime.dns.servfail(datagram) {
+                            let _ = udp.send_to(&reply, peer);
+                        }
+                    };
+                    if dns_workers.handles.len() >= MAX_DNS_UDP {
+                        servfail();
+                        stats.failed();
+                        let mut counters = lock(&shared.counters);
+                        counters.dns_udp_capacity_rejections =
+                            counters.dns_udp_capacity_rejections.saturating_add(1);
+                        counters.last_error = Some("UDP DNS worker capacity reached".into());
+                        continue;
+                    }
+                    // A worker that cannot start fails this query only.
+                    if let Err(error) = schedule_dns_udp(
+                        &plan,
+                        runtime,
+                        &udp,
+                        (origin, peer),
+                        datagram,
+                        new_stats.expect("DNS is never a retained direct UDP flow"),
+                        &mut dns_workers,
+                    ) {
+                        servfail();
+                        shared.record_error("udp", error);
+                    }
+                    continue;
+                }
+                Ok(Route::Chain(destination)) => (None, Some(SocketAddr::V4(destination))),
+                Ok(Route::ChainName) => (None, Some(SocketAddr::V4(origin))),
+                Err(error) => {
+                    flows.remove(&peer);
+                    shared.record_error("udp", error);
+                    continue;
+                }
+            };
             if !flows.contains_key(&peer)
                 && let Some(destination) = chained
             {
@@ -1845,6 +1882,20 @@ impl UdpTransport {
 }
 
 impl UdpFlow {
+    fn matches_route(&self, route: Route) -> bool {
+        match (&self.socket, route) {
+            #[cfg(test)]
+            (UdpTransport::Direct(_), Route::Direct(target)) => self.target == Some(target),
+            (UdpTransport::Chain(chain), Route::Chain(target)) => {
+                self.target.is_none() && chain.target_address() == Some(target.into())
+            }
+            (UdpTransport::Chain(chain), Route::ChainName) => {
+                self.target.is_none() && chain.target_address().is_none()
+            }
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     fn connect(origin: SocketAddrV4, target: SocketAddrV4, stats: Flow) -> io::Result<Self> {
         let result: io::Result<UdpSocket> = (|| {
@@ -1920,19 +1971,17 @@ fn start_chain_setup<K: Ord + Copy + Send + 'static>(
     }
 }
 
-/// Installs a finished IPv4 chain setup and copies its held datagram into
-/// `buffer`. The caller authorizes that datagram again before sending it.
+/// Installs a finished IPv4 setup. The caller reauthorizes each queued packet.
 fn install_chain_v4(
     ready: Ready<SocketAddrV4, UdpChain>,
     flows: &mut BTreeMap<SocketAddrV4, UdpFlow>,
     shared: &Shared,
-    buffer: &mut [u8],
-) -> Option<(SocketAddrV4, usize)> {
+) -> Option<(SocketAddrV4, u64, Vec<Vec<u8>>)> {
     let Ready {
         peer,
         origin,
         stats,
-        datagram,
+        datagrams,
         result,
     } = ready;
     if shared.is_stopping() {
@@ -1964,9 +2013,9 @@ fn install_chain_v4(
             return None;
         }
     };
+    let generation = flow.generation;
     flows.insert(peer, flow);
-    buffer[..datagram.len()].copy_from_slice(&datagram);
-    Some((peer, datagram.len()))
+    Some((peer, generation, datagrams))
 }
 
 fn next_udp_generation() -> u64 {

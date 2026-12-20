@@ -1,7 +1,7 @@
 //! IPv6 ingress worker. It shares both authenticated metadata lanes with the
 //! IPv4 worker and keeps the transport-specific state local to this module.
 
-use super::udp_chain_setup::{ChainSetups, Hold, Ready};
+use super::udp_chain_setup::{ChainSetups, Ready};
 use super::udp_pump::UdpBuffers;
 use super::{
     Flow, Plan, Shared, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpChain, UdpSocket, lock,
@@ -21,6 +21,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct UdpFlow {
+    generation: u64,
     peer: SocketAddrV6,
     origin: SocketAddrV6,
     socket: UdpTransport,
@@ -363,13 +364,17 @@ fn receive_udp(
 ) -> Result<bool, String> {
     let ipv6 = plan.ipv6.as_ref().ok_or("IPv6 ingress plan missing")?;
     let mut progressed = false;
-    // Held packets need the same fresh observation as new arrivals.
-    for ready in setups.finished(Instant::now(), super::UDP_BATCH) {
+    // Each queued packet needs a fresh observation for its installed flow.
+    let mut generations = [None; super::UDP_BATCH];
+    for ready in setups.finished(Instant::now()) {
         progressed = true;
-        if let Some((peer, datagram)) = install_chain(ready, flows, shared) {
-            batch.buffers.writable(batch.pending.len())[..datagram.len()]
-                .copy_from_slice(&datagram);
-            batch.pending.push((peer, datagram.len()));
+        if let Some((peer, generation, datagrams)) = install_chain(ready, flows, shared) {
+            for datagram in datagrams {
+                let slot = batch.pending.len();
+                generations[slot] = Some(generation);
+                batch.buffers.writable(slot)[..datagram.len()].copy_from_slice(&datagram);
+                batch.pending.push((peer, datagram.len()));
+            }
         }
     }
     for _ in batch.pending.len()..super::UDP_BATCH {
@@ -391,7 +396,13 @@ fn receive_udp(
     if !batch.pending.is_empty() {
         let mut observations = batch.lookup(plan, shared);
         for (slot, (peer, size)) in batch.pending.drain(..).enumerate() {
-            match observations.next_v6(plan, shared) {
+            match observations.next_v6(plan, shared).and_then(|origin| {
+                super::verify_held_origin(
+                    generations[slot],
+                    origin,
+                    flows.get(&peer).map(|flow| (flow.generation, flow.origin)),
+                )
+            }) {
                 Ok(origin) => handle_udp(
                     origin,
                     shared,
@@ -402,6 +413,7 @@ fn receive_udp(
                     batch.buffers.payload(slot, size),
                 ),
                 Err(error) => {
+                    setups.invalidate(peer);
                     if let Some(flow) = flows.remove(&peer) {
                         flow.stats.stage("metadata");
                         flow.stats.failed();
@@ -426,12 +438,17 @@ fn handle_udp(
     datagram: &[u8],
 ) {
     let Some(runtime) = policy else {
+        setups.invalidate(peer);
         shared.record_error("udp", "IPv6 UDP runtime missing".into());
         return;
     };
     let chained = match route_v6(runtime, "udp", origin) {
         Ok(chained) => chained,
         Err(error) => {
+            setups.invalidate(peer);
+            if let Some(flow) = flows.remove(&peer) {
+                flow.stats.failed();
+            }
             shared.record_error("udp", error);
             return;
         }
@@ -447,17 +464,11 @@ fn handle_udp(
         None
     };
     if flow.is_none() {
-        // This mapping's two-hop setup is running (its first datagram is held)
-        // or failed moments ago: no new record per retransmission.
-        match setups.hold(peer, SocketAddr::V6(origin), Instant::now()) {
-            Hold::No => {}
-            Hold::Pending => return,
-            Hold::BackedOff => {
-                let mut counters = lock(&shared.counters);
-                counters.udp_chain_backoff_drops =
-                    counters.udp_chain_backoff_drops.saturating_add(1);
-                return;
-            }
+        if super::held_by_setup(
+            setups.hold(peer, SocketAddr::V6(origin), datagram, Instant::now()),
+            shared,
+        ) {
+            return;
         }
         if flows.len() >= super::MAX_UDP {
             {
@@ -516,6 +527,7 @@ fn handle_udp(
             flows.insert(
                 peer,
                 UdpFlow {
+                    generation: super::next_udp_generation(),
                     peer,
                     origin,
                     socket,
@@ -543,17 +555,17 @@ fn handle_udp(
     }
 }
 
-/// Installs a finished IPv6 chain setup and returns its held datagram.
+/// Installs a finished IPv6 setup. The caller reauthorizes each queued packet.
 fn install_chain(
     ready: Ready<SocketAddrV6, UdpChain>,
     flows: &mut BTreeMap<SocketAddrV6, UdpFlow>,
     shared: &Shared,
-) -> Option<(SocketAddrV6, Vec<u8>)> {
+) -> Option<(SocketAddrV6, u64, Vec<Vec<u8>>)> {
     let Ready {
         peer,
         origin,
         stats,
-        datagram,
+        datagrams,
         result,
     } = ready;
     if shared.is_stopping() {
@@ -572,6 +584,11 @@ fn install_chain(
         stats.failed();
         return None;
     };
+    if chain.target_address() != Some(origin.into()) {
+        stats.failed();
+        shared.record_error("udp", "IPv6 UDP chain target changed during setup".into());
+        return None;
+    }
     // Another route took this guest socket while the chain was built.
     if flows.contains_key(&peer) {
         stats.failed();
@@ -591,9 +608,11 @@ fn install_chain(
         shared.record_error("udp", format!("configure IPv6 origin UDP socket: {error}"));
         return None;
     }
+    let generation = super::next_udp_generation();
     flows.insert(
         peer,
         UdpFlow {
+            generation,
             peer,
             origin,
             socket: UdpTransport::Chain(chain),
@@ -602,7 +621,7 @@ fn install_chain(
             touched: Instant::now(),
         },
     );
-    Some((peer, datagram))
+    Some((peer, generation, datagrams))
 }
 
 #[cfg(test)]
@@ -853,6 +872,7 @@ mod tests {
         let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         socket.connect(origin.local_addr().unwrap()).unwrap();
         UdpFlow {
+            generation: super::super::next_udp_generation(),
             peer,
             origin: v6(origin),
             socket: UdpTransport::Direct(socket),
@@ -860,6 +880,38 @@ mod tests {
             stats: shared.flows.begin("udp"),
             touched: Instant::now(),
         }
+    }
+
+    #[test]
+    fn ipv6_handshake_fifo_rechecks_each_datagram_and_cannot_retarget_after_reuse() {
+        let shared = Arc::new(Shared::new());
+        let plan = plan();
+        let peer = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 49152, 0, 0);
+        let origin = "[2001:db8::7]:3478".parse().unwrap();
+        let (mut setups, relay) = super::super::tests::queued_udp_fixture(&shared, peer, origin);
+        let mut batch = UdpBatch::new();
+        let ingress = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        ingress.set_nonblocking(true).unwrap();
+        let mut flows = BTreeMap::new();
+        let runtime = crate::managed::Runtime::for_test(false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !receive_udp(
+            &plan,
+            &mut batch,
+            &ingress,
+            &shared,
+            Some(&runtime),
+            &mut flows,
+            &mut setups,
+        )
+        .unwrap()
+        {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(flows.is_empty());
+        assert!(setups.idle());
+        super::super::tests::check_udp_fixture(&shared, relay, 22);
     }
 
     #[test]

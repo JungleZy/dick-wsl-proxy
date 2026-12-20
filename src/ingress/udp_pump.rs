@@ -1,6 +1,6 @@
 use super::{
-    BTreeMap, DestinationGroup, Ipv4Addr, Lookup, MAX_UDP, Plan, Route, Shared, SocketAddr,
-    SocketAddrV4, UDP_BATCH, UdpFlow, UdpSocket, record_udp_retirement, route,
+    BTreeMap, DestinationGroup, Ipv4Addr, Lookup, MAX_UDP, Plan, Shared, SocketAddr, SocketAddrV4,
+    UDP_BATCH, UdpFlow, UdpSocket, record_udp_retirement, route,
 };
 use std::{
     io,
@@ -154,9 +154,7 @@ impl UdpPump {
                 }
                 flow.stats.stage("policy");
                 match route(plan, runtime, "udp", original) {
-                    #[cfg(test)]
-                    Ok(Route::Direct(target)) if flow.target == Some(target) => Ok(()),
-                    Ok(Route::Chain(_) | Route::ChainName) if flow.target.is_none() => Ok(()),
+                    Ok(selected) if flow.matches_route(selected) => Ok(()),
                     _ => Err("UDP route expired before reply".into()),
                 }
             });
