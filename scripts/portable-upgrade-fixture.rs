@@ -1,0 +1,63 @@
+//! Local process double for test-portable-upgrade.py. No broker, WSL or network access.
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::process;
+
+const VERSION: &str = env!("FIXTURE_VERSION");
+
+fn record(action: &str) {
+    let mut log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(env::var_os("FIXTURE_LOG").unwrap())
+        .unwrap();
+    writeln!(log, "{action} {VERSION}").unwrap();
+}
+
+fn main() {
+    let exe = env::current_exe().unwrap();
+    let name = exe.file_name().unwrap().to_str().unwrap();
+    let mut input = String::new();
+    match (name, env::args().nth(1).as_deref()) {
+        (_, Some("--exited-pid")) => println!("{}", process::id()),
+        ("wsl-proxy-desktop.exe", None) => record("desktop"),
+        ("wsl-proxyctl.exe", Some("--version")) => println!("wsl-proxyctl {VERSION}"),
+        ("wsl-proxyctl.exe", Some("status")) => {
+            println!(r#"{{"code":"controller_busy"}}"#);
+            process::exit(3);
+        }
+        ("wsl-proxyctl.exe", Some("rpc")) => {
+            io::stdin().read_line(&mut input).unwrap();
+            match input.trim() {
+                r#"{"command":"status"}"# => {
+                    record("status");
+                    if env::var_os("FIXTURE_BUSY").is_some() {
+                        println!(
+                            r#"{{"sessions":[{{"phase":"forwarding_managed","active_target":"fixture","config_generation":1,"operation_generation":1}}]}}"#
+                        );
+                    } else {
+                        println!(r#"{{"sessions":[]}}"#);
+                    }
+                }
+                r#"{"command":"shutdown_daemon"}"# => {
+                    record("shutdown");
+                    println!(r#"{{"shutdown":true}}"#);
+                }
+                _ => panic!("unexpected RPC"),
+            }
+        }
+        ("wsl-proxyctl.exe", Some("maintenance")) => {
+            record("maintenance");
+            println!(
+                r#"{{"maintenance":true,"protocol":2,"phase":"idle","version":"{VERSION}","pid":{}}}"#,
+                process::id()
+            );
+            io::stdout().flush().unwrap();
+            io::stdin().read_line(&mut input).unwrap();
+            assert_eq!(input.trim(), "release");
+            record("release");
+        }
+        _ => panic!("unexpected fixture invocation"),
+    }
+}

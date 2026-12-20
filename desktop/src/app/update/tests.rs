@@ -1,11 +1,14 @@
 // 升级前的判断、结果说明和原生安装器交接测试。
 // 不用 `use super::*`：那会把 gpui 的 `test` 宏一起引进来，顶掉标准的 `#[test]`。
+use std::fs;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use wsl_proxyctl::update::UpdateError;
+use wsl_proxyctl::update::{Downloaded, UpdateError, file_sha256};
 
 use super::{
-    OUTPUT_LINES, Outcome, describe, megabytes, outcome_text, overlaps, same_path, upgrade_blocker,
+    CheckedTarget, Event, OUTPUT_LINES, Outcome, Updater, check_target, describe, megabytes,
+    outcome_text, overlaps, updates_dir, upgrade_blocker,
 };
 
 fn outcome(ok: bool, stage: &str) -> Outcome {
@@ -74,7 +77,8 @@ fn a_refused_upgrade_explains_and_offers_the_manual_command_only_when_the_packag
     );
     assert_eq!(lines.last().unwrap(), &("line 1\nline 2".to_owned(), true));
     let (_, lines) = outcome_text(&outcome(false, "failed"), "0.1.11");
-    assert!(lines[0].0.starts_with("升级在运行安装器之前就停下了"));
+    assert!(lines[0].0.starts_with("升级助手未能完成所有步骤"));
+    assert!(!lines[0].0.contains("没有改动"));
 }
 
 #[test]
@@ -84,7 +88,7 @@ fn an_interrupted_upgrade_gives_the_recover_command() {
     assert_eq!(
         lines[1],
         (
-            r"'C:\Users\Tester\AppData\Local\WSLProxyLab\updates\0.1.12\package\wsl-proxy-installer.exe' recover --source 'C:\Users\Tester\AppData\Local\WSLProxyLab\updates\0.1.12\package' --install-dir 'C:\Users\Tester\AppData\Local\Programs\WslProxy'".to_owned(),
+            r"& 'C:\Users\Tester\AppData\Local\WSLProxyLab\updates\0.1.12\package\wsl-proxy-installer.exe' recover --source 'C:\Users\Tester\AppData\Local\WSLProxyLab\updates\0.1.12\package' --install-dir 'C:\Users\Tester\AppData\Local\Programs\WslProxy'".to_owned(),
             true
         )
     );
@@ -112,13 +116,9 @@ fn only_the_last_lines_of_the_installer_output_are_shown() {
 
 #[test]
 fn paths_compare_without_case_or_trailing_separators() {
-    assert!(same_path(
+    assert!(overlaps(
         Path::new(r"C:\Apps\WslProxy\"),
         Path::new(r"c:\apps\wslproxy")
-    ));
-    assert!(!same_path(
-        Path::new(r"C:\Apps\WslProxy2"),
-        Path::new(r"C:\Apps\WslProxy")
     ));
     assert!(overlaps(
         Path::new(r"C:\Apps\WslProxy\updates"),
@@ -132,6 +132,97 @@ fn paths_compare_without_case_or_trailing_separators() {
         Path::new(r"C:\Apps\WslProxy2"),
         Path::new(r"C:\Apps\WslProxy")
     ));
+}
+
+#[test]
+fn the_program_must_not_live_inside_the_update_cache() {
+    let cache = updates_dir().unwrap();
+    for directory in [
+        cache.clone(),
+        cache.join("portable"),
+        cache.parent().unwrap().to_owned(),
+    ] {
+        assert!(check_target(directory, None).unwrap_err().contains("重叠"));
+    }
+}
+
+#[test]
+fn a_portable_copy_is_checked_before_confirmation_and_again_after_download() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("wsl-proxy-ui-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut files = Vec::new();
+    for name in [
+        "wsl-proxyctl.exe",
+        "wsl-proxy-desktop.exe",
+        "wsl-proxy-installer.exe",
+        "USAGE.txt",
+        "BUILD-RECORD.json",
+        "Cargo.lock",
+        "THIRD-PARTY-NOTICES.json",
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, name).unwrap();
+        files.push(serde_json::json!({
+            "path": name, "size": name.len(), "sha256": file_sha256(&path).unwrap(),
+        }));
+    }
+    let manifest = serde_json::json!({
+        "schema_version": 1, "product":"wsl-proxy", "version":env!("CARGO_PKG_VERSION"),
+        "target":"x86_64-pc-windows-msvc", "architecture":"x64", "kind":"release-candidate",
+        "payload": {
+            "backend":"wsl-proxyctl.exe", "desktop":"wsl-proxy-desktop.exe",
+            "installer":"wsl-proxy-installer.exe"
+        },
+        "files":files, "verification":{}, "licenses":{}
+    });
+    fs::write(dir.join("release.json"), manifest.to_string()).unwrap();
+    fs::write(dir.join("desktop.sqlite"), b"test settings").unwrap();
+    // 不读取注册表，也不消费用户目录里的上一次升级结果。
+    let mut updater = Updater::initialize(false, None);
+    let mut check = |package: Option<Downloaded>| {
+        updater.verify_target(dir.clone(), package);
+        assert!(updater.busy());
+        let Event::TargetChecked(result) = updater
+            .events
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+        else {
+            panic!("expected a directory check");
+        };
+        result
+    };
+    let CheckedTarget::Confirm(confirmed) = check(None).unwrap() else {
+        panic!("must confirm before upgrading");
+    };
+    assert_eq!(confirmed, dir);
+    let installer = dir.join("wsl-proxy-installer.exe");
+    let package = Downloaded {
+        path: dir.with_extension("zip"),
+        sha256: "a".repeat(64),
+    };
+    fs::write(&installer, b"changed").unwrap();
+    assert!(check(Some(package.clone())).is_err());
+    fs::write(&installer, "wsl-proxy-installer.exe").unwrap();
+    let CheckedTarget::Install(verified) = check(Some(package.clone())).unwrap() else {
+        panic!("must hand off a verified download");
+    };
+    assert_eq!(verified.directory, dir);
+    assert_eq!(verified.downloaded, package);
+    for path in [&installer, &dir.join("release.json")] {
+        assert!(fs::OpenOptions::new().write(true).open(path).is_err());
+    }
+    drop(verified);
+    fs::OpenOptions::new().write(true).open(&installer).unwrap();
+    assert_eq!(
+        fs::read(dir.join("desktop.sqlite")).unwrap(),
+        b"test settings"
+    );
+    assert!(!dir.join(".wsl-proxy-install.json").exists());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

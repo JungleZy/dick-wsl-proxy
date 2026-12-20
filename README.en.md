@@ -194,6 +194,7 @@ cd .\wsl-proxy-<version>
 .\wsl-proxy-installer.exe install
 ```
 
+- To run a portable copy, open `wsl-proxy-desktop.exe` after step 2. Keep the full extracted package together, including `release.json`, the installer and `licenses`. Choose a private directory because the settings contain plaintext credentials.
 - The installer is a native Rust program. It does not execute PowerShell and needs no administrator rights.
 - `--install-dir` picks another location. The directory has limits: a local drive, at most 180 characters, and a parent owned by the current user, SYSTEM or Administrators. See the [M5 release notes](docs/plans/m5/README.md) for the full conditions.
 - The installer only copies files: no shortcuts, no PATH change, no registry entries. Afterwards, open `wsl-proxy-desktop.exe` in the install directory.
@@ -201,15 +202,15 @@ cd .\wsl-proxy-<version>
 ### Upgrade and uninstall
 
 1. **Stop the takeover, then close the window.** The installer refuses while a takeover is active or needs recovery, or while the desktop window from the install directory is open, and it never kills a process.
-2. **Upgrade**: versions after 0.1.11 can upgrade themselves from the desktop app; see [Update check and one-click upgrade](#update-check-and-one-click-upgrade). To upgrade by hand, run `.\wsl-proxy-installer.exe install --install-dir <directory>` from the new package's extracted directory. Downgrades are refused unless you add `--allow-downgrade`.
-3. **Uninstall**: run `.\wsl-proxy-installer.exe uninstall --install-dir <directory>` from the extracted directory. It removes only the program files; three things stay behind:
+2. **Upgrade**. Installed and portable copies support [one-click upgrades](#update-check-and-one-click-upgrade). If an older version disables the button because it cannot find an installation record, extract the new package to a separate directory and run `.\wsl-proxy-installer.exe install --install-dir "<original directory>"` from there. Portable copies accept only newer releases and remain portable. Downgrades of installed copies require `--allow-downgrade`.
+3. **Uninstall an installed copy**. Run `.\wsl-proxy-installer.exe uninstall --install-dir <directory>` from the extracted directory. It removes only the program files and leaves these three items in place.
    - `desktop.sqlite` in the install directory, with the residential password in plain text;
    - `%LOCALAPPDATA%\WSLProxyLab`, holding the controller lock, recovery records and the DNS alias ledger;
    - the start-at-login registry entry. Turn off start at login under **Settings › Desktop** before uninstalling.
 
    To remove everything, delete the first two directories by hand.
 4. If the backend runs as administrator, a normal installer cannot reach it; the installer reports that the controller lock is held and changes nothing. Run the native installer from an administrator command prompt in that case.
-5. If the file swap is interrupted, rerun the same command with `recover` from an intact extracted package.
+5. If an interrupted upgrade cannot recover automatically, keep the transaction directory and run `.\wsl-proxy-installer.exe recover --install-dir "<original directory>"` from the same complete new package. Check which version was restored before retrying.
 
 ### Build from source
 
@@ -297,15 +298,13 @@ See [M7](docs/plans/m7/README.md).
 
 The "Updates" group under Settings › About:
 
-- **Check**: 15 seconds after the app opens it asks GitHub for a newer release, then once a day; "Check for updates" asks right away. It goes through the host SOCKS5 when one is saved, direct if that fails, never through the residential proxy. Every check shows GitHub your exit IP; turn off "Check for updates automatically" if the app should not go online by itself.
+- **Check**. The app checks GitHub 15 seconds after startup and then once a day. Select "Check for updates" to check immediately. Checks and downloads use only the saved host SOCKS5 proxy and stop if it is missing or unavailable.
 - **Notice**: a newer release is announced once, and the status bar shows it next to the version.
-- **Upgrade**: after you click "Upgrade to vX" and confirm, the app downloads the package (about 11 MB), checks it against the SHA-256 published with the release, closes its window, runs the new package's `wsl-proxy-installer.exe`, reopens itself and shows the result. The window usually takes a minute or two to come back, with no progress shown meanwhile; do not open the app yourself, or the installer refuses the upgrade (the open window then shows why).
+- **Upgrade**. Select "Upgrade to vX" to verify the current directory in the background. Once you confirm, the app downloads the package, checks its published SHA-256 and verifies the current directory again. The window closes while the installer updates the program files in place. Wait for the app to reopen automatically.
 
-One-click upgrade needs all of these. When either of the first two is missing, the Upgrade button is greyed out with the reason beside it:
+Before upgrading, save or discard pending changes, let other operations finish, resolve any recovery state and stop all takeovers. **Stopping a takeover restores direct connections.** The updater never stops a takeover automatically.
 
-- no takeover is running or waiting for recovery (stop it on the home page first);
-- this copy was installed with `wsl-proxy-installer.exe` (not unpacked and run in place, not self-built);
-- The installer uses native Rust code and does not depend on a PowerShell execution policy.
+Portable copies need no installation record. Keep only the complete release and its runtime data in the directory. Missing, modified or unrelated files and damaged installation records block the update. Correct the reported problem and retry. Portable upgrades leave `desktop.sqlite` and its companion files in place and preserve the permissions of the parent directory.
 
 The package is unsigned: the SHA-256 check catches a broken download but does not prove who published it, the same trust as downloading by hand. Only program files are replaced; the settings database, start-at-login entry and recovery records stay. If the upgrade does not finish, the reopened window explains why and gives the command to run by hand; if replacing files was interrupted, the app does not reopen and a message box gives the `recover` command. See [M8](docs/plans/m8/README.md).
 

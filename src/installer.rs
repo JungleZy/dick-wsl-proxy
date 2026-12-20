@@ -11,6 +11,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -32,7 +33,7 @@ use windows_sys::Win32::Security::{
     TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, GetFullPathNameW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, GetFileAttributesW, GetFullPathNameW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -40,11 +41,14 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
 use windows_sys::core::PWSTR;
 use zip::ZipArchive;
+
+mod portable;
+pub use portable::check_upgrade_target;
 
 const PRODUCT: &str = "wsl-proxy";
 const MARKER_NAME: &str = ".wsl-proxy-install.json";
@@ -441,11 +445,11 @@ fn is_reserved_component(component: &str) -> bool {
 }
 
 fn is_data_name(name: &str) -> bool {
-    if name == "desktop.sqlite" || name.starts_with("desktop.sqlite-") {
-        return matches!(
-            name.strip_prefix("desktop.sqlite-").unwrap_or_default(),
-            "wal" | "shm" | "journal" | "migrating"
-        );
+    if name == "desktop.sqlite" {
+        return true;
+    }
+    if let Some(suffix) = name.strip_prefix("desktop.sqlite-") {
+        return matches!(suffix, "wal" | "shm" | "journal" | "migrating");
     }
     if let Some(rest) = name.strip_prefix("environment-progress-") {
         return rest.len() >= 6
@@ -514,6 +518,7 @@ mod security {
     pub(super) struct Identity {
         pub(super) sid: String,
         pub(super) bytes: Vec<u8>,
+        pub(super) elevated: bool,
     }
 
     pub(super) fn identity() -> Result<Identity, String> {
@@ -550,9 +555,22 @@ mod security {
             }
             let length = GetLengthSid(user.User.Sid) as usize;
             let bytes = std::slice::from_raw_parts(user.User.Sid.cast::<u8>(), length).to_vec();
+            use windows_sys::Win32::Security::{TOKEN_ELEVATION, TokenElevation};
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            if GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut needed,
+            ) == 0
+            {
+                return Err("无法确认当前进程的权限级别".into());
+            }
             Ok(Identity {
                 sid: sid_string(user.User.Sid)?,
                 bytes,
+                elevated: elevation.TokenIsElevated != 0,
             })
         })();
         unsafe { CloseHandle(token) };
@@ -600,6 +618,17 @@ mod security {
     }
 
     pub(super) fn assert_owned(path: &Path) -> Result<(), String> {
+        check_owner(path, true)
+    }
+
+    // A portable copy can inherit a shared drive's ACL. Only check ownership
+    // here. Installer-managed paths and transaction storage still need a
+    // private DACL, as does any operation running with an elevated token.
+    pub(super) fn assert_portable_owner(path: &Path) -> Result<(), String> {
+        check_owner(path, false)
+    }
+
+    fn check_owner(path: &Path, require_private: bool) -> Result<(), String> {
         super::assert_no_reparse(path)?;
         let identity = identity()?;
         let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -636,6 +665,9 @@ mod security {
             if dacl.is_null() {
                 return Err(format!("路径没有明确 DACL：{}", path.display()));
             }
+            if !require_private && !identity.elevated {
+                return Ok(());
+            }
             let mut information =
                 std::mem::zeroed::<windows_sys::Win32::Security::ACL_SIZE_INFORMATION>();
             let information_ptr: *mut c_void = (&mut information
@@ -669,7 +701,8 @@ mod security {
                     continue;
                 }
                 let sid = sid_string((&allowed.SidStart as *const u32).cast_mut().cast())?;
-                if !trusted.contains(&sid.as_str()) {
+                // OWNER RIGHTS names the owner checked above, not a user group.
+                if sid != "S-1-3-4" && !trusted.contains(&sid.as_str()) {
                     return Err(format!("路径允许不受信任身份写入：{}", path.display()));
                 }
             }
@@ -736,6 +769,7 @@ mod security {
                 OWNER_SECURITY_INFORMATION
                     | if private {
                         DACL_SECURITY_INFORMATION
+                            | windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION
                     } else {
                         0
                     },
@@ -797,7 +831,7 @@ fn package_file_names(manifest: &Value) -> Result<Vec<ManifestFile>, String> {
         let entry: ManifestFile =
             serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
         if !relative_allowed(&entry.path)
-            || !seen.insert(entry.path.clone())
+            || !seen.insert(entry.path.to_ascii_lowercase())
             || !entry.sha256.as_bytes().iter().all(u8::is_ascii_hexdigit)
             || entry.sha256.len() != 64
         {
@@ -824,12 +858,39 @@ fn collect_directories(files: &[ManifestFile]) -> HashSet<String> {
     result
 }
 
-fn get_package(root: &Path, installed: bool) -> Result<Package, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Source,
+    Installed,
+    Portable,
+    // The only extra entry allowed during the locked file switch.
+    Switching,
+}
+
+fn get_package(root: &Path, layout: Layout) -> Result<Package, String> {
+    verify_package(root, layout, None)
+}
+
+/// A portable transaction moves whole root entries. During recovery the
+/// payload can be split across two directories, never two copies of an entry.
+fn verify_package(root: &Path, layout: Layout, other: Option<&Path>) -> Result<Package, String> {
     assert_no_reparse(root)?;
     if !root.is_dir() {
         return Err(format!("包目录不存在：{}", root.display()));
     }
-    let manifest_path = root.join("release.json");
+    let select = |name: &str| -> Result<PathBuf, String> {
+        let Some(other) = other else {
+            return Ok(root.to_path_buf());
+        };
+        let top = name.split('/').next().unwrap();
+        let exists = |dir: &Path| dir.join(top).try_exists().map_err(|e| e.to_string());
+        match (exists(root)?, exists(other)?) {
+            (true, false) => Ok(root.to_path_buf()),
+            (false, true) => Ok(other.to_path_buf()),
+            _ => Err(format!("升级事务条目缺失或重复：{top}")),
+        }
+    };
+    let manifest_path = select("release.json")?.join("release.json");
     let manifest = read_json(&manifest_path)?;
     exact_fields(
         &manifest,
@@ -891,7 +952,7 @@ fn get_package(root: &Path, installed: bool) -> Result<Package, String> {
     }
     let mut file_map = HashMap::new();
     for entry in &files {
-        let path = root.join(entry.path.replace('/', "\\"));
+        let path = select(&entry.path)?.join(entry.path.replace('/', "\\"));
         assert_no_reparse(&path)?;
         let metadata = fs::metadata(&path).map_err(|_| format!("包文件不存在：{}", entry.path))?;
         if !metadata.is_file()
@@ -902,7 +963,10 @@ fn get_package(root: &Path, installed: bool) -> Result<Package, String> {
         }
         file_map.insert(entry.path.clone(), entry.clone());
     }
-    walk_package(root, installed, &file_map)?;
+    walk_package(root, layout, &file_map)?;
+    if let Some(other) = other {
+        walk_package(other, Layout::Source, &file_map)?;
+    }
     Ok(Package {
         root: root.to_path_buf(),
         version,
@@ -915,7 +979,7 @@ fn get_package(root: &Path, installed: bool) -> Result<Package, String> {
 
 fn walk_package(
     root: &Path,
-    installed: bool,
+    layout: Layout,
     files: &HashMap<String, ManifestFile>,
 ) -> Result<(), String> {
     let mut pending = vec![(root.to_path_buf(), String::new())];
@@ -934,7 +998,22 @@ fn walk_package(
             } else {
                 format!("{relative}/{name}")
             };
-            if relative.is_empty() && is_data_name(&name) && installed {
+            if relative.is_empty() && is_data_name(&name) && layout != Layout::Source {
+                if !metadata.is_file() {
+                    return Err(format!("运行时数据不是普通文件：{name}"));
+                }
+                continue;
+            }
+            if layout == Layout::Switching && current == portable::WORK && metadata.is_dir() {
+                security::assert_owned(&path)?;
+                continue;
+            }
+            if matches!(layout, Layout::Portable | Layout::Switching)
+                && relative.is_empty()
+                && metadata.is_dir()
+                && portable::is_scratch(&name)
+            {
+                security::assert_owned(&path)?;
                 continue;
             }
             if metadata.is_dir() {
@@ -944,21 +1023,20 @@ fn walk_package(
                 {
                     return Err(format!("包内含未授权目录：{current}"));
                 }
-                if installed {
+                if layout == Layout::Installed {
                     security::assert_owned(&path)?;
                 }
                 pending.push((path, current));
             } else if metadata.is_file() {
-                if current == "release.json" || (installed && current == MARKER_NAME) {
-                    continue;
-                }
-                if installed && relative.is_empty() && is_data_name(&name) {
+                if current == "release.json"
+                    || (layout == Layout::Installed && current == MARKER_NAME)
+                {
                     continue;
                 }
                 if !files.contains_key(&current) {
                     return Err(format!("包内含未授权文件：{current}"));
                 }
-                if installed {
+                if layout == Layout::Installed {
                     security::assert_owned(&path)?;
                 }
             } else {
@@ -995,7 +1073,7 @@ fn get_install(path: &Path, logical_path: &Path) -> Result<InstallInfo, String> 
         return Err(format!("安装归属记录不匹配：{}", path.display()));
     }
     security::assert_owned(&marker_path)?;
-    let package = get_package(path, true)?;
+    let package = get_package(path, Layout::Installed)?;
     if marker.manifest_sha256 != package.digest {
         return Err("已安装 manifest 被修改，请从完整的可信包恢复".into());
     }
@@ -1069,6 +1147,24 @@ fn copy_package(
     logical_path: &Path,
     id: &str,
 ) -> Result<(), String> {
+    copy_payload(package, destination)?;
+    let marker = Marker {
+        schema_version: 1,
+        product: PRODUCT.into(),
+        install_dir: logical_path.to_string_lossy().into_owned(),
+        owner_sid: security::identity()?.sid,
+        installation_id: id.to_owned(),
+        manifest_sha256: package.digest.clone(),
+    };
+    write_new_json(&destination.join(MARKER_NAME), &marker)?;
+    let copied = get_install(destination, logical_path)?;
+    if copied.package.digest != package.digest {
+        return Err("暂存发布的 manifest 与已验证源不一致".into());
+    }
+    Ok(())
+}
+
+fn copy_payload(package: &Package, destination: &Path) -> Result<(), String> {
     new_private_directory(destination)?;
     let mut directories: Vec<_> = package.directories.iter().collect();
     directories.sort_by_key(|path| path.len());
@@ -1085,19 +1181,6 @@ fn copy_package(
         let destination_path = destination.join(name.replace('/', "\\"));
         fs::copy(&source, &destination_path).map_err(|e| format!("复制 {} 失败：{e}", name))?;
         set_user_owner(&destination_path)?;
-    }
-    let marker = Marker {
-        schema_version: 1,
-        product: PRODUCT.into(),
-        install_dir: logical_path.to_string_lossy().into_owned(),
-        owner_sid: security::identity()?.sid,
-        installation_id: id.to_owned(),
-        manifest_sha256: package.digest.clone(),
-    };
-    write_new_json(&destination.join(MARKER_NAME), &marker)?;
-    let copied = get_install(destination, logical_path)?;
-    if copied.package.digest != package.digest {
-        return Err("暂存发布的 manifest 与已验证源不一致".into());
     }
     Ok(())
 }
@@ -1314,9 +1397,7 @@ fn invoke_control(
     arguments: &[&str],
     input: Option<&str>,
 ) -> Result<(i32, String, String), String> {
-    if sha256_file(backend)? != digest {
-        return Err("controller 在执行前发生变化，拒绝运行未验证二进制".into());
-    }
+    let pin = pin_program(backend, digest)?;
     let mut child = Command::new(backend)
         .args(arguments)
         .creation_flags(CREATE_NO_WINDOW)
@@ -1325,6 +1406,7 @@ fn invoke_control(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("启动 controller 失败：{e}"))?;
+    drop(pin);
     if let Some(input) = input {
         if let Some(mut stdin) = child.stdin.take() {
             stdin
@@ -1335,6 +1417,23 @@ fn invoke_control(
     } else {
         drop(child.stdin.take());
     }
+    wait_for_control(child)
+}
+
+fn pin_program(path: &Path, digest: &str) -> Result<File, String> {
+    assert_no_reparse(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .map_err(|e| format!("锁定 {} 失败：{e}", path.display()))?;
+    if !sha256_file(path)?.eq_ignore_ascii_case(digest) {
+        return Err("程序在执行前发生变化，拒绝启动".into());
+    }
+    Ok(file)
+}
+
+fn wait_for_control(mut child: Child) -> Result<(i32, String, String), String> {
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -1498,12 +1597,10 @@ fn start_maintenance(package: &Package, parent: &Path) -> Result<Gate, String> {
     let source = package.root.join("wsl-proxyctl.exe");
     let digest = package.files["wsl-proxyctl.exe"].sha256.clone();
     let helper_exe = helper_dir.join("wsl-proxyctl.exe");
-    let pin = File::open(&source).map_err(|e| e.to_string())?;
-    if sha256_file(&source)? != digest {
-        return Err("maintenance helper integrity check failed".into());
-    }
+    let pin = pin_program(&source, &digest)?;
     fs::copy(&source, &helper_exe).map_err(|e| e.to_string())?;
     set_user_owner(&helper_exe)?;
+    let _copy_pin = pin_program(&helper_exe, &digest)?;
     let mut child = Command::new(&helper_exe)
         .arg(if package.legacy {
             "session"
@@ -1604,7 +1701,7 @@ fn assert_gui_closed(target: &Path) -> Result<(), String> {
                     let mut length = buffer.len() as u32;
                     if QueryFullProcessImageNameW(
                         process,
-                        PROCESS_NAME_NATIVE,
+                        0, // Win32 drive-letter path, like the target.
                         buffer.as_mut_ptr(),
                         &mut length,
                     ) != 0
@@ -1735,7 +1832,7 @@ fn save_result(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let temporary = PathBuf::from(format!("{}.tmp", path.display()));
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let value = json!({
         "schema_version": 1,
         "ok": ok,
@@ -1747,12 +1844,15 @@ fn save_result(
         "output": output,
         "finished_at": format!("{:?}", SystemTime::now()),
     });
-    fs::write(
-        &temporary,
-        serde_json::to_vec(&value).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    set_user_owner(&temporary)?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|e| e.to_string())?;
+    security::make_private(&temporary)?;
+    serde_json::to_writer(&mut file, &value).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
     fs::rename(&temporary, path).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1777,9 +1877,6 @@ fn wait_process(pid: u32, timeout: Duration) -> Result<(), String> {
 }
 
 fn extract_zip(zip_path: &Path, package: &Path) -> Result<(), String> {
-    if package.exists() {
-        fs::remove_dir_all(package).map_err(|e| e.to_string())?;
-    }
     new_private_directory(package)?;
     let file = File::open(zip_path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("ZIP 无效：{e}"))?;
@@ -1841,12 +1938,25 @@ fn run_install(
     if !cfg!(target_arch = "x86_64") {
         return Err("此安装包只支持 Windows x64".into());
     }
+    if !uninstall && let Some(dir) = install_dir {
+        let target = normalize_path(dir)?;
+        if portable::is_portable(&target)? {
+            return portable::run(&normalize_path(source_root)?, &target, recover);
+        }
+    }
     let target = resolve_target(install_dir)?;
     let source = normalize_path(source_root)?;
     if !uninstall || recover {
         assert_separate(&source, &target)?;
     }
-    let source_package = get_package(&source, same_path(&source, &target))?;
+    let source_package = get_package(
+        &source,
+        if same_path(&source, &target) {
+            Layout::Installed
+        } else {
+            Layout::Source
+        },
+    )?;
     let tx_path = transaction_path(&target);
     let has_transaction = tx_path.exists();
     if has_transaction && !recover {
@@ -2064,6 +2174,10 @@ fn run_install(
             ))
         }
     })();
+    finish_maintenance(gate, result)
+}
+
+fn finish_maintenance(gate: Gate, result: Result<String, String>) -> Result<String, String> {
     let stop = gate.stop();
     match (result, stop) {
         (Ok(value), Ok(())) => Ok(value),
@@ -2075,17 +2189,64 @@ fn run_install(
     }
 }
 
+fn validate_cache(args: &UpgradeArgs) -> Result<(), String> {
+    parse_version(&args.version)?;
+    parse_version(&args.from)?;
+    let staging = normalize_path(&args.staging)?;
+    security::assert_owned(&staging)?;
+    let updates = staging.parent().ok_or("下载缓存没有父目录")?;
+    let target = normalize_path(&args.install_dir)?;
+    let name = format!("wsl-proxy-{}-windows-x64.zip", args.version);
+    if overlaps(&staging, &target)
+        || overlaps(&normalize_path(&args.result)?, &target)
+        || !same_path(&normalize_path(&args.zip)?, &staging.join(name))
+        || !same_path(&normalize_path(&args.result)?, &updates.join("result.json"))
+    {
+        return Err("升级缓存、下载文件、结果文件或目标目录不匹配".into());
+    }
+    assert_no_reparse(&args.zip)?;
+    assert_no_reparse(&args.result)
+}
+
+/// The worker cannot remove its own executable on Windows. Only remove
+/// recognized artifacts for the running version after a successful restart.
+pub fn clean_upgrade_cache() {
+    let Ok(state) = crate::paths::state_dir() else {
+        return;
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let dir = state.join("updates").join(version);
+    if security::assert_owned(&dir).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let zip = format!("wsl-proxy-{version}-windows-x64.zip");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let helper = name
+            .strip_prefix("wsl-proxy-installer-helper-")
+            .and_then(|rest| rest.strip_suffix(".exe"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        if (name == zip || helper) && security::assert_owned(&entry.path()).is_ok() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
 fn bootstrap_upgrade_helper(args: UpgradeArgs) -> Result<(), String> {
+    validate_cache(&args)?;
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let helper = args.staging.join(format!(
         "wsl-proxy-installer-helper-{}.exe",
         uuid::Uuid::new_v4().simple()
     ));
-    if let Some(parent) = helper.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     fs::copy(&current, &helper).map_err(|e| format!("复制升级助手失败：{e}"))?;
     set_user_owner(&helper)?;
+    let _pin = pin_program(&helper, &sha256_file(&current)?)?;
     let mut command = Command::new(&helper);
     command
         .arg("--upgrade-worker")
@@ -2123,12 +2284,22 @@ fn bootstrap_upgrade_helper(args: UpgradeArgs) -> Result<(), String> {
     }
 }
 
-fn upgrade_worker(args: UpgradeArgs) -> Result<(), String> {
+fn upgrade_worker(mut args: UpgradeArgs) -> Result<(), String> {
+    validate_cache(&args)?;
+    // Never recursively remove a directory passed by a caller, or a previous
+    // attempt's recovery package. This worker owns only its new scratch space.
+    args.staging = args
+        .staging
+        .join(format!("worker-{}", uuid::Uuid::new_v4().simple()));
+    new_private_directory(&args.staging)?;
     let worker_result = (|| {
         wait_process(args.desktop_pid, GUI_TIMEOUT)?;
-        if sha256_file(&args.zip)? != args.sha256.to_ascii_lowercase() {
-            return Err("下载的安装包在检查后发生变化".into());
+        if compare_version(&args.version, &args.from)? != std::cmp::Ordering::Greater {
+            return Err("一键升级只接受更高版本".into());
         }
+        check_upgrade_target(&args.install_dir, &args.from)?;
+        let zip = pin_program(&args.zip, &args.sha256)
+            .map_err(|e| format!("无法确认已下载的安装包：{e}"))?;
         let package_dir = args.staging.join("package");
         extract_zip(&args.zip, &package_dir)?;
         let manifest = read_json(&package_dir.join("release.json"))?;
@@ -2139,32 +2310,38 @@ fn upgrade_worker(args: UpgradeArgs) -> Result<(), String> {
             ));
         }
         let output = run_install(&package_dir, Some(&args.install_dir), false, false, false)?;
-        if args.install_dir.join(".wsl-proxy-install.json").is_file() {
-            save_result(&args.result, true, "installed", &output, &args)?;
-            let _ = fs::remove_dir_all(&args.staging);
-            let desktop = args.install_dir.join("wsl-proxy-desktop.exe");
-            if desktop.is_file() {
-                Command::new(desktop)
-                    .current_dir(&args.install_dir)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+        let desktop = args.install_dir.join("wsl-proxy-desktop.exe");
+        let digest = manifest["files"]
+            .as_array()
+            .and_then(|files| files.iter().find(|f| f["path"] == "wsl-proxy-desktop.exe"))
+            .and_then(|f| f["sha256"].as_str())
+            .ok_or("新包缺少桌面程序哈希")?;
+        let _pin = pin_program(&desktop, digest)?;
+        save_result(&args.result, true, "installed", &output, &args)?;
+        Command::new(desktop)
+            .current_dir(&args.install_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        drop(zip);
+        let _ = fs::remove_dir_all(&args.staging);
         Ok(())
     })();
     if let Err(error) = worker_result {
-        let stage = if transaction_path(&args.install_dir).is_file() {
+        let stage = if transaction_path(&args.install_dir).is_file()
+            || args.install_dir.join(portable::WORK).is_dir()
+        {
             "interrupted"
         } else {
             "failed"
         };
-        let _ = save_result(&args.result, false, stage, &error, &args);
+        let reported = save_result(&args.result, false, stage, &error, &args);
         if stage == "interrupted" {
             show_recovery_message(&args);
         } else {
             let _ = fs::remove_dir_all(&args.staging);
         }
+        reported.map_err(|e| format!("{error}。无法记录升级结果：{e}"))?;
     }
     Ok(())
 }

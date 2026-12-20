@@ -146,6 +146,12 @@ jobs:
           $reported = (& target/release/wsl-proxyctl.exe --version | Out-String).Trim()
           if ($reported -cne 'wsl-proxyctl ${{ steps.version.outputs.version }}') { throw "Backend reports '$reported'" }
 
+      - name: Test in-place upgrades from extracted releases
+        shell: pwsh
+        run: |
+          python -X utf8 scripts/test-portable-upgrade.py --installer target/release/wsl-proxy-installer.exe
+          if ($LASTEXITCODE) { exit 1 }
+
       - name: Refuse a dynamically linked C runtime
         shell: pwsh
         run: |

@@ -5,6 +5,7 @@
 //! Rust 进程再退出，那个进程等桌面退出后解压并运行安装事务，再重新打开桌面。
 use std::fs;
 use std::net::SocketAddrV4;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use serde_json::Value;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
@@ -43,8 +45,6 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const OUTCOME_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// 下载进度至少隔这么多字节才报一次，免得每 64 KB 刷新一次界面。
 const PROGRESS_STEP: u64 = 512 * 1024;
-/// 原生安装器写在安装目录里的安装记录。
-const MARKER_NAME: &str = ".wsl-proxy-install.json";
 const RESULT_NAME: &str = "result.json";
 /// 结果框里最多显示安装器输出的最后几行。
 const OUTPUT_LINES: usize = 12;
@@ -58,11 +58,9 @@ pub(crate) struct Updater {
     pub(crate) error: Option<String>,
     /// 下载进度：已写字节、总字节。
     pub(crate) downloading: Option<(u64, u64)>,
+    /// 按下升级时和下载完成后，都要在工作线程核对当前目录。
+    verifying: bool,
     confirm: Option<PathBuf>,
-    /// 下载完成后要交给安装器的安装目录。
-    installing: Option<PathBuf>,
-    /// 打开程序时这个副本能不能一键升级：能就是安装目录，不能就是原因。点「升级」时会再查一次。
-    installable: Result<PathBuf, String>,
     /// 上一次升级的结果，窗口打开后显示一次。
     outcome: Option<Outcome>,
     /// 上次看结果文件的时刻。升级期间用户自己打开了程序时，安装器会拒绝，助手写下结果后
@@ -81,24 +79,42 @@ enum Event {
         manual: bool,
         result: Result<Option<Release>, UpdateError>,
     },
+    TargetChecked(Result<CheckedTarget, String>),
     Progress(u64, u64),
-    Downloaded(Result<Downloaded, UpdateError>),
+    Downloaded(PathBuf, Result<Downloaded, UpdateError>),
+}
+
+#[derive(Debug)]
+enum CheckedTarget {
+    Confirm(PathBuf),
+    Install(PreparedUpgrade),
+}
+
+#[derive(Debug)]
+struct PreparedUpgrade {
+    directory: PathBuf,
+    downloaded: Downloaded,
+    // 仅从下载后的复核到启动助手期间占用文件，不在用户确认期间加锁。
+    _pins: [fs::File; 2],
 }
 
 impl Updater {
     pub(crate) fn new() -> Self {
+        Self::initialize(load_auto(), take_outcome())
+    }
+
+    fn initialize(auto: bool, outcome: Option<Outcome>) -> Self {
         let (sender, events) = mpsc::channel();
         Self {
-            auto: load_auto(),
+            auto,
             checking: false,
             checked_at: None,
             release: None,
             error: None,
             downloading: None,
+            verifying: false,
             confirm: None,
-            installing: None,
-            installable: installed_dir(),
-            outcome: take_outcome(),
+            outcome,
             outcome_polled: Instant::now(),
             started: Instant::now(),
             last_auto: None,
@@ -109,10 +125,16 @@ impl Updater {
     }
 
     fn busy(&self) -> bool {
-        self.checking
-            || self.downloading.is_some()
-            || self.confirm.is_some()
-            || self.installing.is_some()
+        self.checking || self.verifying || self.downloading.is_some() || self.confirm.is_some()
+    }
+
+    fn verify_target(&mut self, directory: PathBuf, downloaded: Option<Downloaded>) {
+        self.verifying = true;
+        self.error = None;
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(Event::TargetChecked(check_target(directory, downloaded)));
+        });
     }
 }
 
@@ -120,8 +142,8 @@ impl Updater {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Outcome {
     ok: bool,
-    /// `installed`、`refused`（安装器拒绝，文件没动）、`interrupted`（文件替换中断，
-    /// 要 `-Recover`）或 `failed`（没走到安装器）。
+    /// `installed`、`refused`（安装器拒绝）、`interrupted`（需要执行 `recover`）
+    /// 或 `failed`（助手报告失败，包括升级后重新打开窗口失败）。
     stage: String,
     version: String,
     from: String,
@@ -264,16 +286,24 @@ impl Desktop {
                     Err(error) => self.updater.error = Some(describe(&error)),
                 }
             }
-            Event::Progress(done, total) => self.updater.downloading = Some((done, total)),
-            Event::Downloaded(result) => {
-                self.updater.downloading = None;
-                let install_dir = self.updater.installing.take();
-                match (result, install_dir) {
-                    (Ok(downloaded), Some(install_dir)) => {
-                        self.hand_off(downloaded, install_dir, cx);
+            Event::TargetChecked(result) => {
+                self.updater.verifying = false;
+                match result {
+                    Ok(CheckedTarget::Install(upgrade)) => self.hand_off(upgrade, cx),
+                    Ok(CheckedTarget::Confirm(dir)) => self.updater.confirm = Some(dir),
+                    Err(reason) => {
+                        let message = format!("当前程序目录未通过升级检查。{reason}");
+                        self.updater.error = Some(message.clone());
+                        self.fail(message, cx);
                     }
-                    (Ok(_), None) => {}
-                    (Err(error), _) => {
+                }
+            }
+            Event::Progress(done, total) => self.updater.downloading = Some((done, total)),
+            Event::Downloaded(directory, result) => {
+                self.updater.downloading = None;
+                match result {
+                    Ok(downloaded) => self.updater.verify_target(directory, Some(downloaded)),
+                    Err(error) => {
                         let message = describe(&error);
                         self.updater.error = Some(message.clone());
                         let reason = format!("下载安装包失败，没有安装：{message}");
@@ -285,33 +315,35 @@ impl Desktop {
         }
     }
 
-    /// 「升级」按钮：先在本地确认能升级、读执行策略，通过后再弹确认框。
+    /// 目录修复后可直接重试，不沿用启动时或上次点击的判断。
     pub(crate) fn prompt_upgrade(&mut self, cx: &mut Context<Self>) {
         if self.updater.release.is_none() || self.updater.busy() {
             return;
         }
-        if let Some(reason) = self.upgrade_blocker() {
+        if let Some(reason) = self.upgrade_blocker(cx) {
             self.fail(reason, cx);
             return;
         }
-        let install_dir = match installed_dir() {
-            Ok(install_dir) => install_dir,
-            Err(reason) => {
-                self.fail(reason, cx);
-                return;
-            }
-        };
-        self.updater.confirm = Some(install_dir);
+        match wsl_proxyctl::paths::data_dir() {
+            Ok(directory) => self.updater.verify_target(directory, None),
+            Err(reason) => self.fail(format!("找不到当前程序目录。{reason}"), cx),
+        }
         cx.notify();
     }
 
-    /// 现在不能升级的原因。安装器自己也会拒绝这些情况，这里先说清楚，免得关了窗口才失败。
-    fn upgrade_blocker(&self) -> Option<&'static str> {
+    /// 退出前保护尚未保存的输入。后端也会独立核对所有环境是否空闲。
+    fn upgrade_blocker(&self, cx: &App) -> Option<String> {
         upgrade_blocker(
             self.status_valid,
             &self.sessions,
-            self.management_locked() || self.target_ops.active(),
+            self.management_locked() || self.target_ops.active() || self.exiting,
         )
+        .map(str::to_owned)
+        .or_else(|| {
+            self.drafts_before_leaving(cx)
+                .pages()
+                .map(|pages| format!("{pages}有未保存的修改。请先保存或放弃修改，再升级。"))
+        })
     }
 
     fn open_upgrade_dialog(
@@ -320,6 +352,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(reason) = self.upgrade_blocker(cx) {
+            self.fail(reason, cx);
+            return;
+        }
         let Some(release) = self.updater.release.clone() else {
             return;
         };
@@ -328,7 +364,7 @@ impl Desktop {
             None => "没有配置宿主 SOCKS5，检查会停止".to_owned(),
         };
         let message = format!(
-            "将下载安装包 {name}（{size}，{route}），核对发布页公布的 SHA-256 后关闭本窗口，运行发布包里的原生安装器升级 {dir}，装好后自动重新打开。窗口关闭后通常要一两分钟才会重新打开，期间看不到进度；请不要自己打开程序，否则安装器会拒绝这次升级。\n\n后台必须空闲：安装器会请它退出，任何一个环境在接管中或需要恢复都会拒绝。升级只替换程序文件，配置库 desktop.sqlite、开机自启和恢复记录都保留。\n\n安装包没有签名：SHA-256 只能发现下载损坏，证明不了发布者是谁；这和手动从发布页下载是同一个信任前提。",
+            "将在原目录 {dir} 升级，保留配置库 desktop.sqlite、开机自启和恢复记录。\n\n下载 {name}（{size}，{route}）并核对 SHA-256 后，程序会关闭空闲后台和窗口，升级完成后自动重新打开。通常需要一两分钟，请不要手动启动程序或开始接管。\n\n安装包没有代码签名。SHA-256 可以检查文件是否与发布页一致，无法证明发布者身份。",
             name = release.package.name,
             size = megabytes(release.package.size),
             dir = install_dir.display(),
@@ -337,17 +373,25 @@ impl Desktop {
         let view = cx.entity().clone();
         let spec = MessageDialog::confirm("upgrade", title, "下载并升级", move |_, cx| {
             let install_dir = install_dir.clone();
-            view.update(cx, |this, cx| this.start_download(install_dir, cx));
+            view.update(cx, |this, cx| {
+                this.start_download(install_dir, &release, cx)
+            });
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             spec.render(dialog, div().text_sm().child(message.clone()), cx)
         });
     }
 
-    fn start_download(&mut self, install_dir: PathBuf, cx: &mut Context<Self>) {
-        let Some(release) = self.updater.release.clone() else {
+    fn start_download(&mut self, install_dir: PathBuf, release: &Release, cx: &mut Context<Self>) {
+        if self.updater.busy() || self.updater.release.as_ref() != Some(release) {
+            self.fail("更新信息已变化，请重新确认要升级的版本。", cx);
             return;
-        };
+        }
+        if let Some(reason) = self.upgrade_blocker(cx) {
+            self.fail(reason, cx);
+            return;
+        }
+        let release = release.clone();
         let staging = match updates_dir() {
             Ok(updates) => updates.join(release.version.to_string()),
             Err(error) => {
@@ -356,7 +400,6 @@ impl Desktop {
             }
         };
         self.updater.error = None;
-        self.updater.installing = Some(install_dir);
         self.updater.downloading = Some((0, release.package.size));
         let routes = update::routes(self.saved_first_hop());
         let sender = self.updater.sender.clone();
@@ -368,48 +411,25 @@ impl Desktop {
                     let _ = sender.send(Event::Progress(done, total));
                 }
             });
-            let _ = sender.send(Event::Downloaded(result));
+            let _ = sender.send(Event::Downloaded(install_dir, result));
         });
         cx.notify();
     }
 
     /// 下载并核对完成：再确认一次能升级，拉起安装器助手，然后退出程序。
-    fn hand_off(&mut self, downloaded: Downloaded, install_dir: PathBuf, cx: &mut Context<Self>) {
+    fn hand_off(&mut self, upgrade: PreparedUpgrade, cx: &mut Context<Self>) {
         let Some(release) = self.updater.release.clone() else {
             return;
         };
         let kept = format!(
             "安装包已下载并核对（{}），下次点升级不会重新下载。",
-            downloaded.path.display()
+            upgrade.downloaded.path.display()
         );
-        if let Some(reason) = self.upgrade_blocker() {
+        if let Some(reason) = self.upgrade_blocker(cx) {
             self.fail(format!("{reason}{kept}"), cx);
             return;
         }
-        let handoff = (|| -> Result<(), String> {
-            let staging = downloaded
-                .path
-                .parent()
-                .ok_or("安装包没有所在目录")?
-                .to_path_buf();
-            let updates = updates_dir()?;
-            if overlaps(&staging, &install_dir) {
-                return Err("存放安装包的目录和安装目录重叠，安装器会拒绝".into());
-            }
-            let installer = install_dir.join("wsl-proxy-installer.exe");
-            spawn_installer_helper(
-                &installer,
-                &downloaded.path,
-                &downloaded.sha256,
-                &staging,
-                &install_dir,
-                &updates.join(RESULT_NAME),
-                std::process::id(),
-                release.version,
-                Version::current(),
-            )
-        })();
-        match handoff {
+        match spawn_installer_helper(upgrade, release.version) {
             Ok(()) => {
                 self.exiting = true;
                 self.notice = format!(
@@ -432,10 +452,8 @@ impl Desktop {
                 message: format!("已从 v{} 升级到 v{current}。", outcome.from),
                 warning: false,
             });
-            // 装好了就不再需要留着的安装包。
-            if let Ok(updates) = updates_dir() {
-                let _ = fs::remove_dir_all(updates);
-            }
+            // 只清理本版本的下载文件和升级助手，保留其他版本的恢复包。
+            wsl_proxyctl::installer::clean_upgrade_cache();
             cx.notify();
             return;
         }
@@ -472,6 +490,8 @@ impl Desktop {
         let current = Version::current();
         let (label, color, background) = if updater.checking {
             ("检查中", MUTED, SURFACE_SOFT)
+        } else if updater.verifying {
+            ("正在核对程序文件", AMBER, WARNING_BG)
         } else if updater.downloading.is_some() {
             ("下载中", AMBER, WARNING_BG)
         } else if updater.release.is_some() {
@@ -494,9 +514,10 @@ impl Desktop {
                 |release| format!("升级到 v{}", release.version),
             )
             .into();
-        let blocker =
-            self.upgrade_blocker()
-                .or(updater.installable.as_ref().err().map(String::as_str));
+        let blocker = updater
+            .release
+            .as_ref()
+            .and_then(|_| self.upgrade_blocker(cx));
         let upgrade_disabled = updater.release.is_none() || updater.busy() || blocker.is_some();
         let page = updater
             .release
@@ -541,12 +562,7 @@ impl Desktop {
             ));
         }
         // 有新版本却点不了「升级」时，在这里说明原因。
-        let status = updater
-            .release
-            .as_ref()
-            .and(blocker)
-            .filter(|_| !updater.busy())
-            .map(str::to_owned);
+        let status = blocker.filter(|_| !updater.busy());
         div()
             .flex()
             .flex_col()
@@ -605,7 +621,7 @@ impl Desktop {
                 body.child(alert("update-error", AlertTone::Error, error))
             })
             .child(div().text_sm().text_color(rgb(MUTED)).child(
-                "升级会下载安装包、核对 SHA-256，然后关闭窗口、运行发布包里的原生安装器，装好后自动重新打开；只在所有环境都没有接管时可用。安装包没有签名：核对只能发现下载损坏，证明不了发布者是谁。",
+                "安装版和完整解压运行的版本都可以在原目录升级，已保存的配置会保留。请先停止全部接管并处理待恢复的环境。升级前会核对程序文件和下载包的 SHA-256。",
             ))
     }
 
@@ -635,11 +651,9 @@ fn upgrade_blocker(status_valid: bool, sessions: &[Value], locked: bool) -> Opti
         session["phase"].as_str() != Some("idle") || !session["active_target"].is_null()
     };
     if !status_valid {
-        Some("后台状态未确认，暂时不能升级；请先点底部状态栏的后台图标重新连接。")
+        Some("后台状态未确认，暂时不能升级。请先点底部状态栏的后台图标重新连接。")
     } else if sessions.iter().any(owned) {
-        Some(
-            "有环境在接管中或需要恢复，不能升级，安装器会拒绝。请先停止全部接管、恢复直连，再升级。",
-        )
+        Some("请先停止全部接管，处理需要恢复的环境，再升级。停止接管会恢复直连。")
     } else if locked {
         Some("有操作正在进行，等它结束后再升级。")
     } else {
@@ -692,13 +706,13 @@ fn outcome_text(outcome: &Outcome, current: &str) -> (String, Vec<(String, bool)
         title = "升级没有完成：文件替换中断".to_owned();
         lines.push((
             format!(
-                "升级到 v{} 时文件替换中途中断，安装器保留了事务记录。请先关闭本程序，不要做别的操作，运行下面的原生安装器命令恢复：",
+                "升级到 v{} 时文件替换中断，安装器保留了事务记录。请关闭本程序，在 PowerShell 中执行下方命令恢复。",
                 outcome.version
             ),
             false,
         ));
         lines.push((
-            format!("{installer} recover --source {package} --install-dir {target}"),
+            format!("& {installer} recover --source {package} --install-dir {target}"),
             true,
         ));
     } else {
@@ -706,7 +720,7 @@ fn outcome_text(outcome: &Outcome, current: &str) -> (String, Vec<(String, bool)
         let reason = if outcome.stage == "refused" {
             "安装器拒绝了这次升级，程序文件没有改动。"
         } else {
-            "升级在运行安装器之前就停下了，程序文件没有改动。"
+            "升级助手未能完成所有步骤。"
         };
         lines.push((
             format!("{reason}现在运行的是 v{current}。原因见下面的输出。"),
@@ -717,11 +731,11 @@ fn outcome_text(outcome: &Outcome, current: &str) -> (String, Vec<(String, bool)
             .is_file()
         {
             lines.push((
-                "处理好之后可以在「设置 › 关于」重新升级，或关闭本程序后运行原生安装器：".into(),
+                "若仍需升级，可在「设置 › 关于」重试，也可关闭本程序后在 PowerShell 中执行下方命令。".into(),
                 false,
             ));
             lines.push((
-                format!("{installer} install --source {package} --install-dir {target}"),
+                format!("& {installer} install --source {package} --install-dir {target}"),
                 true,
             ));
         }
@@ -766,40 +780,38 @@ fn take_outcome() -> Option<Outcome> {
     Outcome::parse(&text)
 }
 
-/// 当前程序是安装器装的副本时返回安装目录：EXE 旁边有安装记录、记录的目录就是这里，
-/// 且没有没完成的安装事务。直接解压运行或自己编译的副本只提醒、不一键升级。
-fn installed_dir() -> Result<PathBuf, String> {
-    let directory = wsl_proxyctl::paths::data_dir()?;
-    let marker = fs::read_to_string(directory.join(MARKER_NAME)).map_err(|_| {
-        "当前程序不是用安装器装的（旁边没有安装记录），不能一键升级。请从发布页下载新包，运行 wsl-proxy-installer.exe install。".to_owned()
-    })?;
-    let marker: Value = serde_json::from_str(marker.trim_start_matches('\u{feff}'))
-        .map_err(|_| "安装记录读不懂，不能一键升级，请从发布页下载新包手动升级。".to_owned())?;
-    let recorded = marker["install_dir"].as_str().unwrap_or_default();
-    if marker["product"] != "wsl-proxy" || !same_path(Path::new(recorded), &directory) {
-        return Err(format!(
-            "安装记录里的目录（{recorded}）不是当前程序所在的目录（{}），不能一键升级，请从发布页下载新包手动升级。",
-            directory.display()
-        ));
+/// 安装版和解压版都由安装器核对。下载目录必须和程序目录分开。
+fn check_target(
+    directory: PathBuf,
+    downloaded: Option<Downloaded>,
+) -> Result<CheckedTarget, String> {
+    if overlaps(&directory, &updates_dir()?) {
+        return Err("程序目录与更新缓存目录重叠，请把完整发布包解压到独立目录后再试。".into());
     }
-    let transaction = PathBuf::from(format!("{recorded}.wsl-proxy-transaction.json"));
-    if transaction.exists() {
-        return Err(format!(
-            "上一次安装没有完成（有事务记录 {}），先按 README「升级与卸载」用 -Recover 恢复，再升级。",
-            transaction.display()
-        ));
-    }
-    Ok(PathBuf::from(recorded))
-}
-
-fn same_path(left: &Path, right: &Path) -> bool {
-    let normal = |path: &Path| {
-        path.display()
-            .to_string()
-            .trim_end_matches(['\\', '/'])
-            .to_lowercase()
+    let pin = |name: &str| {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(directory.join(name))
+            .map_err(|error| format!("无法锁定 {name}，请检查文件是否完整或正被写入。{error}"))
     };
-    normal(left) == normal(right)
+    let ready = match downloaded {
+        Some(package) => Some((
+            package,
+            [pin("release.json")?, pin("wsl-proxy-installer.exe")?],
+        )),
+        None => None,
+    };
+    wsl_proxyctl::installer::check_upgrade_target(&directory, env!("CARGO_PKG_VERSION"))?;
+    Ok(match ready {
+        Some((downloaded, pins)) => CheckedTarget::Install(PreparedUpgrade {
+            directory,
+            downloaded,
+            _pins: pins,
+        }),
+        None => CheckedTarget::Confirm(directory),
+    })
 }
 
 /// 一个目录是不是另一个本身或在它里面（不区分大小写）。
@@ -815,62 +827,34 @@ fn overlaps(left: &Path, right: &Path) -> bool {
     left.starts_with(&right) || right.starts_with(&left)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_installer_helper(
-    installer: &Path,
-    zip: &Path,
-    sha256: &str,
-    staging: &Path,
-    install_dir: &Path,
-    result: &Path,
-    desktop_pid: u32,
-    version: Version,
-    from: Version,
-) -> Result<(), String> {
-    if !installer.is_file() {
-        return Err(format!(
-            "安装目录没有 wsl-proxy-installer.exe：{}",
-            installer.display()
-        ));
+fn spawn_installer_helper(upgrade: PreparedUpgrade, version: Version) -> Result<(), String> {
+    let staging = upgrade
+        .downloaded
+        .path
+        .parent()
+        .ok_or("安装包没有所在目录")?;
+    if overlaps(staging, &upgrade.directory) {
+        return Err("下载目录和程序目录重叠，请将完整发布包解压到独立目录后再试。".into());
     }
-    let manifest: Value = serde_json::from_str(
-        &fs::read_to_string(install_dir.join("release.json")).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("安装 manifest 读不懂：{error}"))?;
-    let expected = manifest["files"]
-        .as_array()
-        .and_then(|files| {
-            files.iter().find_map(|file| {
-                (file["path"] == "wsl-proxy-installer.exe")
-                    .then(|| file["sha256"].as_str())
-                    .flatten()
-            })
-        })
-        .ok_or("安装 manifest 没有 installer 的 SHA-256")?;
-    let actual =
-        update::file_sha256(installer).map_err(|error| format!("读取安装器哈希失败：{error:?}"))?;
-    if !actual.eq_ignore_ascii_case(expected) {
-        return Err("安装器文件与已安装 manifest 不一致，拒绝启动升级 helper".into());
-    }
-    let mut command = Command::new(installer);
+    let mut command = Command::new(upgrade.directory.join("wsl-proxy-installer.exe"));
     command
         .arg("--upgrade-helper")
         .arg("--zip")
-        .arg(zip)
+        .arg(&upgrade.downloaded.path)
         .arg("--sha256")
-        .arg(sha256)
+        .arg(&upgrade.downloaded.sha256)
         .arg("--staging")
         .arg(staging)
         .arg("--install-dir")
-        .arg(install_dir)
+        .arg(&upgrade.directory)
         .arg("--result")
-        .arg(result)
+        .arg(updates_dir()?.join(RESULT_NAME))
         .arg("--desktop-pid")
-        .arg(desktop_pid.to_string())
+        .arg(std::process::id().to_string())
         .arg("--version")
         .arg(version.to_string())
         .arg("--from")
-        .arg(from.to_string())
+        .arg(Version::current().to_string())
         .current_dir(staging)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
