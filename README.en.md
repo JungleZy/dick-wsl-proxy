@@ -77,7 +77,7 @@ It is not a general-purpose VPN: it handles the WSL2 distributions you choose, a
 
 UDP never goes direct on purpose: a web page could use an allowlisted STUN server through WebRTC to learn the real Windows exit IP.
 
-**Docker containers**: only the target's Docker bridge networks are covered, and a new network is covered after the next successful check and sync. Checks normally run about every 30 seconds. The target can still reach its own containers, and published ports stay reachable from Windows through `localhost`; a new network works only once it is covered, e.g. in the first seconds after `docker compose up`. Containers of other runtimes such as Podman are not proxied, and other distributions' containers are left alone. If the target's Docker is running but its networks cannot be read when a takeover starts (for example its API never answers), the start fails and the takeover needs recovery: the target's own traffic is blocked, but **the target's containers are not stopped and may connect directly** until you stop the takeover.
+**Docker containers** on bridge networks reported by the target's Docker daemon are covered. The backend normally checks about every 3 seconds. While the guard is active, a new bridge cannot forward directly to the internet before synchronization. Access to a newly published port from the host may have to wait for the next sync. Docker still controls isolation between containers. Persistent Docker API failures put the takeover into recovery. WSL2 shares a network stack, so blocking unknown bridges can affect other distributions' containers. Other configurations such as Podman and rootless Docker have not been verified.
 
 ### How names are resolved
 
@@ -135,7 +135,7 @@ Closing the window, killing a process or a controller crash does not restore dir
 
 **Start the takeover again after restarting Windows or shutting down and powering back on.** Once the backend confirms that the restart ended the previous takeover, the environment is idle. Starting the desktop app at login leaves the proxy off. Programs in the distribution may connect directly until you start the takeover.
 
-A distribution can lose its rules when it restarts, including after an idle shutdown or `wsl --shutdown`. **New connections may go direct until the block takes effect.** The backend checks each environment independently about every 30 seconds. It checks sooner if the lookup process exits, the target stops running or a check fails. The check and rule installation can take time, so there is no fixed upper bound on this interval.
+A distribution can lose its rules when it restarts, including after an idle shutdown or `wsl --shutdown`. **New connections may go direct until the block takes effect.** The backend checks each environment independently about every 3 seconds. It checks sooner if the lookup process exits, the target stops running or a check fails. The check and rule installation can take time, so there is no fixed upper bound on this interval.
 
 When the backend confirms a restart or missing rules, it marks the environment as needing recovery and tries to block new outbound connections except loopback. It also blocks traffic forwarded by Docker bridges recorded during the takeover. Unseen bridges remain outside this block. If the target is stopped, the backend waits for it to run again. While the backend is down, the process holding the ingress ports performs periodic checks. Click **Restore** to restore direct routing.
 

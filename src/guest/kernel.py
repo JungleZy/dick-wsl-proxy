@@ -1763,393 +1763,216 @@ def killswitch_chain(p, ipv6=False):
     return ("WPLKV_" if ipv6 else "WPLK_") + f"{p['cookie']:08x}"
 
 
-def killswitch_script(p, networks=None):
-    """The fail-closed guard installed before the private redirect tables.
+def killswitch_tables(p, networks, ipv6):
+    """Render exactly the chains and hooks this instance owns. Keep the
+    same ordering and address spelling as iptables-nft-save for comparison."""
+    chain = killswitch_chain(p, ipv6)
+    forward, gate = chain + "F", chain + "M"
+    marker = "-m comment --comment " + killswitch_id(p)
+    loopback = "::1/128" if ipv6 else "127.0.0.0/8"
+    if ipv6:
+        ingress = endpoint6(p["ipv6"]["ingress"]) if p.get("ipv6") else None
+    else:
+        ingress = endpoint(p["ingress"])
+    output = [f"-d {loopback} -o lo -j RETURN"]
+    # RETURN leaves Docker's DOCKER-USER, network isolation and ICC in control.
+    # There must never be an ACCEPT in front of those chains.
+    forwarded = ["-m conntrack --ctdir REPLY -j RETURN"]
+    if ingress:
+        address, port = ingress
+        for protocol in ("tcp", "udp"):
+            proof = (f"-d {address}/{'128' if ipv6 else '32'} -p {protocol} -m {protocol} --dport {port} "
+                     f"-m conntrack --ctstate DNAT --ctdir ORIGINAL -m connmark --mark 0x{p['cookie']:x} -j RETURN")
+            output.append(proof)
+            forwarded.append(proof)
 
-    The guard is intentionally independent of the private nft table. It is
-    safe for it to stay installed while a controller is down because only a
-    DNATed packet addressed to this ingress is returned. Everything else,
-    including a packet after a WSL network/firewall reset, is dropped.
-    """
-    v4_address, v4_port = endpoint(p["ingress"])
-    v6 = p.get("ipv6")
-    v6_address = v6_port = ""
-    if v6 is not None:
-        v6_address, v6_port = endpoint6(v6["ingress"])
-    marker = killswitch_id(p)
-    bridges = sorted(
-        name
-        for name in (networks or {})
-        if isinstance(name, str) and BRIDGE_NAME.fullmatch(name) and name not in ("eth0", "lo")
-    )
-    bridge_words = shlex.quote(" ".join(bridges))
-    v4_scopes = shlex.quote(" ".join(LOCAL_SCOPES["v4"]))
-    v6_scopes = shlex.quote(" ".join(LOCAL_SCOPES["v6"]))
-
-    def bridge_subnets(family, name=None):
-        result = set()
-        names = (name,) if name is not None else bridges
-        for bridge in names:
-            values = (networks or {}).get(bridge, {})
-            for subnet in values.get(family, []) if isinstance(values, dict) else []:
+    hooks = [f"-A OUTPUT -m cgroup --path / {marker} -j {chain}"]
+    for name, values in sorted((networks or {}).items()):
+        if not BRIDGE_NAME.fullmatch(name) or name in ("eth0", "lo") or not isinstance(values, dict):
+            continue
+        hooks.append(f"-A FORWARD -i {name} {marker} -j {forward}")
+        # Even after a route change, a container subnet must never grant
+        # permission to leave by eth0. Bind both sides to the same bridge.
+        forwarded.append(f"-i {name} -o {name} -j RETURN")
+        if ingress:
+            subnets = set()
+            for value in values.get("v6" if ipv6 else "v4", []):
                 try:
-                    network = ipaddress.ip_network(subnet, strict=False)
+                    subnet = ipaddress.ip_network(value, strict=False)
                 except (TypeError, ValueError):
                     continue
-                if network.version == (6 if family == "v6" else 4):
-                    result.add(str(network))
-        return sorted(result)
+                if subnet.version == (6 if ipv6 else 4) and subnet.prefixlen and "%" not in str(subnet):
+                    subnets.add(str(subnet))
+            output.extend(f"-d {subnet} -o {name} -j RETURN" for subnet in sorted(subnets))
 
-    def bridge_scope_rules(family):
-        lines = []
-        for name in bridges:
-            for subnet in bridge_subnets(family, name):
-                lines.append(
-                    f'        ensure_table_rule "$tool" "$chain" -i {shlex.quote(name)} -d {shlex.quote(subnet)} -j RETURN'
-                )
-        return "\n".join(lines) or "        :"
+    # A new Docker bridge may be carrying frames before its IPAM data arrives.
+    # Only actual L2 switching qualifies, never routing between two bridges.
+    # If physdev isn't loaded yet, wait for normal network discovery instead.
+    early = []
+    if os.path.isdir("/sys/module/xt_physdev"):
+        early.append("-i br-+ -o br-+ -m physdev --physdev-is-bridged -j RETURN")
+    return {
+        "mangle": {
+            "chains": {gate: early + forwarded + ["-j DROP"]},
+            "hooks": [f"-A FORWARD ! -i eth0 {marker} -j {gate}"],
+        },
+        "filter": {
+            "forward_chain": forward,
+            "chains": {chain: output + ["-j DROP"], forward: forwarded + ["-j DROP"]},
+            "hooks": hooks,
+        },
+    }
 
-    v4_bridge_scopes = bridge_scope_rules("v4")
-    v6_bridge_scopes = bridge_scope_rules("v6")
-    v4_output_scopes = shlex.quote(" ".join(bridge_subnets("v4")))
-    # IPv6 remains fail-closed when the plan has no managed IPv6 ingress. In
-    # that mode the target itself has no permitted IPv6 path, so Docker's
-    # private IPv6 ranges must not widen the OUTPUT guard either.
-    v6_output_scopes = shlex.quote(" ".join(bridge_subnets("v6") if v6 is not None else []))
-    return f"""#!/bin/sh
-set -eu
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
-marker={shlex.quote(marker)}
-lock_file=/run/wsl-proxyctl-killswitch.lock
-v4_chain={shlex.quote(killswitch_chain(p))}
-v6_chain={shlex.quote(killswitch_chain(p, True))}
-v4_forward_chain={shlex.quote(killswitch_chain(p) + "F")}
-v6_forward_chain={shlex.quote(killswitch_chain(p, True) + "F")}
-v4_global_chain={shlex.quote(killswitch_chain(p) + "M")}
-v6_global_chain={shlex.quote(killswitch_chain(p, True) + "M")}
-v4_ingress={shlex.quote(v4_address)}
-v4_port={v4_port}
-v6_ingress={shlex.quote(v6_address)}
-v6_port={v6_port or 0}
-mark={shlex.quote("0x" + f"{p['cookie']:x}")}
-bridges={bridge_words}
-v4_scopes={v4_scopes}
-v6_scopes={v6_scopes}
-v4_output_scopes={v4_output_scopes}
-v6_output_scopes={v6_output_scopes}
 
-ensure_chain() {{
-    tool=$1
-    chain=$2
-    if ! "$tool" -w 2 -S "$chain" >/dev/null 2>&1; then
-        "$tool" -w 2 -N "$chain" >/dev/null
-    fi
-}}
+# This small standalone program runs at boot even if Windows is unavailable.
+# Keep the installed filename for upgrades and removal of older guards.
+KILLSWITCH_RUNNER = r'''
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
 
-# Docker can remove a bridge between the network API read and the iptables
-# update. Treat a disappeared interface as a no-op for rules that reference it.
-rule_interfaces_present() {{
-    previous=
-    for argument in "$@"; do
-        if [ "$previous" = -i ] || [ "$previous" = -o ]; then
-            case "$argument" in
-                *+) ;;
-                *) [ -d "/sys/class/net/$argument" ] || return 1 ;;
-            esac
-        fi
-        previous=$argument
-    done
-    return 0
-}}
 
-# Insert the final DROP before the chain is hooked. The allow rules are then
-# inserted at position one, so a partial run remains fail-closed.
-ensure_guard_rule() {{
-    tool=$1
-    chain=$2
-    shift 2
-    rule_interfaces_present "$@" || return 0
-    if ! "$tool" -w 2 -C "$chain" "$@" >/dev/null 2>&1; then
-        if ! "$tool" -w 2 -I "$chain" 1 "$@" >/dev/null 2>&1; then
-            rule_interfaces_present "$@" || return 0
-            return 1
-        fi
-    fi
-}}
+def command(tool, *args, data=None):
+    # Legacy-table warnings on successful reads would flood the boot journal.
+    result = subprocess.run([tool, *args], input=data, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=3,
+                            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+    if result.returncode:
+        raise RuntimeError(tool + ": " + result.stderr.strip()[:800])
+    return result.stdout
 
-ensure_jump() {{
-    tool=$1
-    chain=$2
-    shift 2
-    if ! "$tool" -w 2 -C OUTPUT "$@" >/dev/null 2>&1; then
-        "$tool" -w 2 -I OUTPUT 1 "$@" >/dev/null
-    fi
-}}
 
-ensure_forward_jump() {{
-    tool=$1
-    chain=$2
-    bridge=$3
-    # Keep the guard in front of Docker's filter rules. Docker may rebuild its
-    # FORWARD chain after a daemon restart, so a present-but-displaced hook is
-    # removed and inserted at position one on every pass.
-    case "$bridge" in
-        *+) ;;
-        *) [ -d "/sys/class/net/$bridge" ] || return 0 ;;
-    esac
-    while "$tool" -w 2 -C FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
-        if ! "$tool" -w 2 -D FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; then
-            case "$bridge" in
-                *+) ;;
-                *) [ -d "/sys/class/net/$bridge" ] || return 0 ;;
-            esac
-            "$tool" -w 2 -C FORWARD -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1 || break
-            return 1
-        fi
-    done
-    case "$bridge" in
-        *+) ;;
-        *) [ -d "/sys/class/net/$bridge" ] || return 0 ;;
-    esac
-    if ! "$tool" -w 2 -I FORWARD 1 -i "$bridge" -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; then
-        case "$bridge" in
-            *+) ;;
-            *) [ -d "/sys/class/net/$bridge" ] || return 0 ;;
-        esac
-        return 1
-    fi
-}}
+def transaction(table, spec, saved, remove=False, rebind=False):
+    # A --noflush restore redefines only explicitly declared user chains.
+    # Deletions and insertions of our hooks commit together with those chains.
+    chains = spec["chains"]
+    existing = set()
+    contents = {name: [] for name in chains}
+    hooks = []
+    ahead = set()
+    displaced = False
+    for line in saved.splitlines():
+        if line.startswith(":"):
+            existing.add(line[1:].split()[0])
+        if not line.startswith("-A "):
+            continue
+        _, name, args = line.split(" ", 2)
+        if name in chains:
+            contents[name].append(args)
+        elif name in ("OUTPUT", "FORWARD"):
+            line = line.replace('--path "/"', '--path /')
+            if line in spec["hooks"] or (
+                table == "filter" and
+                re.fullmatch(r"-A FORWARD -i (?:[A-Za-z0-9_.-]{1,15}|br\+) -m comment --comment "
+                             + re.escape(MARKER) + r" -j " + re.escape(spec["forward_chain"]), line)
+            ):
+                hooks.append(line)
+                displaced |= name in ahead
+            else:
+                ahead.add(name)
 
-# Docker can remove a bridge before the network synchronizer sees it. Remove
-# every hook owned by this guard by marker, including hooks whose old bridge
-# interface no longer exists. `iptables -C` cannot match an unknown -i value,
-# so read the exact saved rule and delete that rule as argv tokens.
-remove_forward_jumps() {{
-    tool=$1
-    chain=$2
-    while :; do
-        rule=$("$tool" -w 2 -S FORWARD 2>/dev/null | grep "$marker" | grep -- "-j $chain" | sed -n '1s/^-A FORWARD //p')
-        [ -n "$rule" ] || break
-        set -f
-        set -- $rule
-        set +f
-        if ! "$tool" -w 2 -D FORWARD "$@" >/dev/null 2>&1; then
-            # The bridge may have disappeared after -S read the rule. Docker
-            # owns the interface lifecycle, so a missing rule is already the
-            # desired state. Re-read before treating an actual iptables error
-            # as fatal.
-            retry=$("$tool" -w 2 -S FORWARD 2>/dev/null | grep "$marker" | grep -- "-j $chain" | sed -n '1s/^-A FORWARD //p')
-            [ -n "$retry" ] || continue
-            return 1
-        fi
-    done
-}}
+    wanted = [] if remove else spec["hooks"]
+    def ordered(lines):
+        return sorted(lines, key=lambda line: line.split()[1])
 
-ensure_table_chain() {{
-    tool=$1
-    chain=$2
-    if ! "$tool" -w 2 -t mangle -S "$chain" >/dev/null 2>&1; then
-        "$tool" -w 2 -t mangle -N "$chain" >/dev/null
-    fi
-}}
+    # After a distro restart the saved --path / can refer to an old cgroup
+    # namespace in the shared network stack. Resolve it again at service start.
+    replace = (rebind and table == "filter") or displaced or ordered(hooks) != ordered(wanted)
+    changes = []
+    if not remove:
+        for name, rules in chains.items():
+            if name not in existing or contents[name] != rules:
+                changes.append(f":{name} - [0:0]")
+    if replace:
+        changes.extend("-D " + line[3:] for line in hooks)
+    for name, rules in chains.items():
+        if remove:
+            if name in existing:
+                changes.extend([f"-F {name}", f"-X {name}"])
+        elif name not in existing or contents[name] != rules:
+            changes.extend(f"-A {name} {rule}" for rule in rules)
+    if replace:
+        for line in reversed(wanted):
+            _, name, args = line.split(" ", 2)
+            changes.append(f"-I {name} 1 {args}")
+    if not changes:
+        return ""
+    return "\n".join(["*" + table, *changes, "COMMIT", ""])
 
-ensure_table_rule() {{
-    tool=$1
-    chain=$2
-    shift 2
-    rule_interfaces_present "$@" || return 0
-    if ! "$tool" -w 2 -t mangle -C "$chain" "$@" >/dev/null 2>&1; then
-        if ! "$tool" -w 2 -t mangle -I "$chain" 1 "$@" >/dev/null 2>&1; then
-            rule_interfaces_present "$@" || return 0
-            return 1
-        fi
-    fi
-}}
 
-# This hook lives in mangle/FORWARD, which Docker does not rewrite. It blocks
-# every forwarded packet entering from a non-eth0 interface, including a new
-# custom Docker bridge that has not reached the network synchronizer yet.
-ensure_global_jump() {{
-    tool=$1
-    chain=$2
-    while "$tool" -w 2 -t mangle -C FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
-        if ! "$tool" -w 2 -t mangle -D FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; then
-            "$tool" -w 2 -t mangle -C FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1 || break
-            return 1
-        fi
-    done
-    "$tool" -w 2 -t mangle -I FORWARD 1 ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null
-}}
+def reconcile(mode):
+    # Lock the stable directory inode, then read the atomically replaced policy.
+    # A watcher that started earlier cannot put an obsolete allowlist back.
+    path = os.path.abspath(__file__)
+    lock = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(path, encoding="ascii") as f:
+            f.readline()
+            if f.readline().strip() != "MARKER = " + repr(MARKER):
+                raise RuntimeError("guard owner changed")
+            policy = json.loads(f.readline()[2:])
+        for tool, tables in policy.items():
+            for table in (reversed(tables) if mode == "--remove" else tables):
+                spec = tables[table]
+                # On a cold boot an optional module can still be unavailable.
+                # Omit only the early local exception, never the blocking hook.
+                if table == "mangle" and not os.path.isdir("/sys/module/xt_physdev"):
+                    for name, rules in spec["chains"].items():
+                        spec["chains"][name] = [rule for rule in rules if "--physdev-is-bridged" not in rule]
 
-ensure_family() {{
-    tool=$1
-    chain=$2
-    loopback=$3
-    ingress=$4
-    port=$5
-    host_scopes=$6
-    ensure_chain "$tool" "$chain"
-    ensure_guard_rule "$tool" "$chain" -j DROP
-    ensure_guard_rule "$tool" "$chain" -d "$loopback" -j RETURN
-    ensure_guard_rule "$tool" "$chain" -o br+ -j RETURN
-    ensure_guard_rule "$tool" "$chain" -o docker0 -j RETURN
-    for scope in $host_scopes; do
-        ensure_guard_rule "$tool" "$chain" -d "$scope" -j RETURN
-    done
-    if [ -n "$ingress" ] && [ "$port" != 0 ]; then
-        for protocol in tcp udp; do
-            ensure_guard_rule "$tool" "$chain" -d "$ingress" -p "$protocol" -m "$protocol" --dport "$port" \
-                -m conntrack --ctstate DNAT --ctdir ORIGINAL -j RETURN
-        done
-    fi
-    ensure_jump "$tool" "$chain" -m cgroup --path / -m comment --comment "$marker" -j "$chain"
-}}
+                def check(rebind=False):
+                    saved = command(tool + "-save", "-t", table)
+                    return transaction(table, spec, saved, mode == "--remove", rebind)
 
-ensure_forward_family() {{
-    tool=$1
-    chain=$2
-    ingress=$3
-    port=$4
-    scopes=$5
-    ensure_chain "$tool" "$chain"
-    remove_forward_jumps "$tool" "$chain"
-    ensure_guard_rule "$tool" "$chain" -j DROP
-    # A new Docker bridge can carry same-bridge traffic before the Docker API
-    # watcher reports its concrete name. These local wildcard permits prevent
-    # that traffic from waiting for a 30-second network refresh. They cannot
-    # match a bridge-to-eth0 path, so external traffic remains fail-closed.
-    ensure_guard_rule "$tool" "$chain" -i br+ -m conntrack --ctdir REPLY -j ACCEPT
-    ensure_guard_rule "$tool" "$chain" -i br+ -o br+ -j ACCEPT
-    ensure_guard_rule "$tool" "$chain" -i docker0 -m conntrack --ctdir REPLY -j ACCEPT
-    ensure_guard_rule "$tool" "$chain" -i docker0 -o docker0 -j ACCEPT
-    ensure_forward_jump "$tool" "$chain" br+
-    ensure_forward_jump "$tool" "$chain" docker0
-    for bridge in $bridges; do
-        # These are self-contained filter permits. Docker may temporarily
-        # remove DOCKER-FORWARD while a new network is being created, so a
-        # RETURN here would fall through to FORWARD's DROP policy and break
-        # same-bridge services such as PgBouncer to PostgreSQL.
-        ensure_guard_rule "$tool" "$chain" -i "$bridge" -m conntrack --ctdir REPLY -j ACCEPT
-        ensure_guard_rule "$tool" "$chain" -i "$bridge" -o "$bridge" -j ACCEPT
-        for scope in $scopes; do
-            ensure_guard_rule "$tool" "$chain" -i "$bridge" -d "$scope" -j ACCEPT
-        done
-        if [ -n "$ingress" ] && [ "$port" != 0 ]; then
-            for protocol in tcp udp; do
-                ensure_guard_rule "$tool" "$chain" -i "$bridge" -d "$ingress" -p "$protocol" -m "$protocol" --dport "$port" \
-                    -m conntrack --ctstate DNAT --ctdir ORIGINAL -j ACCEPT
-            done
-        fi
-        ensure_forward_jump "$tool" "$chain" "$bridge"
-    done
-}}
+                change = check(mode == "--rebind")
+                if change:
+                    if mode == "--check":
+                        raise RuntimeError("guard drift: " + tool + " " + table)
+                    command(tool + "-restore", "--wait", "2", "--noflush", data=change)
+                    if check():
+                        raise RuntimeError("guard verification failed: " + tool + " " + table)
+    finally:
+        os.close(lock)
 
-ensure_global_family() {{
-    tool=$1
-    chain=$2
-    ingress=$3
-    port=$4
-    scopes=$5
-    ensure_table_chain "$tool" "$chain"
-    ensure_table_rule "$tool" "$chain" -j DROP
-    ensure_table_rule "$tool" "$chain" -m conntrack --ctdir REPLY -j RETURN
-    for protocol in tcp udp; do
-        ensure_table_rule "$tool" "$chain" -p "$protocol" -m conntrack --ctstate ESTABLISHED,RELATED \
-            -m connmark --mark "$mark" -j RETURN
-        if [ -n "$ingress" ] && [ "$port" != 0 ]; then
-            ensure_table_rule "$tool" "$chain" -d "$ingress" -p "$protocol" -m "$protocol" --dport "$port" \
-                -m conntrack --ctstate DNAT --ctdir ORIGINAL -m connmark --mark "$mark" -j RETURN
-        fi
-    done
-    for scope in $scopes; do
-        ensure_table_rule "$tool" "$chain" -d "$scope" -j RETURN
-    done
-    ensure_table_rule "$tool" "$chain" -i br+ -o br+ -j RETURN
-    ensure_table_rule "$tool" "$chain" -i docker0 -o docker0 -j RETURN
-    if [ "$tool" = /usr/sbin/iptables-nft ]; then
-{v4_bridge_scopes}
-    else
-{v6_bridge_scopes}
-    fi
-    ensure_global_jump "$tool" "$chain"
-}}
 
-run_locked() {{
-    if command -v flock >/dev/null 2>&1; then
-        ( flock -x 9; "$@" ) 9>"$lock_file"
-    else
-        "$@"
-    fi
-}}
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        while True:
+            reconcile("--once")
+            time.sleep(1)
+    elif sys.argv[1:] in (["--once"], ["--remove"], ["--check"], ["--rebind"]):
+        reconcile(sys.argv[1])
+    else:
+        sys.exit(2)
+'''
 
-remove_family() {{
-    tool=$1
-    chain=$2
-    while "$tool" -w 2 -C OUTPUT -m cgroup --path / -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
-        "$tool" -w 2 -D OUTPUT -m cgroup --path / -m comment --comment "$marker" -j "$chain" >/dev/null
-    done
-    if "$tool" -w 2 -S "$chain" >/dev/null 2>&1; then
-        "$tool" -w 2 -F "$chain" >/dev/null
-        "$tool" -w 2 -X "$chain" >/dev/null
-    fi
-}}
 
-remove_forward_family() {{
-    tool=$1
-    chain=$2
-    remove_forward_jumps "$tool" "$chain"
-    if "$tool" -w 2 -S "$chain" >/dev/null 2>&1; then
-        "$tool" -w 2 -F "$chain" >/dev/null
-        "$tool" -w 2 -X "$chain" >/dev/null
-    fi
-}}
+def killswitch_script(p, networks=None):
+    policy = {tool: killswitch_tables(p, networks, ipv6)
+              for tool, ipv6 in (("iptables-nft", False), ("ip6tables-nft", True))}
+    return ("#!/usr/bin/python3 -I\n"
+            f"MARKER = {killswitch_id(p)!r}\n"
+            f"# {json.dumps(policy, separators=(',', ':'))}\n" + KILLSWITCH_RUNNER)
 
-remove_global_family() {{
-    tool=$1
-    chain=$2
-    while "$tool" -w 2 -t mangle -C FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null 2>&1; do
-        "$tool" -w 2 -t mangle -D FORWARD ! -i eth0 -m comment --comment "$marker" -j "$chain" >/dev/null
-    done
-    if "$tool" -w 2 -t mangle -S "$chain" >/dev/null 2>&1; then
-        "$tool" -w 2 -t mangle -F "$chain" >/dev/null
-        "$tool" -w 2 -t mangle -X "$chain" >/dev/null
-    fi
-}}
 
-once() {{
-    ensure_family /usr/sbin/iptables-nft "$v4_chain" 127.0.0.0/8 "$v4_ingress/32" "$v4_port" "$v4_output_scopes"
-    ensure_forward_family /usr/sbin/iptables-nft "$v4_forward_chain" "$v4_ingress/32" "$v4_port" "$v4_scopes"
-    ensure_global_family /usr/sbin/iptables-nft "$v4_global_chain" "$v4_ingress/32" "$v4_port" "$v4_scopes"
-    if command -v ip6tables-nft >/dev/null 2>&1; then
-        ensure_family /usr/sbin/ip6tables-nft "$v6_chain" ::1/128 "$v6_ingress${{v6_ingress:+/128}}" "$v6_port" "$v6_output_scopes"
-        ensure_forward_family /usr/sbin/ip6tables-nft "$v6_forward_chain" "$v6_ingress${{v6_ingress:+/128}}" "$v6_port" "$v6_scopes"
-        ensure_global_family /usr/sbin/ip6tables-nft "$v6_global_chain" "$v6_ingress${{v6_ingress:+/128}}" "$v6_port" "$v6_scopes"
-    fi
-}}
-
-remove_all() {{
-        remove_family /usr/sbin/iptables-nft "$v4_chain"
-        remove_forward_family /usr/sbin/iptables-nft "$v4_forward_chain"
-        remove_global_family /usr/sbin/iptables-nft "$v4_global_chain"
-        if command -v ip6tables-nft >/dev/null 2>&1; then
-            remove_family /usr/sbin/ip6tables-nft "$v6_chain"
-            remove_forward_family /usr/sbin/ip6tables-nft "$v6_forward_chain"
-            remove_global_family /usr/sbin/ip6tables-nft "$v6_global_chain"
-        fi
-}}
-
-case "${{1:-watch}}" in
-    --once) run_locked once ;;
-    --remove) run_locked remove_all ;;
-    *)
-        while :; do
-            run_locked once
-            sleep 1
-        done
-        ;;
-esac
-"""
+def killswitch_complete(p):
+    if not p.get("system_dns") or not os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    # A legacy shell guard treats unknown options as watch mode. Never run
+    # it for a read-only inspection.
+    if not killswitch_owned(p) or not read_text(KILLSWITCH_SCRIPT).startswith("#!/usr/bin/python3 -I\n"):
+        return False
+    try:
+        run([KILLSWITCH_SCRIPT, "--check"])
+        run(["systemctl", "is-active", "--quiet", "wsl-proxyctl-killswitch.service"])
+    except Failure:
+        return False
+    return True
 
 
 def write_owned_file(path, content, mode):
@@ -2184,11 +2007,12 @@ def install_killswitch(p, networks=None):
 Description=Fail-closed WSL proxy network guard
 DefaultDependencies=no
 After=local-fs.target systemd-modules-load.service
-Before=sysinit.target network.target shutdown.target
+Before=sysinit.target network.target docker.service shutdown.target
 Conflicts=shutdown.target
 
 [Service]
 Type=simple
+ExecStartPre=/etc/wsl-proxyctl/killswitch.sh --rebind
 ExecStart=/etc/wsl-proxyctl/killswitch.sh
 Restart=always
 RestartSec=1
@@ -2221,10 +2045,13 @@ def refresh_killswitch(p, networks):
         raise Failure("killswitch_existing_owner_mismatch")
     if marker not in read_text(KILLSWITCH_UNIT):
         raise Failure("killswitch_existing_owner_mismatch")
-    write_owned_file(KILLSWITCH_SCRIPT, killswitch_script(p, networks), 0o755)
+    script = killswitch_script(p, networks)
+    if not os.path.exists(KILLSWITCH_SCRIPT) or read_text(KILLSWITCH_SCRIPT) != script.strip():
+        write_owned_file(KILLSWITCH_SCRIPT, script, 0o755)
     run([KILLSWITCH_SCRIPT, "--once"])
-    run(["systemctl", "daemon-reload"])
-    run(["systemctl", "restart", "wsl-proxyctl-killswitch.service"])
+    # The service reads the current policy under the directory lock. Do not
+    # restart the watcher or reload all systemd units for each Docker change.
+    run(["systemctl", "start", "wsl-proxyctl-killswitch.service"])
 
 
 def remove_killswitch(p):
@@ -2232,6 +2059,10 @@ def remove_killswitch(p):
         return
     if not os.path.exists(KILLSWITCH_SCRIPT) and not os.path.exists(KILLSWITCH_UNIT):
         return
+    for path in (KILLSWITCH_SCRIPT, KILLSWITCH_UNIT):
+        if os.path.exists(path) and (os.path.islink(path) or killswitch_id(p) not in read_text(path)):
+            raise Failure("killswitch_existing_owner_mismatch")
+    require(os.path.isfile(KILLSWITCH_SCRIPT), "killswitch_missing_remove_script")
     if os.path.exists(KILLSWITCH_UNIT):
         run(["systemctl", "disable", "--now", "wsl-proxyctl-killswitch.service"])
     if os.path.exists(KILLSWITCH_SCRIPT):
@@ -2958,6 +2789,10 @@ def execute(request):
                     # same place: nobody's accept ahead of them lets traffic
                     # past (decision 41), so there is no position to check.
                     complete = rules_complete(p, present, rules, ipv6_rules) and not old
+                    if complete and identity_matches:
+                        # The private rules alone cannot fence an unknown bridge.
+                        # A missing guard must not be reported as a healthy takeover.
+                        complete = killswitch_complete(p)
                     ownership = {
                         "identity_matches": identity_matches,
                         "rules_present": present or any(rules.values()) or bool(ipv6_rules and any(ipv6_rules.values())) or old,
@@ -3087,7 +2922,8 @@ def execute(request):
                         lines = [["-I", rule[1], "1", *rule[2:]] for rule in reversed(rules_here)]
                         if lines:
                             transaction(table, lines, ipv6=ipv6)
-                refresh_killswitch(p, wanted)
+                if guard_networks != wanted:
+                    refresh_killswitch(p, wanted)
                 added, removed = set(), set()
                 for ipv6, removals, additions in changes:
                     removed.update(network_rule_owner(p, rule, ipv6) for _, rule in removals)

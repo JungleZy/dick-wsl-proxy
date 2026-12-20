@@ -910,47 +910,100 @@ class FirewallTests(unittest.TestCase):
         self.assertTrue(present)
         self.assertTrue(kernel.rules_complete(p, present, rules, rules6))
 
-    def test_killswitch_output_guard_allows_only_managed_docker_subnets(self):
+    def test_killswitch_output_binds_each_subnet_to_its_own_bridge(self):
         p = comprehensive_plan()
-        p["ipv6"] = {"guest": "2001:db8:1::2", "ingress": "[fe80::1%2]:43771"}
         networks = {
             "docker0": {"v4": ["172.17.0.0/16"], "v6": []},
-            "br-acc14c99a879": {"v4": ["172.18.0.0/16", "not-a-network"], "v6": ["fd00:1234::/64"]},
+            "br-acc14c99a879": {"v4": ["11.200.74.0/24", "not-a-network"], "v6": ["fd00:1234::/64"]},
             "eth0": {"v4": ["192.0.2.0/24"], "v6": []},
         }
+        def output(ipv6):
+            return kernel.killswitch_tables(p, networks, ipv6)["filter"]["chains"][kernel.killswitch_chain(p, ipv6)]
+
+        self.assertEqual([rule for rule in output(False) if "-o " in rule and "-o lo " not in rule], [
+            "-d 11.200.74.0/24 -o br-acc14c99a879 -j RETURN",
+            "-d 172.17.0.0/16 -o docker0 -j RETURN",
+        ])
+        self.assertEqual(output(True), ["-d ::1/128 -o lo -j RETURN", "-j DROP"])
+        p["ipv6"] = {"guest": "2001:db8:1::2", "ingress": "[fe80::1%2]:43771"}
+        self.assertIn("-d fd00:1234::/64 -o br-acc14c99a879 -j RETURN", output(True))
+        del networks["br-acc14c99a879"]
+        self.assertFalse(any("11.200.74" in rule for rule in output(False)))
+        self.assertFalse(any("fd00:" in rule for rule in output(True)))
+
+    def test_forward_guard_respects_docker_isolation_and_demands_redirect_proof(self):
+        p = comprehensive_plan()
+        p["ipv6"] = {"guest": "2001:db8:1::2", "ingress": "[fe80::1%2]:43771"}
+        for ipv6 in (False, True):
+            with patch.object(kernel.os.path, "isdir", return_value=True):
+                tables = kernel.killswitch_tables(p, {"br-left": {}, "br-right": {}}, ipv6)
+            for spec in tables.values():
+                for rules in spec["chains"].values():
+                    self.assertEqual(rules[-1], "-j DROP")
+                    for rule in rules[:-1]:
+                        self.assertTrue(rule.endswith("-j RETURN"), rule)
+                        if "--dport" in rule:
+                            self.assertIn("--ctstate DNAT --ctdir ORIGINAL", rule)
+                            self.assertIn("--mark 0x12345678", rule)
+                        if "-i " in rule:
+                            tokens = rule.split()
+                            self.assertEqual(tokens[tokens.index("-i") + 1], tokens[tokens.index("-o") + 1])
+                            if "+" in rule:
+                                self.assertIn("--physdev-is-bridged", rule)
+            self.assertFalse(any("br+" in hook for hook in tables["filter"]["hooks"]))
+            self.assertEqual(len(tables["mangle"]["hooks"]), 1)
+
+    def test_guard_reconciles_only_owned_chains_and_hooks_in_one_commit(self):
+        p = comprehensive_plan()
+        networks = {"br-current": {"v4": ["172.21.0.0/16"], "v6": []}}
         script = kernel.killswitch_script(p, networks)
-        self.assertIn("v4_output_scopes='172.17.0.0/16 172.18.0.0/16'", script)
-        self.assertIn("v6_output_scopes=fd00:1234::/64", script)
-        self.assertIn('for scope in $host_scopes; do', script)
-        self.assertIn('ensure_guard_rule "$tool" "$chain" -d "$scope" -j RETURN', script)
-        self.assertIn('remove_forward_jumps "$tool" "$chain"', script)
-        self.assertIn('rule=$("$tool" -w 2 -S FORWARD', script)
-        self.assertIn('"$tool" -w 2 -D FORWARD "$@"', script)
-        self.assertIn('lock_file=/run/wsl-proxyctl-killswitch.lock', script)
-        self.assertIn('( flock -x 9; "$@" ) 9>"$lock_file"', script)
-        self.assertIn('rule_interfaces_present "$@" || return 0', script)
-        self.assertIn('[ -d "/sys/class/net/$bridge" ] || return 0', script)
-        self.assertIn('ensure_guard_rule "$tool" "$chain" -i "$bridge" -o "$bridge" -j ACCEPT', script)
-        self.assertIn('-m conntrack --ctstate DNAT --ctdir ORIGINAL -j ACCEPT', script)
-        self.assertIn('ensure_forward_jump "$tool" "$chain" br+', script)
-        self.assertIn('ensure_guard_rule "$tool" "$chain" -i br+ -o br+ -j ACCEPT', script)
-        self.assertIn('ensure_guard_rule "$tool" "$chain" -o br+ -j RETURN', script)
-        self.assertIn('ensure_table_rule "$tool" "$chain" -i br+ -o br+ -j RETURN', script)
-        self.assertNotIn('-i br+ -o eth0 -j ACCEPT', script)
-        self.assertNotIn('-i br+ -o eth0 -j RETURN', script)
-        self.assertIn(
-            'ensure_family /usr/sbin/iptables-nft "$v4_chain" 127.0.0.0/8 "$v4_ingress/32" "$v4_port" "$v4_output_scopes"',
-            script,
-        )
-        self.assertIn(
-            'ensure_family /usr/sbin/ip6tables-nft "$v6_chain" ::1/128 "$v6_ingress${v6_ingress:+/128}" "$v6_port" "$v6_output_scopes"',
-            script,
-        )
-        self.assertIn('-i docker0 -d 172.17.0.0/16 -j RETURN', script)
-        self.assertNotIn('-i docker0 -d 172.18.0.0/16 -j RETURN', script)
-        self.assertNotIn('192.0.2.0/24', script)
-        blocked_ipv6_script = kernel.killswitch_script(comprehensive_plan(), networks)
-        self.assertIn("v6_output_scopes=''", blocked_ipv6_script)
+        namespace = {"__name__": "guard_test"}
+        exec(compile(script, "guard", "exec"), namespace)
+        transaction = namespace["transaction"]
+        spec = kernel.killswitch_tables(p, networks, False)["filter"]
+        output, forward = spec["chains"]
+        hook, bridge = spec["hooks"]
+        stale = bridge.replace("br-current", "br-old")
+        foreign = stale.replace("12345678", "88888888")
+        other = ["-A FORWARD -j DOCKER-USER", "-A FORWARD -j DOCKER-FORWARD", foreign]
+        contents = [f"-A {name} {rule}" for name, rules in spec["chains"].items() for rule in rules]
+        base = [":FORWARD DROP [0:0]", f":{output} - [0:0]", f":{forward} - [0:0]"]
+        clean = "\n".join([*base, bridge, *other, hook.replace("--path /", '--path "/"'), *contents])
+        self.assertEqual(transaction("filter", spec, clean), "")
+        rebind = transaction("filter", spec, clean, rebind=True)
+        self.assertIn(hook.replace("-A OUTPUT", "-D OUTPUT"), rebind)
+        self.assertIn(hook.replace("-A OUTPUT", "-I OUTPUT 1"), rebind)
+        self.assertEqual(rebind.count("COMMIT"), 1)
+        changed = clean.replace(bridge, stale).replace("-o br-current", "-o br-old")
+        update = transaction("filter", spec, changed)
+        self.assertIn(stale.replace("-A ", "-D "), update)
+        self.assertIn(bridge.replace("-A FORWARD", "-I FORWARD 1"), update)
+        self.assertEqual(update.count("COMMIT"), 1)
+        self.assertIn(f":{output} - [0:0]", update)
+        self.assertNotIn("-o br-old", update)
+        remove = transaction("filter", spec, clean, True)
+        self.assertIn(f"-X {forward}", remove)
+        self.assertIn(f"-X {output}", remove)
+        for document in (remove, update):
+            for forbidden in ("DOCKER-", "88888888", "-F FORWARD", "-P FORWARD", ":FORWARD"):
+                self.assertNotIn(forbidden, document)
+        self.assertEqual(transaction("filter", spec, "\n".join(other), True), "")
+
+    def test_guard_check_never_launches_the_old_shell_watcher(self):
+        p = comprehensive_plan()
+        with (
+            patch.dict(os.environ, WSL_DISTRO_NAME="test-target"),
+            patch.object(kernel, "killswitch_owned", return_value=True),
+            patch.object(kernel, "read_text", return_value="#!/bin/sh\n") as read,
+            patch.object(kernel, "run") as run,
+        ):
+            self.assertFalse(kernel.killswitch_complete(p))
+            run.assert_not_called()
+            read.return_value = kernel.killswitch_script(p)
+            self.assertTrue(kernel.killswitch_complete(p))
+            self.assertEqual(run.call_args_list[0].args[0], [kernel.KILLSWITCH_SCRIPT, "--check"])
+            run.side_effect = kernel.Failure("guard drift")
+            self.assertFalse(kernel.killswitch_complete(p))
 
     def test_other_generations_foreign_cgroup_shapes_are_not_parsed(self):
         for p in (plan(), comprehensive_plan()):
