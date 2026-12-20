@@ -39,19 +39,18 @@ use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_SHARE_READ, GetFileAttributesW, GetFullPathNameW,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
 use windows_sys::core::PWSTR;
 use zip::ZipArchive;
 
+mod desktop_process;
 mod portable;
+use desktop_process::assert_gui_closed;
+pub use desktop_process::current_process_creation_time;
 pub use portable::check_upgrade_target;
 
 const PRODUCT: &str = "wsl-proxy";
@@ -69,7 +68,6 @@ const ROOT_NAMES: &[&str] = &[
 const OPTIONAL_ROOT_NAMES: &[&str] = &["LICENSE"];
 const HELPER_TIMEOUT: Duration = Duration::from_secs(15);
 const GUI_TIMEOUT: Duration = Duration::from_secs(120);
-const PROCESS_IMAGE_LIMIT: usize = 32_768;
 const FILE_WRITE_MASK: u32 = 0xD0156;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +137,7 @@ struct UpgradeArgs {
     install_dir: PathBuf,
     result: PathBuf,
     desktop_pid: u32,
+    desktop_created: Option<u64>,
     version: String,
     from: String,
 }
@@ -229,6 +228,7 @@ fn parse_upgrade_args(args: &[String]) -> Result<UpgradeArgs, String> {
                 | "install-dir"
                 | "result"
                 | "desktop-pid"
+                | "desktop-created"
                 | "version"
                 | "from"
         ) {
@@ -255,11 +255,19 @@ fn parse_upgrade_args(args: &[String]) -> Result<UpgradeArgs, String> {
         zip: path("zip")?,
         sha256: text("sha256")?,
         staging: path("staging")?,
-        install_dir: path("install-dir")?,
+        // Match the desktop image using the same absolute Win32 path as the
+        // install transaction, including when the helper changes directory.
+        install_dir: normalize_path(&path("install-dir")?)?,
         result: path("result")?,
         desktop_pid: text("desktop-pid")?
             .parse()
-            .map_err(|_| "--desktop-pid 无效".to_owned())?,
+            .ok()
+            .filter(|pid| *pid != 0)
+            .ok_or("--desktop-pid 无效")?,
+        desktop_created: values
+            .get("desktop-created")
+            .map(|stamp| stamp.parse().map_err(|_| "--desktop-created 无效"))
+            .transpose()?,
         version: text("version")?,
         from: text("from")?,
     })
@@ -1693,64 +1701,6 @@ fn start_maintenance(package: &Package, parent: &Path) -> Result<Gate, String> {
     })
 }
 
-fn assert_gui_closed(target: &Path) -> Result<(), String> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot.is_null() || snapshot == (-1isize as HANDLE) {
-        return Err(format!(
-            "读取进程列表失败：{}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let result = (|| unsafe {
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut has = Process32FirstW(snapshot, &mut entry) != 0;
-        while has {
-            let end = entry
-                .szExeFile
-                .iter()
-                .position(|value| *value == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-            if name.eq_ignore_ascii_case("wsl-proxy-desktop.exe") {
-                let process =
-                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-                if !process.is_null() {
-                    let mut buffer = vec![0u16; PROCESS_IMAGE_LIMIT];
-                    let mut length = buffer.len() as u32;
-                    if QueryFullProcessImageNameW(
-                        process,
-                        0, // Win32 drive-letter path, like the target.
-                        buffer.as_mut_ptr(),
-                        &mut length,
-                    ) != 0
-                    {
-                        let image =
-                            PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize]));
-                        if image
-                            .parent()
-                            .is_some_and(|parent| same_path(parent, target))
-                        {
-                            windows_sys::Win32::Foundation::CloseHandle(process);
-                            return Err(format!(
-                                "请先显式关闭安装目录中的桌面窗口（PID {}），安装器不会杀进程",
-                                entry.th32ProcessID
-                            ));
-                        }
-                    }
-                    windows_sys::Win32::Foundation::CloseHandle(process);
-                }
-            }
-            has = Process32NextW(snapshot, &mut entry) != 0;
-        }
-        Ok(())
-    })();
-    unsafe { windows_sys::Win32::Foundation::CloseHandle(snapshot) };
-    result
-}
-
 fn recover_transaction(target: &Path, gate: &mut Gate) -> Result<(), String> {
     let tx = read_transaction(target)?;
     gate.assert_live()?;
@@ -1871,25 +1821,6 @@ fn save_result(
     drop(file);
     fs::rename(&temporary, path).map_err(|e| e.to_string())?;
     Ok(())
-}
-
-fn wait_process(pid: u32, timeout: Duration) -> Result<(), String> {
-    let started = Instant::now();
-    loop {
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(87) || error.raw_os_error() == Some(6) {
-                return Ok(());
-            }
-        } else {
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-        }
-        if started.elapsed() >= timeout {
-            return Err("桌面窗口两分钟内没有退出，未安装".into());
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
 }
 
 fn extract_zip(zip_path: &Path, package: &Path) -> Result<(), String> {
@@ -2038,6 +1969,7 @@ fn run_install(
     )?;
     let result = (|| {
         gate.assert_live()?;
+        assert_gui_closed(&target)?;
         assert_no_reparse(&target)?;
         if recover {
             recover_transaction(&target, &mut gate)?;
@@ -2206,10 +2138,9 @@ fn validate_cache(args: &UpgradeArgs) -> Result<(), String> {
     let staging = normalize_path(&args.staging)?;
     security::assert_owned(&staging)?;
     let updates = staging.parent().ok_or("下载缓存没有父目录")?;
-    let target = normalize_path(&args.install_dir)?;
     let name = format!("wsl-proxy-{}-windows-x64.zip", args.version);
-    if overlaps(&staging, &target)
-        || overlaps(&normalize_path(&args.result)?, &target)
+    if overlaps(&staging, &args.install_dir)
+        || overlaps(&normalize_path(&args.result)?, &args.install_dir)
         || !same_path(&normalize_path(&args.zip)?, &staging.join(name))
         || !same_path(&normalize_path(&args.result)?, &updates.join("result.json"))
     {
@@ -2258,8 +2189,11 @@ fn bootstrap_upgrade_helper(args: UpgradeArgs) -> Result<(), String> {
     copy_program_file(&current, &helper)?;
     let _pin = pin_program(&helper, &sha256_file(&current)?)?;
     let mut command = Command::new(&helper);
+    command.arg("--upgrade-worker");
+    if let Some(created) = args.desktop_created {
+        command.arg("--desktop-created").arg(created.to_string());
+    }
     command
-        .arg("--upgrade-worker")
         .args([
             "--zip",
             &args.zip.to_string_lossy(),
@@ -2303,7 +2237,14 @@ fn upgrade_worker(mut args: UpgradeArgs) -> Result<(), String> {
         .join(format!("worker-{}", uuid::Uuid::new_v4().simple()));
     new_private_directory(&args.staging)?;
     let worker_result = (|| {
-        wait_process(args.desktop_pid, GUI_TIMEOUT)?;
+        desktop_process::wait_for_exit(
+            &args.install_dir,
+            args.desktop_pid,
+            args.desktop_created,
+            GUI_TIMEOUT,
+        )?;
+        // A new instance may have been opened while the original was closing.
+        assert_gui_closed(&args.install_dir)?;
         if compare_version(&args.version, &args.from)? != std::cmp::Ordering::Greater {
             return Err("一键升级只接受更高版本".into());
         }

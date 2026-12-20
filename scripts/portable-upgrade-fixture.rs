@@ -2,7 +2,7 @@
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::process;
+use std::process::{self, Command, Stdio};
 
 const VERSION: &str = env!("FIXTURE_VERSION");
 
@@ -21,6 +21,28 @@ fn main() {
     let mut input = String::new();
     match (name, env::args().nth(1).as_deref()) {
         (_, Some("--exited-pid")) => println!("{}", process::id()),
+        ("wsl-proxy-desktop.exe", Some("--handoff")) => {
+            // The installed helper makes and launches its independent worker.
+            // Keep this image live until the test releases our input pipe.
+            io::stdin().read_line(&mut input).unwrap();
+            let created: u64 = input.trim().parse().unwrap();
+            record("handoff");
+            Command::new(exe.with_file_name("wsl-proxy-installer.exe"))
+                .arg("--upgrade-helper")
+                .args(env::args_os().skip(2))
+                .arg("--desktop-pid")
+                .arg(process::id().to_string())
+                .arg("--desktop-created")
+                .arg(created.to_string())
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap();
+            io::stdin().read_line(&mut input).unwrap();
+        }
+        ("wsl-proxy-desktop.exe", Some("--reopen")) => {
+            record("reopened");
+            io::stdin().read_line(&mut input).unwrap();
+        }
         ("wsl-proxy-desktop.exe", None) => record("desktop"),
         ("wsl-proxyctl.exe", Some("--version")) => println!("wsl-proxyctl {VERSION}"),
         ("wsl-proxyctl.exe", Some("status")) => {

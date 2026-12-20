@@ -35,9 +35,30 @@ use protection::ProtectionWatch;
 /// active rows at once; beyond this many queued rows, new ones are counted and dropped.
 const CONNECTION_QUEUE: usize = 8192;
 
-/// How long a daemon being started waits for a busy controller lock; well
-/// inside the desktop's 15-second start deadline.
-const DAEMON_LOCK_WAIT: Duration = Duration::from_secs(10);
+/// Both the desktop and the installer allow 15 seconds for startup.
+const STARTUP_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+// A port custodian can briefly hold the lock during daemon startup. Likewise,
+// the retiring broker can still be flushing records after acknowledging an
+// idle shutdown. Maintenance must acquire the lock and recheck the journals.
+fn acquire_controller<T>(
+    command: &Command,
+    mut acquire: impl FnMut() -> Result<T, host::LockError>,
+) -> Result<T, host::LockError> {
+    let deadline = Instant::now() + STARTUP_LOCK_WAIT;
+    loop {
+        match acquire() {
+            #[cfg(windows)]
+            Err(host::LockError::Busy)
+                if matches!(command, Command::Daemon | Command::Maintenance)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            result => return result,
+        }
+    }
+}
 
 /// Decision 33 with no controller left: while no process holds this user's
 /// controller lock, the port custodian blocks the recorded target whose
@@ -263,24 +284,7 @@ fn run(mut command: Command) -> Result<u8, Failure> {
             .map_err(|e| Failure::new("lease_worker", e))?;
         return Ok(0);
     }
-    // The port custodian of a lost takeover may hold the lock for the few
-    // seconds it blocks the target (decision 33): a daemon being started
-    // waits that out rather than fail as busy.
-    let acquire = || {
-        let deadline = Instant::now() + DAEMON_LOCK_WAIT;
-        loop {
-            match host::acquire() {
-                #[cfg(windows)]
-                Err(host::LockError::Busy)
-                    if matches!(command, Command::Daemon) && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                result => return result,
-            }
-        }
-    };
-    let _lock = acquire().map_err(|e| match e {
+    let _lock = acquire_controller(&command, host::acquire).map_err(|e| match e {
         #[cfg(windows)]
         host::LockError::Busy => Failure::new(
             "controller_busy",
@@ -473,6 +477,21 @@ fn maintenance_release(line: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{maintenance_release, without_bom};
+
+    #[cfg(windows)]
+    #[test]
+    fn maintenance_waits_for_shutdown_but_status_and_lock_errors_return_immediately() {
+        use super::{Command, acquire_controller, host::LockError};
+        let mut attempts = [Err(LockError::Busy), Ok(())].into_iter();
+        acquire_controller(&Command::Maintenance, || attempts.next().unwrap()).unwrap();
+        for (command, error) in [
+            (Command::Status, LockError::Busy),
+            (Command::Maintenance, LockError::Other("denied".into())),
+        ] {
+            let mut failure = Some(error);
+            assert!(acquire_controller::<()>(&command, || Err(failure.take().unwrap())).is_err());
+        }
+    }
 
     #[test]
     fn only_one_leading_bom_is_dropped_from_a_request() {

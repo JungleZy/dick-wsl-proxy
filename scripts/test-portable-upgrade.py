@@ -5,6 +5,7 @@ Run the native installer against isolated ZIP fixtures. Both application binarie
 are Rust process doubles. Neither can talk to the real desktop or controller.
 """
 import argparse
+from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -133,6 +134,76 @@ def managed_upgrade(worker, old, new):
     print("PASS managed upgrade with settings")
 
 
+def wait_for(predicate, description, timeout=20):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Timed out waiting for {description}")
+        time.sleep(0.05)
+
+
+def live_handoff(target, args, env, result, log, original, case, after):
+    """Exercise a retained process object, a reopened copy and PID reuse."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    desktop = target / PAYLOAD["desktop"]
+    staging = result.parent / "staging"
+
+    def start(*params):
+        # Closing stdin also lets a fixture exit on assertion failures.
+        return subprocess.Popen([desktop, *params], env=env, cwd=staging, stdin=subprocess.PIPE)
+
+    def retain(pid):
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        stack.callback(kernel.CloseHandle, wintypes.HANDLE(handle))
+        return wintypes.HANDLE(handle)
+
+    def assert_busy(process):
+        outcome = json.loads(result.read_bytes())
+        if process.poll() is not None or f"PID {process.pid}" not in outcome["output"]:
+            raise AssertionError(f"Expected refusal naming the running desktop: {outcome}")
+
+    with ExitStack() as stack:
+        with start("--handoff", *args) as old:
+            handle = retain(old.pid)
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            created = times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+            if case == "helper-pid-reused":
+                created -= 1  # Live PID, different creation time.
+            old.stdin.write(f"{created}\n".encode())
+            old.stdin.flush()
+            if case == "helper-pid-reused":
+                wait_for(result.is_file, "reused PID refusal")
+                assert_busy(old)
+                return
+
+            wait_for(lambda: any(staging.glob("worker-*")) or result.exists() or old.poll() is not None,
+                     "the installed helper's worker")
+            if case == "helper-reopened":
+                second = stack.enter_context(start("--reopen"))
+                wait_for(lambda: log.exists() and "reopened " in log.read_text(), "second desktop")
+            time.sleep(0.25)
+            if old.poll() is not None or result.exists() or any(staging.glob("worker-*/package")):
+                raise AssertionError("The worker did not wait for the running desktop")
+            check_tree(target, original)
+            old.stdin.close()
+            if old.wait(timeout=5) != 0:
+                raise AssertionError("Old desktop did not exit cleanly")
+            # The previous worker used the continued success of OpenProcess
+            # as proof that this already-exited desktop was still running.
+            retain(old.pid)
+        del old  # keep only the explicit handles until the upgrade completes
+        wait_for(result.is_file, "upgrade result with retained desktop handle")
+        if case == "helper-reopened":
+            assert_busy(second)
+        elif json.loads(result.read_bytes())["ok"]:
+            wait_for(lambda: f"desktop {after}" in log.read_text(), "desktop restart with retained handle", timeout=5)
+
+
 def exercise(worker, case, old, new, *, modify_only=False, previous_target=None):
     label = f"{case}-without-write-owner" if modify_only else case
     if previous_target is not None:
@@ -173,7 +244,8 @@ def exercise(worker, case, old, new, *, modify_only=False, previous_target=None)
         permissions = {p: owner_and_dacl(p) for p in [target.parent, target, *retained, *(target / n for n in DATA)]}
     before = json.loads(old["release.json"])["version"]
     after = json.loads(new["release.json"])["version"]
-    success = case in ("upgrade", "helper", "manual")
+    live = case in ("helper-live", "helper-reopened", "helper-pid-reused")
+    success = case in ("upgrade", "helper", "helper-live", "manual")
     result = root / "result.json"
     if case == "manual":
         source = root / "source"
@@ -193,40 +265,43 @@ def exercise(worker, case, old, new, *, modify_only=False, previous_target=None)
                     data += b"bad"
                 z.writestr(name, data)
         sha = "0" * 64 if case == "bad-hash" else digest(archive.read_bytes())
-        pid = subprocess.check_output([target / PAYLOAD["desktop"], "--exited-pid"], env=env, timeout=5).decode().strip()
-        action = "--upgrade-helper" if case == "helper" else "--upgrade-worker"
-        args = [action, "--zip", archive, "--sha256", sha, "--staging", staging,
-                "--install-dir", target, "--result", result, "--desktop-pid", pid, "--version", after, "--from", before]
+        # The same installation can be spelled differently than the Win32 image path.
+        install_dir = target.as_posix() if case == "helper-reopened" else target
+        args = ["--zip", archive, "--sha256", sha, "--staging", staging,
+                "--install-dir", install_dir, "--result", result, "--version", after, "--from", before]
+        if not live:
+            pid = subprocess.check_output([target / PAYLOAD["desktop"], "--exited-pid"], env=env, timeout=5).decode().strip()
+            action = "--upgrade-helper" if case == "helper" else "--upgrade-worker"
+            args = [action, *args, "--desktop-pid", pid]
         unrelated = staging / "package" / "unrelated.txt"
         unrelated.parent.mkdir()
         unrelated.write_bytes(b"keep previous recovery data")
-    program = target / INSTALLER if case == "helper" else worker
-    run = subprocess.run([program, *args], cwd=root, env=env, capture_output=True, encoding="utf-8", timeout=45)
-    if run.returncode and (success or not result.is_file()):
-        raise AssertionError(f"{case}: installer failed {run.returncode} {run.stdout} {run.stderr}")
+    if live:
+        live_handoff(target, args, env, result, log, original, case, after)
+    else:
+        program = target / INSTALLER if case == "helper" else worker
+        run = subprocess.run([program, *args], cwd=root, env=env, capture_output=True, encoding="utf-8", timeout=45)
+        if run.returncode and (success or not result.is_file()):
+            raise AssertionError(f"{case}: installer failed {run.returncode} {run.stdout} {run.stderr}")
     if case != "manual":
         if case == "helper":
-            for _ in range(400):
-                if result.is_file():
-                    break
-                time.sleep(0.05)
+            wait_for(result.is_file, "upgrade result")
         outcome = json.loads(result.read_bytes())
         if outcome["ok"] is not success or (success and outcome["stage"] != "installed"):
             raise AssertionError(f"{case}: {outcome}")
         if unrelated.read_bytes() != b"keep previous recovery data":
             raise AssertionError("Worker modified an unrelated cached directory")
     if case in ("upgrade", "helper"):
-        for _ in range(100):
-            if log.exists() and f"desktop {after}" in log.read_text():
-                break
-            time.sleep(0.05)
+        wait_for(lambda: log.exists() and f"desktop {after}" in log.read_text(), "updated desktop", timeout=5)
     events = log.read_text().splitlines() if log.exists() else []
     actions = [line.split()[0] for line in events]
     if success:
         if "shutdown" not in actions or f"maintenance {after}" not in events or f"release {after}" not in events:
             raise AssertionError(f"{case}: incomplete maintenance handshake {events}")
-        if case in ("upgrade", "helper") and events[-1] != f"desktop {after}":
+        if case in ("upgrade", "helper", "helper-live") and events[-1] != f"desktop {after}":
             raise AssertionError(f"Updated desktop was not reopened: {events}")
+    elif live and actions != (["handoff", "reopened"] if case == "helper-reopened" else ["handoff"]):
+        raise AssertionError(f"Controller contacted while a desktop was open: {events}")
     elif case == "busy" and actions != ["status"]:
         raise AssertionError(f"Expected a read-only check of the active broker: {events}")
     check_tree(target, {**new, **DATA} if success else original, retained)
@@ -260,7 +335,8 @@ def main():
         old = package(worker, current)
         new = package(worker, f"{major}.{minor}.{patch + 1}")
         managed_upgrade(worker, old, new)
-        for case in ("upgrade", "helper", "manual", "unrelated", "bad-marker", "tampered-old", "tampered-new", "busy", "bad-hash"):
+        for case in ("upgrade", "helper", "helper-live", "helper-reopened", "helper-pid-reused", "manual", "unrelated",
+                     "bad-marker", "tampered-old", "tampered-new", "busy", "bad-hash"):
             exercise(worker, case, old, new)
         exercise(worker, "downgrade", old, package(worker, "0.1.1"))
         exercise(worker, "manual", old, new, modify_only=True)

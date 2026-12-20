@@ -851,6 +851,8 @@ fn spawn_installer_helper(upgrade: PreparedUpgrade, version: Version) -> Result<
         .arg(updates_dir()?.join(RESULT_NAME))
         .arg("--desktop-pid")
         .arg(std::process::id().to_string())
+        .arg("--desktop-created")
+        .arg(wsl_proxyctl::installer::current_process_creation_time()?.to_string())
         .arg("--version")
         .arg(version.to_string())
         .arg("--from")
