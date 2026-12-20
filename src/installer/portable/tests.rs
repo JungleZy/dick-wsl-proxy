@@ -168,3 +168,32 @@ fn portable_mode_does_not_override_an_install_marker_or_sibling_journal() {
     fs::create_dir(target.join("desktop.sqlite-shm")).unwrap();
     assert!(check_upgrade_target(target, "0.2.0").is_err());
 }
+
+#[test]
+fn private_creation_never_adopts_a_preexisting_file_or_directory() {
+    let fixture = Fixture::new();
+    let dir = scratch(&fixture.target);
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("existing.txt");
+    fs::write(&file, b"preserve").unwrap();
+    assert!(security::create_private_directory(&dir).is_err());
+    assert!(security::create_private_file(&file).is_err());
+    assert!(security::create_private_file(&dir).is_err());
+    assert!(security::create_private_directory(&file).is_err());
+    assert_eq!(fs::read(file).unwrap(), b"preserve");
+}
+
+#[test]
+fn old_empty_scratch_is_preserved_and_unknown_names_still_block() {
+    let fixture = Fixture::new();
+    let old_scratch = scratch(&fixture.target);
+    fs::create_dir(&old_scratch).unwrap();
+    let unrelated = fixture.target.join(".wsl-proxy-tmp-not-a-transaction");
+    fs::create_dir(&unrelated).unwrap();
+    assert!(check_upgrade_target(&fixture.target, "0.2.0").is_err());
+    fs::remove_dir(unrelated).unwrap();
+    check_upgrade_target(&fixture.target, "0.2.0").unwrap();
+    switch(&fixture.target, &fixture.old, &fixture.new, &mut || Ok(())).unwrap();
+    fixture.verify(true);
+    assert_eq!(fs::read_dir(old_scratch).unwrap().count(), 0);
+}

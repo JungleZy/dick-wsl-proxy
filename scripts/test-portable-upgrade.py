@@ -5,6 +5,8 @@ Run the native installer against isolated ZIP fixtures. Both application binarie
 are Rust process doubles. Neither can talk to the real desktop or controller.
 """
 import argparse
+import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 import os
@@ -27,13 +29,49 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def private_directory(path):
-    # Match the per-user update cache even when the inherited permissions
-    # on a runner's temporary directory allow writes by other accounts.
+def private_directory(path, *, modify_only=False):
+    # TemporaryDirectory may supply full control even under --work-root.
+    # Set Modify explicitly on the fixture for both the user and the
+    # Administrators group, since the runner can be elevated.
+    access = "(OI)(CI)M" if modify_only else "(OI)(CI)F"
     user = subprocess.check_output(["whoami"], text=True).strip()
-    subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F",
-                    "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
+    subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", f"{user}:{access}",
+                    "*S-1-5-18:(OI)(CI)F", f"*S-1-5-32-544:{access}"],
                    check=True, stdout=subprocess.DEVNULL)
+
+
+def verify_scratch_rights(target):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    probe = target / "acl-probe"
+    probe.mkdir()
+    try:
+        # Ask for each right separately on a freshly inherited directory.
+        # FILE_FLAG_BACKUP_SEMANTICS is required to open a directory handle.
+        for right, expected in ((0x40000, 0), (0x80000, 5)):  # WRITE_DAC, WRITE_OWNER
+            handle = kernel.CreateFileW(str(probe), right, 7, None, 3, 0x02000000, None)
+            if handle == wintypes.HANDLE(-1).value:
+                error = ctypes.get_last_error()
+            else:
+                kernel.CloseHandle(wintypes.HANDLE(handle))
+                error = 0
+            if error != expected:
+                raise AssertionError(f"Fixture right {right:#x}: got error {error}, expected {expected}")
+    finally:
+        probe.rmdir()
+
+
+def owner_and_dacl(path):
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    size = wintypes.DWORD()
+    # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    security.GetFileSecurityW(str(path), 5, None, 0, ctypes.byref(size))
+    if not size.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buf = ctypes.create_string_buffer(size.value)
+    if not security.GetFileSecurityW(str(path), 5, buf, size.value, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return buf.raw[:size.value]
 
 
 def package(worker, version):
@@ -62,10 +100,11 @@ def write_tree(root, files):
         path.write_bytes(data)
 
 
-def check_tree(root, files):
+def check_tree(root, files, retained=()):
     expected = {name: digest(data) for name, data in files.items()}
     actual = {p.relative_to(root).as_posix(): digest(p.read_bytes()) for p in root.rglob("*") if p.is_file()}
-    if actual != expected or (root / ".wsl-proxy-portable").exists():
+    if (actual != expected or (root / ".wsl-proxy-portable").exists()
+            or set(root.glob(".wsl-proxy-tmp-*")) != set(retained)):
         raise AssertionError(f"Unexpected program files, data, marker or transaction in {root.name}")
 
 
@@ -94,9 +133,12 @@ def managed_upgrade(worker, old, new):
     print("PASS managed upgrade with settings")
 
 
-def exercise(worker, case, old, new):
-    root = worker.parent / case
-    target = root / "解压 app"
+def exercise(worker, case, old, new, *, modify_only=False, previous_target=None):
+    label = f"{case}-without-write-owner" if modify_only else case
+    if previous_target is not None:
+        label += "-repeat"
+    root = worker.parent / label
+    root.mkdir()
     log = root / "fixture.log"
     env = {**os.environ, "FIXTURE_LOG": str(log)}
     env.pop("FIXTURE_BUSY", None)
@@ -109,7 +151,26 @@ def exercise(worker, case, old, new):
         original["USAGE.txt"] += b"bad"
     if case == "busy":
         env["FIXTURE_BUSY"] = "1"
-    write_tree(target, original)
+    if previous_target is None:
+        parent = root / "drive" if modify_only else root
+        if modify_only:
+            parent.mkdir()
+            private_directory(parent, modify_only=True)
+        target = parent / "解压 app"
+        write_tree(target, original)
+    else:
+        target = previous_target
+    retained = {}
+    if modify_only:
+        verify_scratch_rights(target)
+        if case == "helper":
+            # A 0.9.8 failure can leave an empty scratch directory that
+            # inherited the drive's ACL before the owner change was refused.
+            stale = target / (".wsl-proxy-tmp-" + "1234abcd" * 4)
+            if previous_target is None:
+                stale.mkdir()
+            retained[stale] = stale.stat().st_ino
+        permissions = {p: owner_and_dacl(p) for p in [target.parent, target, *retained, *(target / n for n in DATA)]}
     before = json.loads(old["release.json"])["version"]
     after = json.loads(new["release.json"])["version"]
     success = case in ("upgrade", "helper", "manual")
@@ -121,7 +182,10 @@ def exercise(worker, case, old, new):
     else:
         staging = root / "staging"
         staging.mkdir()
-        private_directory(staging)
+        private_directory(staging, modify_only=previous_target is not None)
+        if previous_target is not None:
+            verify_scratch_rights(staging)
+            permissions[staging] = owner_and_dacl(staging)
         archive = staging / f"wsl-proxy-{after}-windows-x64.zip"
         with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as z:
             for name, data in new.items():
@@ -165,8 +229,17 @@ def exercise(worker, case, old, new):
             raise AssertionError(f"Updated desktop was not reopened: {events}")
     elif case == "busy" and actions != ["status"]:
         raise AssertionError(f"Expected a read-only check of the active broker: {events}")
-    check_tree(target, {**new, **DATA} if success else original)
-    print(f"PASS {case}")
+    check_tree(target, {**new, **DATA} if success else original, retained)
+    if modify_only:
+        for path, identity in retained.items():
+            if any(path.iterdir()) or path.stat().st_ino != identity:
+                raise AssertionError(f"{label}: previous scratch directory changed")
+        for path, descriptor in permissions.items():
+            if owner_and_dacl(path) != descriptor:
+                raise AssertionError(f"{label}: owner or DACL changed on {path.name}")
+        verify_scratch_rights(target)
+    print(f"PASS {label}")
+    return target
 
 
 def main():
@@ -190,6 +263,10 @@ def main():
         for case in ("upgrade", "helper", "manual", "unrelated", "bad-marker", "tampered-old", "tampered-new", "busy", "bad-hash"):
             exercise(worker, case, old, new)
         exercise(worker, "downgrade", old, package(worker, "0.1.1"))
+        exercise(worker, "manual", old, new, modify_only=True)
+        target = exercise(worker, "helper", old, new, modify_only=True)
+        newer = package(worker, f"{major}.{minor}.{patch + 2}")
+        exercise(worker, "helper", new, newer, modify_only=True, previous_target=target)
 
 
 if __name__ == "__main__":

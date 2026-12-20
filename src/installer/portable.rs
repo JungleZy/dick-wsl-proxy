@@ -190,10 +190,8 @@ pub(super) fn is_scratch(name: &str) -> bool {
 
 fn prepare(target: &Path, old: &Package, new: &Package) -> Result<(), String> {
     let tmp = scratch(target);
-    fs::create_dir(&tmp).map_err(|e| format!("无法在解压目录中创建升级暂存区：{e}"))?;
+    security::create_private_directory(&tmp)?;
     let result = (|| {
-        security::make_private(&tmp)?;
-        security::assert_owned(&tmp)?;
         new_private_directory(&tmp.join("old"))?;
         copy_payload(new, &tmp.join("new"))?;
         verify_digest(get_package(&tmp.join("new"), Layout::Source)?, &new.digest)?;

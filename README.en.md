@@ -202,7 +202,7 @@ cd .\wsl-proxy-<version>
 ### Upgrade and uninstall
 
 1. **Stop the takeover, then close the window.** The installer refuses while a takeover is active or needs recovery, or while the desktop window from the install directory is open, and it never kills a process.
-2. **Upgrade**. Installed and portable copies support [one-click upgrades](#update-check-and-one-click-upgrade). If an older version disables the button because it cannot find an installation record, extract the new package to a separate directory and run `.\wsl-proxy-installer.exe install --install-dir "<original directory>"` from there. Portable copies accept only newer releases and remain portable. Downgrades of installed copies require `--allow-downgrade`.
+2. **Upgrade**. Installed and portable copies support [one-click upgrades](#update-check-and-one-click-upgrade). If an older version disables the button because it cannot find an installation record, or if 0.9.8 reports Windows error 5 when setting permissions on `.wsl-proxy-tmp-…`, extract the complete fixed release to a separate directory. Run `.\wsl-proxy-installer.exe install --install-dir "<original directory>"` once from the **new directory**. The old About page launches the old installer. After this upgrade, use About for subsequent upgrades without manually changing permissions. Portable copies accept only newer releases and remain portable. Downgrades of installed copies require `--allow-downgrade`.
 3. **Uninstall an installed copy**. Run `.\wsl-proxy-installer.exe uninstall --install-dir <directory>` from the extracted directory. It removes only the program files and leaves these three items in place.
    - `desktop.sqlite` in the install directory, with the residential password in plain text;
    - `%LOCALAPPDATA%\WSLProxyLab`, holding the controller lock, recovery records and the DNS alias ledger;
@@ -304,7 +304,7 @@ The "Updates" group under Settings › About:
 
 Before upgrading, save or discard pending changes, let other operations finish, resolve any recovery state and stop all takeovers. **Stopping a takeover restores direct connections.** The updater never stops a takeover automatically.
 
-Portable copies need no installation record. Keep only the complete release and its runtime data in the directory. Missing, modified or unrelated files and damaged installation records block the update. Correct the reported problem and retry. Portable upgrades leave `desktop.sqlite` and its companion files in place and preserve the permissions of the parent directory.
+Portable copies need no installation record. Extract the full release to a local directory where your account can create, move and delete files. The installer sets private permissions when creating temporary directories and files, without changing ownership of existing directories. Portable upgrades leave `desktop.sqlite` and its companion files in place. Missing, modified or unrelated files and damaged installation records block the update. Correct the reported problem and retry. Recover any interrupted transaction first.
 
 The package is unsigned: the SHA-256 check catches a broken download but does not prove who published it, the same trust as downloading by hand. Only program files are replaced; the settings database, start-at-login entry and recovery records stay. If the upgrade does not finish, the reopened window explains why and gives the command to run by hand; if replacing files was interrupted, the app does not reopen and a message box gives the `recover` command. See [M8](docs/plans/m8/README.md).
 

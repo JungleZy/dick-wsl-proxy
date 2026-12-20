@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -21,19 +22,22 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AclSizeInformation, AddAccessAllowedAceEx,
-    CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetAce,
-    GetAclInformation, GetLengthSid, GetTokenInformation, INHERIT_ONLY_ACE, InitializeAcl,
-    IsValidSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER,
-    TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACL, AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce,
+    GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE,
+    IsValidSid, OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, GetFileAttributesW, GetFullPathNameW,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_SHARE_READ, GetFileAttributesW, GetFullPathNameW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -281,17 +285,11 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 fn write_new_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    assert_no_reparse(path)?;
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| format!("创建 {} 失败：{e}", path.display()))?;
+    let mut file = security::create_private_file(path)?;
     file.write_all(&bytes).map_err(|e| e.to_string())?;
     file.flush().map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    security::set_user_owner(path)
+    file.sync_all().map_err(|e| e.to_string())
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -517,7 +515,6 @@ mod security {
     #[derive(Clone)]
     pub(super) struct Identity {
         pub(super) sid: String,
-        pub(super) bytes: Vec<u8>,
         pub(super) elevated: bool,
     }
 
@@ -553,8 +550,6 @@ mod security {
             if user.User.Sid.is_null() || IsValidSid(user.User.Sid) == 0 {
                 return Err("当前用户 SID 无效".into());
             }
-            let length = GetLengthSid(user.User.Sid) as usize;
-            let bytes = std::slice::from_raw_parts(user.User.Sid.cast::<u8>(), length).to_vec();
             use windows_sys::Win32::Security::{TOKEN_ELEVATION, TokenElevation};
             let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
             if GetTokenInformation(
@@ -569,7 +564,6 @@ mod security {
             }
             Ok(Identity {
                 sid: sid_string(user.User.Sid)?,
-                bytes,
                 elevated: elevation.TokenIsElevated != 0,
             })
         })();
@@ -596,39 +590,25 @@ mod security {
         Ok(result)
     }
 
-    fn known_sid(kind: i32) -> Result<Vec<u8>, String> {
-        let mut buffer = vec![0u8; 68];
-        let mut length = buffer.len() as u32;
-        if unsafe {
-            CreateWellKnownSid(
-                kind,
-                std::ptr::null_mut(),
-                buffer.as_mut_ptr().cast(),
-                &mut length,
-            )
-        } == 0
-        {
-            return Err(format!(
-                "创建系统 SID 失败：{}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        buffer.truncate(length as usize);
-        Ok(buffer)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ownership {
+        Portable,
+        Trusted,
+        CreatedPrivate,
     }
 
     pub(super) fn assert_owned(path: &Path) -> Result<(), String> {
-        check_owner(path, true)
+        check_owner(path, Ownership::Trusted)
     }
 
     // A portable copy can inherit a shared drive's ACL. Only check ownership
     // here. Installer-managed paths and transaction storage still need a
     // private DACL, as does any operation running with an elevated token.
     pub(super) fn assert_portable_owner(path: &Path) -> Result<(), String> {
-        check_owner(path, false)
+        check_owner(path, Ownership::Portable)
     }
 
-    fn check_owner(path: &Path, require_private: bool) -> Result<(), String> {
+    fn check_owner(path: &Path, ownership: Ownership) -> Result<(), String> {
         super::assert_no_reparse(path)?;
         let identity = identity()?;
         let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -665,7 +645,16 @@ mod security {
             if dacl.is_null() {
                 return Err(format!("路径没有明确 DACL：{}", path.display()));
             }
-            if !require_private && !identity.elevated {
+            if ownership == Ownership::CreatedPrivate {
+                let (mut flags, mut revision) = (0, 0);
+                if owner_sid != identity.sid
+                    || GetSecurityDescriptorControl(descriptor, &mut flags, &mut revision) == 0
+                    || flags & SE_DACL_PROTECTED == 0
+                {
+                    return Err(format!("无法确认新建路径的私有权限：{}", path.display()));
+                }
+            }
+            if ownership == Ownership::Portable && !identity.elevated {
                 return Ok(());
             }
             let mut information =
@@ -712,97 +701,122 @@ mod security {
         check
     }
 
-    pub(super) fn set_user_owner(path: &Path) -> Result<(), String> {
-        let identity = identity()?;
-        set_security(path, &identity, false)
+    // No post-creation owner changes. On a volume granting Modify, even
+    // the creator of a directory can lack WRITE_OWNER. Supply the owner and
+    // protected DACL at creation so no shared, writable scratch space exists.
+    struct PrivateDescriptor(*mut c_void);
+
+    impl Drop for PrivateDescriptor {
+        fn drop(&mut self) {
+            // SAFETY: the descriptor was allocated by the SDDL converter.
+            unsafe { LocalFree(self.0) };
+        }
     }
 
-    pub(super) fn make_private(path: &Path) -> Result<(), String> {
-        let identity = identity()?;
-        set_security(path, &identity, true)
-    }
-
-    fn set_security(path: &Path, identity: &Identity, private: bool) -> Result<(), String> {
-        let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut owner = identity.bytes.clone();
-        let mut acl_bytes = vec![0u8; 1024];
-        let acl = if private {
-            let system = known_sid(WinLocalSystemSid)?;
-            let admin = known_sid(WinBuiltinAdministratorsSid)?;
-            unsafe {
-                if InitializeAcl(
-                    acl_bytes.as_mut_ptr().cast(),
-                    acl_bytes.len() as u32,
-                    ACL_REVISION,
-                ) == 0
-                {
-                    return Err(format!(
-                        "初始化私有 DACL 失败：{}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                let flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
-                for sid in [&identity.bytes, &system, &admin] {
-                    if AddAccessAllowedAceEx(
-                        acl_bytes.as_mut_ptr().cast(),
-                        ACL_REVISION,
-                        flags,
-                        0x1F01FF,
-                        sid.as_ptr().cast_mut().cast(),
-                    ) == 0
-                    {
-                        return Err(format!(
-                            "写入私有 DACL 失败：{}",
-                            std::io::Error::last_os_error()
-                        ));
-                    }
-                }
+    impl PrivateDescriptor {
+        fn new(directory: bool) -> Result<Self, String> {
+            let sid = identity()?.sid;
+            let flags = if directory { "OICI" } else { "" };
+            let sddl =
+                format!("O:{sid}D:P(A;{flags};FA;;;{sid})(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)");
+            let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+            let mut descriptor = std::ptr::null_mut();
+            // SAFETY: the SID is produced by Windows, the input is NUL
+            // terminated, and the output pointer lives until the call returns.
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(format!(
+                    "创建私有安全描述符失败：{}",
+                    std::io::Error::last_os_error()
+                ));
             }
-            Some(acl_bytes.as_mut_ptr().cast::<ACL>())
-        } else {
-            None
-        };
-        let result = unsafe {
-            SetNamedSecurityInfoW(
-                path_wide.as_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | if private {
-                        DACL_SECURITY_INFORMATION
-                            | windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION
-                    } else {
-                        0
-                    },
-                owner.as_mut_ptr().cast(),
-                std::ptr::null_mut(),
-                acl.unwrap_or(std::ptr::null_mut()),
+            Ok(Self(descriptor))
+        }
+
+        fn attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.0,
+                bInheritHandle: 0,
+            }
+        }
+    }
+
+    pub(super) fn create_private_directory(path: &Path) -> Result<(), String> {
+        assert_no_reparse(path)?;
+        let sd = PrivateDescriptor::new(true)?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the descriptor and path remain live for CreateDirectoryW.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), &sd.attributes()) } == 0 {
+            return Err(format!(
+                "创建私有目录 {} 失败：{}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if let Err(error) = check_owner(path, Ownership::CreatedPrivate) {
+            // Never recurse into an unverified directory.
+            let _ = fs::remove_dir(path);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_private_file(path: &Path) -> Result<File, String> {
+        assert_no_reparse(path)?;
+        let sd = PrivateDescriptor::new(false)?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: arguments stay live for the call. CREATE_NEW never opens
+        // an existing file. File assumes sole ownership of the returned handle.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &sd.attributes(),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
                 std::ptr::null_mut(),
             )
         };
-        if result != 0 {
+        if handle == INVALID_HANDLE_VALUE {
             return Err(format!(
-                "设置路径权限失败 {}（错误码 {result}）",
-                path.display()
+                "创建私有文件 {} 失败：{}",
+                path.display(),
+                std::io::Error::last_os_error()
             ));
         }
-        Ok(())
+        // SAFETY: CreateFileW succeeded and no other File owns this handle.
+        let file = unsafe { File::from_raw_handle(handle) };
+        if let Err(error) = check_owner(path, Ownership::CreatedPrivate) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+        Ok(file)
     }
 }
 
 fn new_private_directory(path: &Path) -> Result<(), String> {
-    assert_no_reparse(path)?;
-    if path.exists() {
-        return Err(format!("拒绝复用已经存在的暂存目录：{}", path.display()));
-    }
     let parent = path.parent().ok_or("暂存目录没有父目录")?;
     security::assert_owned(parent)?;
-    fs::create_dir(path).map_err(|e| format!("创建 {} 失败：{e}", path.display()))?;
-    security::make_private(path)?;
-    security::assert_owned(path)
+    security::create_private_directory(path)
 }
 
-fn set_user_owner(path: &Path) -> Result<(), String> {
-    security::set_user_owner(path)
+fn copy_program_file(source: &Path, destination: &Path) -> Result<(), String> {
+    let mut input =
+        File::open(source).map_err(|e| format!("读取 {} 失败：{e}", source.display()))?;
+    let mut output = security::create_private_file(destination)?;
+    std::io::copy(&mut input, &mut output)
+        .map_err(|e| format!("复制 {} 失败：{e}", source.display()))?;
+    Ok(())
 }
 
 fn data_only(path: &Path) -> Result<bool, String> {
@@ -1013,7 +1027,17 @@ fn walk_package(
                 && metadata.is_dir()
                 && portable::is_scratch(&name)
             {
-                security::assert_owned(&path)?;
+                // 0.9.8 could fail before its private DACL was applied. An
+                // empty, trusted leftover is inert. Never reuse or delete it.
+                if fs::read_dir(&path)
+                    .map_err(|e| e.to_string())?
+                    .next()
+                    .is_none()
+                {
+                    security::assert_portable_owner(&path)?;
+                } else {
+                    security::assert_owned(&path)?;
+                }
                 continue;
             }
             if metadata.is_dir() {
@@ -1170,8 +1194,7 @@ fn copy_payload(package: &Package, destination: &Path) -> Result<(), String> {
     directories.sort_by_key(|path| path.len());
     for directory in directories {
         let path = destination.join(directory.replace('/', "\\"));
-        fs::create_dir(&path).map_err(|e| format!("创建 {} 失败：{e}", path.display()))?;
-        set_user_owner(&path)?;
+        security::create_private_directory(&path)?;
     }
     let mut names: Vec<_> = package.files.keys().cloned().collect();
     names.sort_unstable();
@@ -1179,8 +1202,7 @@ fn copy_payload(package: &Package, destination: &Path) -> Result<(), String> {
     for name in names {
         let source = package.root.join(name.replace('/', "\\"));
         let destination_path = destination.join(name.replace('/', "\\"));
-        fs::copy(&source, &destination_path).map_err(|e| format!("复制 {} 失败：{e}", name))?;
-        set_user_owner(&destination_path)?;
+        copy_program_file(&source, &destination_path)?;
     }
     Ok(())
 }
@@ -1598,8 +1620,7 @@ fn start_maintenance(package: &Package, parent: &Path) -> Result<Gate, String> {
     let digest = package.files["wsl-proxyctl.exe"].sha256.clone();
     let helper_exe = helper_dir.join("wsl-proxyctl.exe");
     let pin = pin_program(&source, &digest)?;
-    fs::copy(&source, &helper_exe).map_err(|e| e.to_string())?;
-    set_user_owner(&helper_exe)?;
+    copy_program_file(&source, &helper_exe)?;
     let _copy_pin = pin_program(&helper_exe, &digest)?;
     let mut child = Command::new(&helper_exe)
         .arg(if package.legacy {
@@ -1844,12 +1865,7 @@ fn save_result(
         "output": output,
         "finished_at": format!("{:?}", SystemTime::now()),
     });
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(|e| e.to_string())?;
-    security::make_private(&temporary)?;
+    let mut file = security::create_private_file(&temporary)?;
     serde_json::to_writer(&mut file, &value).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
@@ -1893,7 +1909,7 @@ fn extract_zip(zip_path: &Path, package: &Path) -> Result<(), String> {
         if entry.is_dir() {
             let path = package.join(&enclosed);
             fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-            set_user_owner(&path)?;
+            security::assert_owned(&path)?;
             continue;
         }
         if entry
@@ -1916,14 +1932,9 @@ fn extract_zip(zip_path: &Path, package: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| e.to_string())?;
+        let mut output = security::create_private_file(&path)?;
         std::io::copy(&mut entry, &mut output).map_err(|e| e.to_string())?;
         output.sync_all().map_err(|e| e.to_string())?;
-        set_user_owner(&path)?;
     }
     Ok(())
 }
@@ -2244,8 +2255,7 @@ fn bootstrap_upgrade_helper(args: UpgradeArgs) -> Result<(), String> {
         "wsl-proxy-installer-helper-{}.exe",
         uuid::Uuid::new_v4().simple()
     ));
-    fs::copy(&current, &helper).map_err(|e| format!("复制升级助手失败：{e}"))?;
-    set_user_owner(&helper)?;
+    copy_program_file(&current, &helper)?;
     let _pin = pin_program(&helper, &sha256_file(&current)?)?;
     let mut command = Command::new(&helper);
     command
