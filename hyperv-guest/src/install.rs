@@ -81,7 +81,7 @@ pub fn rebind(slot: u8) -> Result<()> {
 /// Only the plain, final ext4 root partition created by our direct layout
 /// qualifies. Never guess a device or use a forced filesystem resize.
 pub fn grow(gib: u16) -> Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     check((32..=512).contains(&gib))?;
     let root = command(&["findmnt", "-nro", "SOURCE", "/"])?;
     check(command(&["findmnt", "-nro", "FSTYPE", "/"])? == "ext4")?;
@@ -97,7 +97,7 @@ pub fn grow(gib: u16) -> Result<()> {
         Ok(start + command(&["blockdev", "--getsize64", &root])?.parse::<u64>()?)
     };
     let resize = |args: &[&str]| -> Result<()> {
-        let status = Command::new("/usr/bin/timeout")
+        let status = crate::timeout_command()
             .args(["-k", "2", "90"])
             .args(args)
             .env_clear()

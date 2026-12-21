@@ -32,8 +32,20 @@ fn check(ok: bool) -> Result<()> {
 const DNS: &str = "192.0.2.53";
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
+fn timeout_command() -> Command {
+    // Ubuntu 26.04's uutils 0.8.0 polls every 100 ms, even for a short nft
+    // check. Each origin lookup runs one and a health check runs five commands
+    // on the same channel. Prefer the packaged GNU implementation when present.
+    let gnu = Path::new("/usr/bin/gnutimeout");
+    Command::new(if gnu.is_file() {
+        gnu
+    } else {
+        Path::new("/usr/bin/timeout")
+    })
+}
+
 fn run(args: &[&str], input: Option<&str>) -> Result<String> {
-    let mut child = Command::new("/usr/bin/timeout")
+    let mut child = timeout_command()
         .args(["-k", "1", "8"])
         .args(args)
         .env_clear()
@@ -303,7 +315,7 @@ table inet hv0_lab {{
             "probe" if self.job.is_none() => {
                 check(arg(1)?.len() <= 24 && arg(2)?.len() <= 253)?;
                 self.job = Some(
-                    Command::new("/usr/bin/timeout")
+                    timeout_command()
                         .args([
                             "-k",
                             "1",
