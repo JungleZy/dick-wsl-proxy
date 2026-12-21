@@ -152,6 +152,24 @@ def license_inventory(metadata, lock, payload):
     }
 
 
+def include_guest_notices(licenses, payload, metadata, lock):
+    """The Linux service is linked separately and embedded in the controller."""
+    files = {}
+    guest = license_inventory(metadata, lock, files)
+    for path, data in files.items():
+        require(path not in payload or payload[path] == data, "Guest license filename collision")
+        payload[path] = data
+    entries = {(p["name"], p["version"]): p for p in licenses["packages"]}
+    for p in guest["packages"]:
+        key = p["name"], p["version"]
+        require(key not in entries or entries[key] == p, "Conflicting dependency notices")
+        entries[key] = p
+    licenses["packages"] = [entries[key] for key in sorted(entries)]
+    licenses["standard_text_count"] = sum(p["notice_kind"] == "standard-text" for p in entries.values())
+    licenses["issues"] = sorted(set(licenses["issues"] + guest["issues"]))
+    licenses["graph"] += " Includes the embedded x86_64-unknown-linux-musl Hyper-V service and its runtime dependencies."
+
+
 def assemble(args):
     require(re.fullmatch(r"\d+\.\d+\.\d+", args.version), "Invalid version (expected numeric major.minor.patch)")
     require(not args.qa_vintage or args.version == "0.1.0", "Vintage fixture only supports 0.1.0")
@@ -183,9 +201,21 @@ def assemble(args):
     # Normalize the record to exclude incidental paths, timestamps, or arbitrary caller content.
     payload["BUILD-RECORD.json"] = json_bytes({"schema_version": 1, "version": args.version, "target": TARGET, "cargo_lock_sha256": digest(lock_bytes), "binaries": {n: {"version": args.version, "sha256": digest(payload[n])} for n in BINARIES}})
     licenses = license_inventory(metadata, lock, payload)
+    if getattr(args, "guest_metadata", None) and not args.qa_vintage:
+        guest_lock = (ROOT / "hyperv-guest" / "Cargo.lock").read_bytes()
+        include_guest_notices(licenses, payload, read_json(args.guest_metadata), tomllib.loads(guest_lock.decode()))
+        # Existing installers restrict package roots and upgrade licenses/ as
+        # one directory. Keep the guest dependency record beside its notices.
+        guest_path = "licenses/wpl-hyperv-guest/Cargo.lock"
+        require(all(p.casefold() != guest_path.casefold() for p in payload), "Guest lock filename collision")
+        payload[guest_path] = guest_lock
     payload["THIRD-PARTY-NOTICES.json"] = json_bytes(licenses)
     payload["USAGE.txt"] = ("WSL Proxy per-user Windows x64 package\n\nUnsigned: SHA256 verifies consistency, NOT publisher identity.\nProject license: MIT, see LICENSE. Third-party licenses: THIRD-PARTY-NOTICES.json and licenses/.\nThird-party redistribution approval is NOT established: inspect THIRD-PARTY-NOTICES.json and bundled license texts before redistribution. Native/toolchain notices require separate review.\n\nExtract to a fresh directory. The package contains a native Rust installer and does not execute PowerShell.\n  .\\wsl-proxy-installer.exe install [--install-dir path] [--allow-downgrade] [--recover]\n  .\\wsl-proxy-installer.exe uninstall [--install-dir path] [--recover]\n  .\\wsl-proxy-installer.exe recover --install-dir path\nClose GUI first. An idle trusted broker may be gracefully shut down; active/recovery/foreign controllers refuse changes. Same-version exact manifest is a no-op; different same-version builds refuse. For interrupted operations rerun recover from the intact extracted package; never manually delete journals. No credentials or user profiles are bundled.\n\n" + ("QA VINTAGE FIXTURE ONLY: not a previously published installer. Old binary-to-source/lock linkage is unverified; license inventory describes supplied current source graph only.\n" if args.qa_vintage else "Build record is a caller declaration checked against binary hashes and source versions; it is not authenticated provenance. Verify backend --version on Windows before release acceptance.\n")).encode()
     manifest = {"schema_version": 1, "product": "wsl-proxy", "version": args.version, "target": TARGET, "architecture": "x64", "kind": "qa-vintage-not-published" if args.qa_vintage else "release-candidate", "payload": {"backend": BINARIES[0], "desktop": BINARIES[1], "installer": BINARIES[2]}, "files": [{"path": n, "sha256": digest(data), "size": len(data)} for n, data in sorted(payload.items())], "verification": {"pe_machine": "AMD64", "pe_format": "PE32+", "pair_compatibility": "same declared version, hashes bound by build record", "provenance": "caller-declared, unauthenticated", "binary_source_linkage": "unverified-vintage" if args.qa_vintage else "declared-build-record-and-source-version-consistency-only", "backend_host_version": "requires-independent-Windows-QA", "signed": False}, "licenses": {"status": "review-required", "inventory": "THIRD-PARTY-NOTICES.json", "package_count": len(licenses["packages"]), "standard_text_count": licenses["standard_text_count"], "missing_notice_count": len(licenses["issues"])}}
+    if not args.qa_vintage:
+        manifest["verification"]["environment_api"] = 1
+        manifest["verification"]["component_api"] = 1
+        manifest["verification"]["health_api"] = 1
     payload["release.json"] = json_bytes(manifest)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     output = args.output_dir / f"wsl-proxy-{args.version}-windows-x64.zip"
@@ -209,6 +239,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("backend", "desktop", "installer", "build-record", "cargo-metadata", "output-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--guest-metadata", type=Path)
     parser.add_argument("--version", required=True)
     parser.add_argument("--qa-vintage", action="store_true")
     try:

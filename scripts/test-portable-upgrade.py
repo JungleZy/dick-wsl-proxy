@@ -75,7 +75,7 @@ def owner_and_dacl(path):
     return buf.raw[:size.value]
 
 
-def package(worker, version):
+def package(worker, version, *, guest=False):
     mock = worker.parent / f"fixture-{version}.exe"
     subprocess.run(["rustc", "--edition=2024", FIXTURE, "-o", mock], cwd=worker.parent,
                    env={**os.environ, "FIXTURE_VERSION": version}, check=True, timeout=90)
@@ -83,12 +83,15 @@ def package(worker, version):
     files = {PAYLOAD["backend"]: app, PAYLOAD["desktop"]: app, INSTALLER: worker.read_bytes(),
              "USAGE.txt": version.encode(), "LICENSE": b"fixture", "Cargo.lock": b"version = 4",
              "THIRD-PARTY-NOTICES.json": b"{}", f"licenses/sample-{version}/LICENSE": b"fixture"}
+    if guest:
+        # Exercise both addition and replacement of the guest dependency record.
+        files["licenses/wpl-hyperv-guest/Cargo.lock"] = f"version = 4\n# fixture {version}\n".encode()
     common = {"schema_version": 1, "version": version, "target": TARGET}
     record = {**common, "cargo_lock_sha256": digest(files["Cargo.lock"]),
               "binaries": {n: {"version": version, "sha256": digest(files[n])} for n in PAYLOAD.values()}}
     files["BUILD-RECORD.json"] = json.dumps(record).encode()
     manifest = {**common, "product": "wsl-proxy", "architecture": "x64", "kind": "release-candidate",
-                "payload": PAYLOAD, "verification": {}, "licenses": {},
+                "payload": PAYLOAD, "verification": {"environment_api": 1}, "licenses": {},
                 "files": [{"path": name, "size": len(data), "sha256": digest(data)} for name, data in files.items()]}
     files["release.json"] = json.dumps(manifest).encode()
     return files
@@ -244,6 +247,21 @@ def exercise(worker, case, old, new, *, modify_only=False, previous_target=None)
         permissions = {p: owner_and_dacl(p) for p in [target.parent, target, *retained, *(target / n for n in DATA)]}
     before = json.loads(old["release.json"])["version"]
     after = json.loads(new["release.json"])["version"]
+    tray = case in ("tray-no-health", "tray-rolled-back")
+    if tray:
+        # Both cases must be refused before contacting any WSL peer. Use
+        # a real helper process and a desktop double that records --tray.
+        manifest = json.loads(new["release.json"])
+        manifest["verification"]["component_api"] = 1
+        library = target.with_name(target.name + ".components")
+        records = {}
+        if case == "tray-rolled-back":
+            manifest["verification"]["health_api"] = 1
+            failure = {"anchor": digest(old["release.json"]), "version": after,
+                       "manifest": digest(json.dumps(manifest).encode())}
+            records["failed-update.json"] = json.dumps(failure).encode()
+            write_tree(library, records)
+        new = {**new, "release.json": json.dumps(manifest).encode()}
     live = case in ("helper-live", "helper-reopened", "helper-pid-reused")
     success = case in ("upgrade", "helper", "helper-live", "manual")
     result = root / "result.json"
@@ -271,20 +289,22 @@ def exercise(worker, case, old, new, *, modify_only=False, previous_target=None)
                 "--install-dir", install_dir, "--result", result, "--version", after, "--from", before]
         if not live:
             pid = subprocess.check_output([target / PAYLOAD["desktop"], "--exited-pid"], env=env, timeout=5).decode().strip()
-            action = "--upgrade-helper" if case == "helper" else "--upgrade-worker"
+            action = "--upgrade-helper" if case == "helper" or tray else "--upgrade-worker"
             args = [action, *args, "--desktop-pid", pid]
+            if tray:
+                args.extend(["--tray", "1"])
         unrelated = staging / "package" / "unrelated.txt"
         unrelated.parent.mkdir()
         unrelated.write_bytes(b"keep previous recovery data")
     if live:
         live_handoff(target, args, env, result, log, original, case, after)
     else:
-        program = target / INSTALLER if case == "helper" else worker
+        program = target / INSTALLER if case == "helper" or tray else worker
         run = subprocess.run([program, *args], cwd=root, env=env, capture_output=True, encoding="utf-8", timeout=45)
         if run.returncode and (success or not result.is_file()):
             raise AssertionError(f"{case}: installer failed {run.returncode} {run.stdout} {run.stderr}")
     if case != "manual":
-        if case == "helper":
+        if case == "helper" or tray:
             wait_for(result.is_file, "upgrade result")
         outcome = json.loads(result.read_bytes())
         if outcome["ok"] is not success or (success and outcome["stage"] != "installed"):
@@ -293,6 +313,13 @@ def exercise(worker, case, old, new, *, modify_only=False, previous_target=None)
             raise AssertionError("Worker modified an unrelated cached directory")
     if case in ("upgrade", "helper"):
         wait_for(lambda: log.exists() and f"desktop {after}" in log.read_text(), "updated desktop", timeout=5)
+    if tray:
+        expected = "启动确认和回滚" if case == "tray-no-health" else "上一次自动升级已回退"
+        if outcome["stage"] != "failed" or expected not in outcome["output"]:
+            raise AssertionError(f"{case}: unexpected refusal {outcome}")
+        wait_for(lambda: log.exists() and f"tray {before}" in log.read_text(),
+                 "previous desktop reopened in tray", timeout=5)
+        check_tree(library, records)
     events = log.read_text().splitlines() if log.exists() else []
     actions = [line.split()[0] for line in events]
     if success:
@@ -300,6 +327,8 @@ def exercise(worker, case, old, new, *, modify_only=False, previous_target=None)
             raise AssertionError(f"{case}: incomplete maintenance handshake {events}")
         if case in ("upgrade", "helper", "helper-live") and events[-1] != f"desktop {after}":
             raise AssertionError(f"Updated desktop was not reopened: {events}")
+    elif tray and events != [f"tray {before}"]:
+        raise AssertionError(f"{case}: refusal must only reopen the old desktop, got {events}")
     elif live and actions != (["handoff", "reopened"] if case == "helper-reopened" else ["handoff"]):
         raise AssertionError(f"Controller contacted while a desktop was open: {events}")
     elif case == "busy" and actions != ["status"]:
@@ -333,15 +362,16 @@ def main():
         worker = Path(temp) / INSTALLER
         shutil.copyfile(args.installer, worker)
         old = package(worker, current)
-        new = package(worker, f"{major}.{minor}.{patch + 1}")
+        new = package(worker, f"{major}.{minor}.{patch + 1}", guest=True)
         managed_upgrade(worker, old, new)
         for case in ("upgrade", "helper", "helper-live", "helper-reopened", "helper-pid-reused", "manual", "unrelated",
-                     "bad-marker", "tampered-old", "tampered-new", "busy", "bad-hash"):
+                     "bad-marker", "tampered-old", "tampered-new", "busy", "bad-hash",
+                     "tray-no-health", "tray-rolled-back"):
             exercise(worker, case, old, new)
         exercise(worker, "downgrade", old, package(worker, "0.1.1"))
         exercise(worker, "manual", old, new, modify_only=True)
         target = exercise(worker, "helper", old, new, modify_only=True)
-        newer = package(worker, f"{major}.{minor}.{patch + 2}")
+        newer = package(worker, f"{major}.{minor}.{patch + 2}", guest=True)
         exercise(worker, "helper", new, newer, modify_only=True, previous_target=target)
 
 

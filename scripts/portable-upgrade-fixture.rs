@@ -44,6 +44,7 @@ fn main() {
             io::stdin().read_line(&mut input).unwrap();
         }
         ("wsl-proxy-desktop.exe", None) => record("desktop"),
+        ("wsl-proxy-desktop.exe", Some("--tray")) => record("tray"),
         ("wsl-proxyctl.exe", Some("--version")) => println!("wsl-proxyctl {VERSION}"),
         ("wsl-proxyctl.exe", Some("status")) => {
             println!(r#"{{"code":"controller_busy"}}"#);

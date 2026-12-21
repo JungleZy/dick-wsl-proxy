@@ -45,7 +45,7 @@ jobs:
           # A RUSTFLAGS variable, even an empty one, replaces the +crt-static
           # setting in .cargo/config.toml.
           if (Test-Path Env:RUSTFLAGS) { throw 'RUSTFLAGS is set; unset it for release builds' }
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target x86_64-unknown-linux-musl
           rustup default stable
           New-Item -ItemType Directory ci-logs | Out-Null
 
@@ -53,6 +53,10 @@ jobs:
         shell: pwsh
         run: |
           cargo fmt --all --check
+          if ($LASTEXITCODE) { exit 1 }
+          cargo fmt --manifest-path hyperv-guest/Cargo.toml --check
+          if ($LASTEXITCODE) { exit 1 }
+          cargo clippy --locked --manifest-path hyperv-guest/Cargo.toml --target x86_64-unknown-linux-musl -- -D warnings
           if ($LASTEXITCODE) { exit 1 }
           cargo clippy --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE) { exit 1 }
@@ -70,6 +74,9 @@ jobs:
             python "src/guest/$test" 2>&1 | Tee-Object -FilePath ci-logs/python-guest.txt -Append
             if ($LASTEXITCODE) { exit 1 }
           }
+
+          python src/controller/hyperv/test_ubuntu_setup.py 2>&1 | Tee-Object -FilePath ci-logs/python-guest.txt -Append
+          if ($LASTEXITCODE) { exit 1 }
 
       - name: Packaging script tests
         shell: pwsh
@@ -126,7 +133,7 @@ jobs:
       - name: Install the Rust toolchain
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
           rustup default stable
           rustc -vV | Out-File -Encoding utf8 work/toolchain.txt
           cargo -V | Out-File -Encoding utf8 -Append work/toolchain.txt
@@ -162,13 +169,15 @@ jobs:
         shell: pwsh
         run: |
           $version = '${{ steps.version.outputs.version }}'
-          # Only the Windows graph: the license inventory lists what the
-          # executables link, not the macOS or Linux backends of GPUI.
+          # Filter the controller and embedded guest separately to exclude
+          # backends of GPUI for unrelated platforms.
+          cargo metadata --locked --manifest-path hyperv-guest/Cargo.toml --format-version 1 --filter-platform x86_64-unknown-linux-musl > work/guest-metadata.json
+          if ($LASTEXITCODE) { exit 1 }
           cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc > work/cargo-metadata.json
           if ($LASTEXITCODE) { exit 1 }
           python scripts/build-record.py --version $version --backend target/release/wsl-proxyctl.exe --desktop target/release/wsl-proxy-desktop.exe --installer target/release/wsl-proxy-installer.exe --output work/build-record.json
           if ($LASTEXITCODE) { exit 1 }
-          python scripts/package-windows.py --backend target/release/wsl-proxyctl.exe --desktop target/release/wsl-proxy-desktop.exe --installer target/release/wsl-proxy-installer.exe --version $version --build-record work/build-record.json --cargo-metadata work/cargo-metadata.json --output-dir dist
+          python scripts/package-windows.py --backend target/release/wsl-proxyctl.exe --desktop target/release/wsl-proxy-desktop.exe --installer target/release/wsl-proxy-installer.exe --version $version --build-record work/build-record.json --cargo-metadata work/cargo-metadata.json --guest-metadata work/guest-metadata.json --output-dir dist
           if ($LASTEXITCODE) { exit 1 }
 
       - name: Install smoke test
