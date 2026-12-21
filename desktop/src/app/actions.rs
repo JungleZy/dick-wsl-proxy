@@ -106,6 +106,13 @@ impl Desktop {
     }
 
     pub(crate) fn set_autostart(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if super::backend::attached() {
+            self.fail(
+                "当前连接的是另一个目录的 WSL 后台，请在原安装目录中管理开机自启。",
+                cx,
+            );
+            return;
+        }
         match super::autostart::set_enabled(enabled) {
             Ok(()) => {
                 self.autostart_enabled = enabled;
@@ -881,6 +888,10 @@ impl Desktop {
 
     /// 托盘、首页的「停止全部接管」。
     pub(crate) fn prompt_stop_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vm.in_use() {
+            self.prompt_vm_first(super::hyperv::Follow::StopAll, window, cx);
+            return;
+        }
         if self.locked() || self.target_ops.active() {
             return;
         }
@@ -1089,7 +1100,7 @@ impl Desktop {
         if self.locked() {
             return;
         }
-        if !self.owned_sessions().is_empty() || !self.status_valid {
+        if !self.owned_sessions().is_empty() || !self.status_valid || self.vm.in_use() {
             self.fail("请先停止全部环境的接管并恢复直连，再重置 DNS 别名。", cx);
             return;
         }
@@ -1117,6 +1128,10 @@ impl Desktop {
             return;
         };
         self.confirmation_pending = false;
+        if confirmation.kind == Kind::ResetDnsAliases && self.vm.in_use() {
+            self.fail("请先停止虚拟机接管，再重置 DNS 别名。", cx);
+            return;
+        }
         if self.confirmation_generation(&confirmation.request) != Some(confirmation.generation) {
             self.fail("确认期间后台状态已变化，请刷新后重试。", cx);
             return;
@@ -1284,7 +1299,11 @@ impl Desktop {
             self.fail("当前操作还没完成，程序没有退出；完成后再从托盘退出。", cx);
             return;
         }
-        if matches!(self.phase(), "idle" | "unknown") {
+        if self.vm.in_use() {
+            self.fail("虚拟机仍在接管或需要恢复，请先停止并确认隔离。", cx);
+            return;
+        }
+        if super::backend::external_owner() || matches!(self.phase(), "idle" | "unknown") {
             // 由 tick 在加载框关掉后打开确认框（打开对话框要用 `Window`）。
             self.exit_confirm_pending = true;
             cx.notify();
@@ -1319,7 +1338,12 @@ impl Desktop {
         let mut spec = MessageDialog::confirm("exit", "退出 WSL Proxy", action, move |_, cx| {
             view.update(cx, |this, cx| this.exit_confirmed(cx));
         });
-        let mut message = "会关闭后台、状态岛和应用窗口，程序完全退出。".to_owned();
+        let mut message = if super::backend::external_owner() {
+            "将关闭本次打开的界面，保留已连接的 WSL 后台和它管理的会话。"
+        } else {
+            "会关闭后台、状态岛和应用窗口，程序完全退出。"
+        }
+        .to_owned();
         if let Some(pages) = pages {
             message.push_str(&format!("\n\n{pages}有未保存的修改，退出后会丢失。"));
             let view = cx.entity().clone();
@@ -1342,7 +1366,15 @@ impl Desktop {
             self.fail("当前操作还没完成，程序没有退出；完成后再从托盘退出。", cx);
             return;
         }
-        if matches!(self.phase(), "idle" | "unknown") {
+        if self.vm.in_use() {
+            self.fail("虚拟机状态已变化，程序没有退出。", cx);
+            return;
+        }
+        if super::backend::external_owner() {
+            if !super::tray::quit_application() {
+                cx.quit();
+            }
+        } else if matches!(self.phase(), "idle" | "unknown") {
             self.send_shutdown(cx);
         } else {
             self.request_stop_and_exit(cx);
@@ -1367,6 +1399,11 @@ impl Desktop {
     /// 发出关闭后台请求。连发都发不出去（界面的通信线程已退出）时，
     /// 后台状态无从确认，交给用户决定是否只退出界面。
     fn send_shutdown(&mut self, cx: &mut Context<Self>) {
+        if self.vm.in_use() {
+            self.exiting = false;
+            self.fail("虚拟机状态已变化，程序没有退出。", cx);
+            return;
+        }
         self.send(Kind::Shutdown, json!({"command":"shutdown_daemon"}), cx);
         self.exiting = self.reading;
         if !self.exiting {
@@ -1593,6 +1630,11 @@ impl Desktop {
     }
 
     pub(crate) fn environment_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vm.editing() {
+            self.fail("请先完成或取消 Hyper-V 配置。", cx);
+            return;
+        }
+        self.vm.selected = false;
         if self.management_locked() {
             return;
         }
@@ -1668,6 +1710,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.vm.editing() {
+            self.fail("请先完成或取消 Hyper-V 配置。", cx);
+            return;
+        }
         if self.locked() {
             return;
         }
@@ -1688,6 +1734,7 @@ impl Desktop {
         self.environment_selected = Some(name.clone());
         self.select_environment(Some(&name), window, cx);
         self.environment_editor = None;
+        self.vm.selected = false;
         self.environment_edit_target = None;
         self.environment_detail = None;
         self.fields.environment_backup.set_value("", window, cx);

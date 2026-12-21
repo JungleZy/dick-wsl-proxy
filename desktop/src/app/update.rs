@@ -37,6 +37,8 @@ use super::views::MessageDialog;
 const PREFERENCES_KEY: &str = "Software\\WSLProxyLab";
 /// 「自动检查更新」：DWORD，0 表示关闭；没有这一项时开启。
 const AUTO_CHECK_VALUE: &str = "UpdateCheck";
+const AUTO_INSTALL_VALUE: &str = "UpdateInstall";
+const TRAY_DELAY: Duration = Duration::from_secs(60);
 /// 打开窗口后等这么久再自动检查，先让后台连接、读配置跑完。
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 /// 配置一直没读到时，最多等这么久，之后检查会因没有代理而失败闭合。
@@ -51,6 +53,9 @@ const OUTPUT_LINES: usize = 12;
 
 pub(crate) struct Updater {
     pub(crate) auto: bool,
+    pub(crate) auto_install: bool,
+    build: Option<String>,
+    tray: TrayInstall,
     pub(crate) checking: bool,
     pub(crate) checked_at: Option<Instant>,
     /// 最近一次检查找到的新版本；之后检查失败时保留，检查到已是最新时清掉。
@@ -74,6 +79,37 @@ pub(crate) struct Updater {
     events: Receiver<Event>,
 }
 
+#[derive(Default)]
+struct TrayInstall {
+    since: Option<Instant>,
+    attempted: Option<Version>,
+    background: bool,
+    interrupted: bool,
+}
+impl TrayInstall {
+    fn observe(&mut self, eligible: bool, now: Instant) {
+        if eligible {
+            self.since.get_or_insert(now);
+        } else {
+            self.since = None;
+            self.interrupted |= self.background;
+        }
+    }
+    fn ready(&self, now: Instant) -> bool {
+        self.since
+            .is_some_and(|at| now.saturating_duration_since(at) >= TRAY_DELAY)
+    }
+    fn begin(&mut self, version: Version, now: Instant) -> bool {
+        if !self.ready(now) || self.attempted == Some(version) || self.background {
+            return false;
+        }
+        self.attempted = Some(version);
+        self.background = true;
+        self.interrupted = false;
+        true
+    }
+}
+
 enum Event {
     Checked {
         manual: bool,
@@ -92,6 +128,8 @@ enum CheckedTarget {
 
 #[derive(Debug)]
 struct PreparedUpgrade {
+    from: String,
+    installer: PathBuf,
     directory: PathBuf,
     downloaded: Downloaded,
     // 仅从下载后的复核到启动助手期间占用文件，不在用户确认期间加锁。
@@ -100,13 +138,31 @@ struct PreparedUpgrade {
 
 impl Updater {
     pub(crate) fn new() -> Self {
-        Self::initialize(load_auto(), take_outcome())
+        if super::backend::separate_updates() {
+            return Self::initialize(false, None);
+        }
+        let mut updater = Self::initialize(load_auto(), take_outcome());
+        updater.auto_install = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(PREFERENCES_KEY)
+            .and_then(|k| k.get_value::<u32, _>(AUTO_INSTALL_VALUE))
+            .is_ok_and(|v| v == 1);
+        updater.build = wsl_proxyctl::paths::program_dir()
+            .ok()
+            .and_then(|dir| update::file_sha256(&dir.join("release.json")).ok())
+            .map(|digest| digest[..12].to_owned());
+        updater
     }
 
     fn initialize(auto: bool, outcome: Option<Outcome>) -> Self {
         let (sender, events) = mpsc::channel();
         Self {
             auto,
+            auto_install: false,
+            build: None,
+            tray: TrayInstall {
+                attempted: outcome.as_ref().and_then(|o| Version::parse(&o.version)),
+                ..Default::default()
+            },
             checking: false,
             checked_at: None,
             release: None,
@@ -124,7 +180,7 @@ impl Updater {
         }
     }
 
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         self.checking || self.verifying || self.downloading.is_some() || self.confirm.is_some()
     }
 
@@ -132,8 +188,39 @@ impl Updater {
         self.verifying = true;
         self.error = None;
         let sender = self.sender.clone();
+        let expected = self.release.as_ref().map(|release| release.version);
+        let automatic = self.tray.background;
         std::thread::spawn(move || {
-            let _ = sender.send(Event::TargetChecked(check_target(directory, downloaded)));
+            let result = check_target(directory, downloaded).and_then(|target| {
+                if let Some(version) = expected {
+                    let dir = match &target {
+                        CheckedTarget::Confirm(dir) => dir,
+                        CheckedTarget::Install(install) => {
+                            wsl_proxyctl::installer::check_upgrade_archive(
+                                &install.downloaded.path,
+                                &version.to_string(),
+                                automatic,
+                            )?;
+                            &install.directory
+                        }
+                    };
+                    wsl_proxyctl::installer::components::check_full_version(
+                        dir,
+                        &version.to_string(),
+                    )?;
+                    if automatic
+                        && wsl_proxyctl::installer::components::failed_release(
+                            dir,
+                            &version.to_string(),
+                        )
+                    {
+                        return Err("此版本曾自动回滚，已停止自动重试。可手动升级。".into());
+                    }
+                    wsl_proxyctl::installer::check_environments(dir)?;
+                }
+                Ok(target)
+            });
+            let _ = sender.send(Event::TargetChecked(result));
         });
     }
 }
@@ -171,9 +258,27 @@ impl Outcome {
 impl Desktop {
     /// 每次界面刷新调用：收后台线程发回的结果，到点自动检查，弹出待弹的确认框和结果框。
     pub(crate) fn update_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if super::backend::separate_updates() {
+            return;
+        }
+        let now = Instant::now();
+        let eligible = self.updater.auto
+            && self.updater.auto_install
+            && self.updater.release.is_some()
+            && super::tray::hidden_in_tray()
+            && !super::launcher::is_open()
+            && !self.exit_confirm_pending
+            && !self.loading_dialog_open
+            && !window.has_active_dialog(cx)
+            && self.updater.outcome.is_none()
+            && self.upgrade_blocker(cx).is_none();
+        self.updater.tray.observe(eligible, now);
         let mut changed = false;
         while let Ok(event) = self.updater.events.try_recv() {
             self.accept_update_event(event, cx);
+            if !self.updater.busy() {
+                self.updater.tray.background = false;
+            }
             changed = true;
         }
         if self.auto_check_due() {
@@ -197,6 +302,19 @@ impl Desktop {
             self.open_upgrade_dialog(install_dir, window, cx);
         } else if let Some(outcome) = self.updater.outcome.take() {
             self.show_outcome(outcome, window, cx);
+        } else if !self.exiting
+            && !self.updater.busy()
+            && let Some(version) = self.updater.release.as_ref().map(|r| r.version)
+            && self.updater.tray.begin(version, now)
+        {
+            match wsl_proxyctl::paths::data_dir() {
+                Ok(dir) => self.updater.verify_target(dir, None),
+                Err(e) => {
+                    self.updater.tray.background = false;
+                    self.updater.error = Some(e);
+                }
+            }
+            cx.notify();
         }
     }
 
@@ -216,6 +334,10 @@ impl Desktop {
 
     /// 查 GitHub 上有没有更新的版本。`manual` 是用户点的「检查更新」：已是最新时也提示一声。
     pub(crate) fn check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if super::backend::separate_updates() {
+            self.fail("桌面与 WSL 后台分开安装，请分别管理更新。", cx);
+            return;
+        }
         if self.updater.busy() {
             return;
         }
@@ -238,7 +360,11 @@ impl Desktop {
     }
 
     pub(crate) fn set_auto_update(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        match persist_auto(enabled) {
+        if super::backend::separate_updates() {
+            self.fail("桌面与 WSL 后台分开安装，请分别管理更新。", cx);
+            return;
+        }
+        match persist_auto(AUTO_CHECK_VALUE, enabled) {
             Ok(()) => {
                 self.updater.auto = enabled;
                 // 这次运行还没自动查过：从打开开关起 15 秒后查；查过的仍按上次的时间隔一天。
@@ -247,6 +373,17 @@ impl Desktop {
                 }
             }
             Err(error) => self.fail(format!("没能保存「自动检查更新」：{error}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_auto_install(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match persist_auto(AUTO_INSTALL_VALUE, enabled) {
+            Ok(()) => {
+                self.updater.auto_install = enabled;
+                self.updater.tray.attempted = None;
+            }
+            Err(error) => self.fail(format!("无法保存自动安装设置。{error}"), cx),
         }
         cx.notify();
     }
@@ -288,8 +425,26 @@ impl Desktop {
             }
             Event::TargetChecked(result) => {
                 self.updater.verifying = false;
+                // Recheck before starting a download and again before exiting.
+                // Do not promote a cancelled background task to a manual one.
+                if self.updater.tray.background
+                    && (self.updater.tray.interrupted
+                        || !super::tray::hidden_in_tray()
+                        || !self.updater.auto
+                        || !self.updater.auto_install
+                        || self.upgrade_blocker(cx).is_some())
+                {
+                    self.updater.tray.attempted = None;
+                    self.updater.tray.since = None;
+                    return;
+                }
                 match result {
                     Ok(CheckedTarget::Install(upgrade)) => self.hand_off(upgrade, cx),
+                    Ok(CheckedTarget::Confirm(dir)) if self.updater.tray.background => {
+                        if let Some(release) = self.updater.release.clone() {
+                            self.start_download(dir, &release, cx);
+                        }
+                    }
                     Ok(CheckedTarget::Confirm(dir)) => self.updater.confirm = Some(dir),
                     Err(reason) => {
                         let message = format!("当前程序目录未通过升级检查。{reason}");
@@ -301,6 +456,11 @@ impl Desktop {
             Event::Progress(done, total) => self.updater.downloading = Some((done, total)),
             Event::Downloaded(directory, result) => {
                 self.updater.downloading = None;
+                if self.updater.tray.background && self.updater.tray.interrupted {
+                    self.updater.tray.attempted = None;
+                    self.updater.tray.since = None;
+                    return;
+                }
                 match result {
                     Ok(downloaded) => self.updater.verify_target(directory, Some(downloaded)),
                     Err(error) => {
@@ -333,6 +493,15 @@ impl Desktop {
 
     /// 退出前保护尚未保存的输入。后端也会独立核对所有环境是否空闲。
     fn upgrade_blocker(&self, cx: &App) -> Option<String> {
+        if super::backend::transitioning() {
+            return Some("原 WSL 后台仍在运行，完成交接后才能升级。".into());
+        }
+        if self.vm.editing() || self.environment_editor.is_some() {
+            return Some("请先结束环境编辑，再升级程序。".into());
+        }
+        if !self.vm.upgrade_ready() {
+            return Some("请先停止 Hyper-V 接管并确认隔离，再升级程序。".into());
+        }
         upgrade_blocker(
             self.status_valid,
             &self.sessions,
@@ -429,7 +598,7 @@ impl Desktop {
             self.fail(format!("{reason}{kept}"), cx);
             return;
         }
-        match spawn_installer_helper(upgrade, release.version) {
+        match spawn_installer_helper(upgrade, release.version, self.updater.tray.background) {
             Ok(()) => {
                 self.exiting = true;
                 self.notice = format!(
@@ -548,6 +717,16 @@ impl Desktop {
                     .on_click(cx.listener(|this, _, _, cx| this.prompt_upgrade(cx))),
             );
         let mut facts = vec![format!("当前版本 v{current}")];
+        if updater.auto && updater.auto_install {
+            facts.push("自动升级后确认桌面和后台运行正常，失败时恢复原版本。".into());
+        }
+        if let Some(build) = &updater.build {
+            facts.push(format!("构建 {build}"));
+        }
+        if super::backend::transitioning() {
+            facts
+                .push("当前 WSL 会话仍由原后台转发。原后台退出后，重新连接会自动完成交接。".into());
+        }
         if let Some(release) = &updater.release {
             let date = release.published_at.get(..10).unwrap_or_default();
             facts.push(format!(
@@ -586,6 +765,7 @@ impl Desktop {
                     .child(buttons),
             )
             .children(facts.into_iter().map(|fact| div().text_sm().text_color(rgb(INK)).child(fact)))
+            .when(!super::backend::separate_updates(), |d| d.child(self.component_panel(cx)))
             .when_some(updater.downloading, |body, (done, total)| {
                 let fraction = if total == 0 { 0. } else { done as f32 / total as f32 };
                 body.child(
@@ -759,11 +939,11 @@ fn load_auto() -> bool {
         .map_or(true, |value| value != 0)
 }
 
-fn persist_auto(enabled: bool) -> Result<(), String> {
+fn persist_auto(name: &str, enabled: bool) -> Result<(), String> {
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(PREFERENCES_KEY)
         .map_err(|error| error.to_string())?;
-    key.set_value(AUTO_CHECK_VALUE, &u32::from(enabled))
+    key.set_value(name, &u32::from(enabled))
         .map_err(|error| error.to_string())
 }
 
@@ -803,9 +983,11 @@ fn check_target(
         )),
         None => None,
     };
-    wsl_proxyctl::installer::check_upgrade_target(&directory, env!("CARGO_PKG_VERSION"))?;
+    let from = wsl_proxyctl::installer::components::check_desktop_target(&directory)?;
     Ok(match ready {
         Some((downloaded, pins)) => CheckedTarget::Install(PreparedUpgrade {
+            installer: wsl_proxyctl::installer::components::installer_helper(&directory)?,
+            from,
             directory,
             downloaded,
             _pins: pins,
@@ -827,7 +1009,11 @@ fn overlaps(left: &Path, right: &Path) -> bool {
     left.starts_with(&right) || right.starts_with(&left)
 }
 
-fn spawn_installer_helper(upgrade: PreparedUpgrade, version: Version) -> Result<(), String> {
+fn spawn_installer_helper(
+    upgrade: PreparedUpgrade,
+    version: Version,
+    tray: bool,
+) -> Result<(), String> {
     let staging = upgrade
         .downloaded
         .path
@@ -836,9 +1022,11 @@ fn spawn_installer_helper(upgrade: PreparedUpgrade, version: Version) -> Result<
     if overlaps(staging, &upgrade.directory) {
         return Err("下载目录和程序目录重叠，请将完整发布包解压到独立目录后再试。".into());
     }
-    let mut command = Command::new(upgrade.directory.join("wsl-proxy-installer.exe"));
+    let mut command = Command::new(&upgrade.installer);
     command
         .arg("--upgrade-helper")
+        .arg("--tray")
+        .arg(if tray { "1" } else { "0" })
         .arg("--zip")
         .arg(&upgrade.downloaded.path)
         .arg("--sha256")
@@ -856,7 +1044,7 @@ fn spawn_installer_helper(upgrade: PreparedUpgrade, version: Version) -> Result<
         .arg("--version")
         .arg(version.to_string())
         .arg("--from")
-        .arg(Version::current().to_string())
+        .arg(&upgrade.from)
         .current_dir(staging)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

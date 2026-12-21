@@ -13,11 +13,51 @@ use std::time::{Duration, Instant};
 
 use socket2::{Protocol, Type};
 
-use crate::plan::Plan;
+use crate::plan::Plan as WslPlan;
 use crate::policy::UdpChain;
 use crate::query_bridge::Lookup;
 mod metadata_lane;
 use metadata_lane::{MetadataLanes, Observation};
+
+/// The data plane needs addresses and a flow label. WSL identity and recovery
+/// fields stay with the WSL controller, never synthesized for a different VM.
+#[derive(Clone)]
+pub(crate) struct Plan {
+    pub target: String,
+    pub guest: Ipv4Addr,
+    pub ingress: SocketAddrV4,
+    pub origins: Vec<SocketAddrV4>,
+    pub cookie: u32,
+    pub system_dns: Option<Ipv4Addr>,
+    pub ipv6: Option<crate::plan::Ipv6Plan>,
+    pub isolated_vm: bool,
+}
+
+impl From<&WslPlan> for Plan {
+    fn from(p: &WslPlan) -> Self {
+        Self {
+            target: p.target.name.clone(),
+            guest: p.guest,
+            ingress: p.ingress,
+            origins: p.origins.clone(),
+            cookie: p.cookie,
+            system_dns: p.system_dns,
+            ipv6: p.ipv6.clone(),
+            isolated_vm: false,
+        }
+    }
+}
+
+pub(crate) type VmLookup = Arc<
+    dyn Fn(crate::query_bridge::LookupBatch) -> Result<crate::query_bridge::BatchOrigins, String>
+        + Send
+        + Sync,
+>;
+
+enum Backend<'a> {
+    Wsl(&'a WslPlan),
+    Vm(VmLookup),
+}
 
 mod flow_stats;
 pub(crate) use flow_stats::{FinishedFlow, FlowEvent, FlowSink};
@@ -88,8 +128,31 @@ pub struct Ingress {
 
 impl Ingress {
     pub fn bind(
+        plan: &WslPlan,
+        runtime: Option<Arc<crate::managed::Runtime>>,
+    ) -> Result<Self, String> {
+        Self::bind_backend(&Plan::from(plan), runtime, Backend::Wsl(plan))
+    }
+
+    pub(crate) fn bind_vm(
+        plan: &Plan,
+        runtime: Arc<crate::managed::Runtime>,
+        lookup: VmLookup,
+    ) -> Result<Self, String> {
+        if !plan.isolated_vm
+            || plan.ipv6.is_some()
+            || plan.guest == *plan.ingress.ip()
+            || !runtime.dns.is_vm()
+        {
+            return Err("invalid_vm_ingress".into());
+        }
+        Self::bind_backend(plan, Some(runtime), Backend::Vm(lookup))
+    }
+
+    fn bind_backend(
         plan: &Plan,
         runtime: Option<Arc<crate::managed::Runtime>>,
+        backend: Backend<'_>,
     ) -> Result<Self, String> {
         validate(plan)?;
         if plan.system_dns.is_some() != runtime.is_some() {
@@ -130,13 +193,24 @@ impl Ingress {
                 runtime.policy.limits()
             });
         let shared = Arc::new(Shared::for_plan(plan, limits));
-        let bridge = MetadataLanes::start(plan, &shared.stopping, limits.max_tcp)?;
-        crate::lease::reserve(
-            plan,
-            &tcp,
-            &udp,
-            ipv6_sockets.as_ref().map(|(tcp, udp)| (tcp, udp)),
-        )?;
+        let (bridge, lease) = match backend {
+            Backend::Wsl(wsl) => {
+                let bridge = MetadataLanes::start(wsl, &shared.stopping, limits.max_tcp)?;
+                crate::lease::reserve(
+                    wsl,
+                    &tcp,
+                    &udp,
+                    ipv6_sockets.as_ref().map(|(tcp, udp)| (tcp, udp)),
+                )?;
+                (bridge, Some(wsl))
+            }
+            // VM ownership is enforced by the isolated switch, guest watchdog
+            // and the VM supervisor. Never start a WSL journal custodian here.
+            Backend::Vm(query) => (
+                MetadataLanes::vm(query, &shared.stopping, limits.max_tcp)?,
+                None,
+            ),
+        };
 
         *lock(&shared.bridge) = Some(bridge);
         let worker_shared = Arc::clone(&shared);
@@ -167,7 +241,9 @@ impl Ingress {
                 if let Some(bridge) = bridge {
                     let _ = bridge.close();
                 }
-                let _ = crate::lease::release(&plan);
+                if let Some(owner) = lease {
+                    let _ = crate::lease::release(owner);
+                }
                 return Err(format!("start ingress worker: {error}"));
             }
         };
@@ -175,7 +251,6 @@ impl Ingress {
             let worker_shared = Arc::clone(&shared);
             let worker_plan = Arc::clone(&plan);
             let runtime = runtime.clone();
-            let lease_plan = Arc::clone(&plan);
             match thread::Builder::new()
                 .name("m1-ingress-ipv6".into())
                 .spawn(move || {
@@ -201,7 +276,9 @@ impl Ingress {
                     if let Some(bridge) = bridge {
                         let _ = bridge.close();
                     }
-                    let _ = crate::lease::release(&lease_plan);
+                    if let Some(owner) = lease {
+                        let _ = crate::lease::release(owner);
+                    }
                     return Err(format!("start IPv6 ingress worker: {error}"));
                 }
             }
@@ -296,6 +373,32 @@ impl Ingress {
         report
     }
 
+    /// VM-only monitoring separates permitted exceptions from refused routes.
+    pub(crate) fn vm_isolation(&self, runtime: &crate::managed::Runtime) -> serde_json::Value {
+        let dns = runtime.dns.vm_isolation().unwrap_or_default();
+        let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let stats = &self.shared.vm;
+        let denied = count(&stats.denied_direct);
+        let direct_udp = lock(&self.shared.counters).direct_udp;
+        serde_json::json!({
+            "enforced": runtime.policy.residential_open() && dns["denied_direct"] == 0
+                && denied == 0 && direct_udp == 0,
+            "dns":dns, "allowlist_tcp": count(&stats.allowlist_tcp),
+            "allowlist_tcp_ok": count(&stats.allowlist_tcp_ok),
+            "denied_direct":denied, "direct_udp":direct_udp,
+            "chain_tcp_failed":count(&stats.chain_tcp_failed),
+        })
+    }
+
+    pub(crate) fn vm_failed_connects(&self) -> u64 {
+        self.shared.vm.chain_tcp_failed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn reset_vm_flows(&self) {
+        self.shared.vm.epoch.fetch_add(1, Ordering::Release);
+        self.shared.disconnect_tcp();
+    }
+
     pub(crate) fn chain_tcp_attempts(&self) -> u64 {
         lock(&self.shared.counters).chain_tcp
     }
@@ -370,7 +473,17 @@ struct HealthCounters {
     last_error: Option<String>,
 }
 
+#[derive(Default)]
+struct VmCounters {
+    allowlist_tcp: AtomicU64,
+    allowlist_tcp_ok: AtomicU64,
+    denied_direct: AtomicU64,
+    chain_tcp_failed: AtomicU64,
+    epoch: AtomicU64,
+}
+
 struct Shared {
+    vm: VmCounters,
     limits: crate::policy::Limits,
     stopping: Arc<AtomicBool>,
     failure: Mutex<Option<String>>,
@@ -394,16 +507,14 @@ impl Shared {
     /// daemon, also offered to the installed persistence sink.
     fn for_plan(plan: &Plan, limits: crate::policy::Limits) -> Self {
         Self::with_flows(
-            FlowStats::recording(
-                Some(plan.target.name.as_str().into()),
-                FLOW_SINK.get().cloned(),
-            ),
+            FlowStats::recording(Some(plan.target.as_str().into()), FLOW_SINK.get().cloned()),
             limits,
         )
     }
 
     fn with_flows(flows: FlowStats, limits: crate::policy::Limits) -> Self {
         Self {
+            vm: VmCounters::default(),
             limits,
             stopping: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(None),
@@ -424,6 +535,10 @@ impl Shared {
 
     fn request_stop(&self) {
         self.stopping.store(true, Ordering::Release);
+        self.disconnect_tcp();
+    }
+
+    fn disconnect_tcp(&self) {
         for active in lock(&self.active).values() {
             let _ = active.client.shutdown(Shutdown::Both);
             if let Some(origin) = &active.origin {
@@ -899,6 +1014,9 @@ fn route_details(
     if original.port() == 53 {
         return Err("alternate plaintext DNS destination rejected".into());
     }
+    if plan.isolated_vm && protocol == "udp" && !runtime.policy.residential_open() {
+        return Err("vm_udp_residential_closed".into());
+    }
     if original == plan.ingress || runtime.policy.is_reserved_endpoint(original) {
         return Err("reserved business endpoint rejected".into());
     }
@@ -916,7 +1034,16 @@ fn route_details(
         .direct_alias(*original.ip())
         .map_err(|_| "unknown or expired managed DNS alias rejected".to_string())?;
     let actual = SocketAddrV4::new(alias.unwrap_or(*original.ip()), original.port());
-    if actual == plan.ingress || runtime.policy.is_reserved_endpoint(actual) {
+    if actual == plan.ingress
+        || runtime.policy.is_reserved_endpoint(actual)
+        || (plan.isolated_vm
+            && (actual.ip().is_private()
+                || actual.ip().is_loopback()
+                || actual.ip().is_link_local()
+                || actual.ip().is_unspecified()
+                || actual.ip().is_multicast()
+                || actual.ip().is_broadcast()))
+    {
         return Err("reserved resolved business endpoint rejected".into());
     }
     let allowlisted = if alias.is_some() {
@@ -944,6 +1071,28 @@ fn route(
     original: SocketAddrV4,
 ) -> Result<Route, String> {
     route_details(plan, runtime, protocol, original).map(|(route, _)| route)
+}
+
+/// Check the resolved endpoint immediately before dialing. A DNS alias
+/// authorizes only this session's mapped address at the original port.
+fn vm_direct_allowed(
+    runtime: Option<&crate::managed::Runtime>,
+    original: SocketAddrV4,
+    target: SocketAddrV4,
+) -> bool {
+    let Some(runtime) = runtime else { return false };
+    if target.port() != original.port()
+        || target.port() == 53
+        || runtime.policy.is_reserved_endpoint(target)
+        || runtime.dns.is_fake(*original.ip())
+    {
+        return false;
+    }
+    match runtime.dns.direct_alias(*original.ip()) {
+        Ok(Some(ip)) => ip == *target.ip(),
+        Ok(None) => original == target && runtime.policy.allows_ip(*target.ip()),
+        Err(_) => false,
+    }
 }
 
 fn select_route(
@@ -1278,7 +1427,16 @@ fn relay_udp(
     let mut queries = UdpQueries::default();
     let mut pending = Vec::with_capacity(UDP_BATCH);
     let mut keys = Vec::with_capacity(UDP_BATCH);
+    let mut epoch = 0;
     while !shared.is_stopping() {
+        if plan.isolated_vm && epoch != shared.vm.epoch.load(Ordering::Acquire) {
+            epoch = shared.vm.epoch.load(Ordering::Acquire);
+            for flow in flows.values() {
+                flow.stats.stopped();
+            }
+            flows.clear();
+            chain_setups.reset_vm();
+        }
         let mut made_progress = false;
         dns_workers.reap()?;
         keys.clear();
@@ -1520,6 +1678,9 @@ fn relay_udp(
             }
             let flow = flows.get_mut(&peer).expect("UDP flow was just selected");
             flow.stats.stage("relay");
+            if plan.isolated_vm && epoch != shared.vm.epoch.load(Ordering::Acquire) {
+                continue;
+            }
             match flow.socket.send(datagram) {
                 Ok(sent) if sent == size => {
                     flow.stats.tx(sent);
@@ -1532,6 +1693,9 @@ fn relay_udp(
                     flows.remove(&peer);
                 }
             }
+        }
+        if plan.isolated_vm && epoch != shared.vm.epoch.load(Ordering::Acquire) {
+            continue;
         }
         made_progress |= pump.collect(&mut flows, &shared);
         if !pump.is_empty() {
@@ -1552,6 +1716,7 @@ fn relay_udp(
         while !made_progress && !shared.is_stopping() {
             if udp_pump::wait(&udp, &mut flows, &shared, chain_setups.poll_timeout())?
                 || !chain_setups.idle()
+                || (plan.isolated_vm && epoch != shared.vm.epoch.load(Ordering::Acquire))
             {
                 break;
             }
@@ -1609,6 +1774,7 @@ fn schedule_dns_udp(
     let shared = Arc::clone(&workers.shared);
     shared.dns_udp_active.fetch_add(1, Ordering::AcqRel);
     let slot = DnsUdpSlot(Arc::clone(&shared));
+    let epoch = shared.vm.epoch.load(Ordering::Acquire);
     stats.tx(request.len());
     let spawn_failure = stats.failure_marker();
     let worker = thread::Builder::new()
@@ -1633,6 +1799,7 @@ fn schedule_dns_udp(
                 };
                 stats.stage("metadata");
                 if destination(&plan, "udp", peer, &shared)? != original
+                    || epoch != shared.vm.epoch.load(Ordering::Acquire)
                     || route(&plan, Some(&runtime), "udp", original)? != Route::Dns
                 {
                     return Err("UDP DNS mapping changed before reply".into());

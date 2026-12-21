@@ -22,6 +22,7 @@ pub(crate) struct IslandApps {
 }
 
 pub(crate) struct Desktop {
+    pub(crate) vm: super::hyperv::Fleet,
     pub(crate) page: Page,
     pub(crate) log_filter: LogFilter,
     pub(crate) logs: Vec<RuntimeLog>,
@@ -50,7 +51,7 @@ pub(crate) struct Desktop {
     /// 连接历史的环境名称筛选；`None` 表示全部环境。
     pub(crate) connection_environment: Option<String>,
     pub(crate) connections_scroll: VirtualListScrollHandle,
-    pub(crate) nav_focus: [FocusHandle; 6],
+    pub(crate) nav_focus: [FocusHandle; 7],
     pub(crate) fields: Fields,
     pub(crate) timezone_select: gpui_kit::Entity<TimezoneSelectState>,
     pub(crate) environment_distribution_select:
@@ -68,6 +69,8 @@ pub(crate) struct Desktop {
     pub(crate) reading_kind: Option<Kind>,
     pub(crate) refreshing: bool,
     pub(crate) last_poll: Instant,
+    pub(super) reconnect: super::bootstrap::Reconnect,
+    pub(crate) environment_refresh: super::environment_refresh::Refresh,
     pub(crate) primary_session: Option<usize>,
     pub(crate) status_at: Option<Instant>,
     pub(crate) status_valid: bool,

@@ -108,6 +108,8 @@ impl Primary {
 /// 界面线程交给托盘线程的全部信息。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Snapshot {
+    /// Separate command IDs keep VM requests outside name-based WSL lookups.
+    pub(crate) vm: Option<(String, Option<Command>)>,
     pub(crate) look: Look,
     /// 正在接管或需要恢复的发行版，多个时是「N 个环境」；空闲和状态未确认时为空。
     pub(crate) target: Option<String>,
@@ -176,6 +178,7 @@ impl EnvironmentAction {
 impl Snapshot {
     /// 界面还没发布过状态时的样子。
     pub(crate) const INITIAL: Self = Self {
+        vm: None,
         look: Look::Unknown,
         target: None,
         primary: Primary::Reconnect,
@@ -200,7 +203,16 @@ impl Snapshot {
     /// 悬停提示：第一行是程序名，下面是状态、需要恢复的原因和正在进行的操作。
     /// Windows 只显示前 127 个字符，原因放在操作前面也只会截掉末尾。
     pub(crate) fn tooltip(&self) -> String {
-        let mut tip = format!("WSL Proxy\n{}", self.status_line());
+        let title = if super::super::backend::attached() {
+            "WSL Proxy · Hyper-V"
+        } else {
+            "WSL Proxy"
+        };
+        let mut tip = format!("{title}\n{}", self.status_line());
+        if let Some((vm, _)) = &self.vm {
+            tip.push('\n');
+            tip.push_str(vm);
+        }
         if let Some(reason) = self.reason.as_ref().filter(|_| self.look == Look::Recovery) {
             tip.push('\n');
             tip.push_str(reason);
@@ -216,6 +228,10 @@ impl Snapshot {
 /// 菜单命令。编号从 1 开始，`TrackPopupMenu` 用 0 表示没有选任何一项。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    Hyperv,
+    VmStart,
+    VmStop,
+    VmRecover,
     /// 「去恢复接管」二级菜单里的一项：[`Snapshot::recovering`] 里第几个环境。
     RecoverOne(usize),
     /// 「启动或停止接管」二级菜单里的一项：[`Snapshot::environments`] 里第几个环境。
@@ -236,11 +252,12 @@ pub(crate) enum Command {
     Logs,
     Autostart,
     Island,
+    Detach,
     Exit,
 }
 
 impl Command {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 18] = [
         Self::Open,
         Self::Reconnect,
         Self::Environments,
@@ -254,6 +271,11 @@ impl Command {
         Self::Autostart,
         Self::Island,
         Self::Exit,
+        Self::Hyperv,
+        Self::VmStart,
+        Self::VmStop,
+        Self::VmRecover,
+        Self::Detach,
     ];
 
     pub(crate) fn id(self) -> usize {
@@ -286,6 +308,10 @@ impl Command {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Hyperv => "查看虚拟机",
+            Self::VmStart => "启动虚拟机",
+            Self::VmStop => "停止并关机",
+            Self::VmRecover => "恢复隔离",
             Self::Open => "打开 WSL Proxy",
             Self::Reconnect => "重新连接后台",
             Self::Environments => "打开环境页",
@@ -299,7 +325,8 @@ impl Command {
             Self::Logs => "查看运行日志",
             Self::Autostart => "开机自动启动",
             Self::Island => "显示顶部状态岛",
-            Self::Exit => "退出",
+            Self::Detach => "退出桌面，保留后台",
+            Self::Exit => "停止并退出",
         }
     }
 }
@@ -380,11 +407,26 @@ pub(crate) fn menu(snapshot: &Snapshot) -> Vec<Entry> {
     if matches!(snapshot.primary, Primary::Recover | Primary::Abandon) && snapshot.owned > 1 {
         entries.push(item(Command::Stop, idle_ui));
     }
+    if let Some((label, action)) = &snapshot.vm {
+        let mut items = vec![(Command::Hyperv, Command::Hyperv.label().to_owned(), true)];
+        if let Some(command) = action {
+            items.push((*command, command.label().to_owned(), idle_ui));
+        }
+        entries.push(Entry::Submenu {
+            label: label.clone(),
+            items,
+        });
+    }
     // 按环境启动或停止接管（决策 51）：每个环境一项，写它现在能做的事。
     // 界面忙时都置灰：启动和停止都会发请求。
     if !snapshot.environments.is_empty() {
         entries.push(Entry::Submenu {
-            label: "启动或停止接管".to_owned(),
+            label: if snapshot.vm.is_some() {
+                "WSL · 启动或停止接管"
+            } else {
+                "启动或停止接管"
+            }
+            .to_owned(),
             items: snapshot
                 .environments
                 .iter()
@@ -434,6 +476,7 @@ pub(crate) fn menu(snapshot: &Snapshot) -> Vec<Entry> {
         },
         Entry::Separator,
         // 忙的时候也能点：界面会说明为什么现在不能退出，比置灰更清楚。
+        item(Command::Detach, true),
         item(Command::Exit, true),
     ]);
     entries
@@ -498,6 +541,40 @@ mod tests {
         assert_eq!(Look::from_status(true, "recovery_required"), Look::Recovery);
     }
 
+    #[test]
+    fn a_same_named_wsl_environment_and_vm_use_separate_menu_commands() {
+        let entries = menu(&Snapshot {
+            vm: Some(("Sample".to_owned(), Some(Command::VmStop))),
+            environments: vec![TrayEnvironment {
+                name: "Sample".into(),
+                action: EnvironmentAction::Start,
+            }],
+            ..Snapshot::INITIAL
+        });
+        let commands: Vec<_> = entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Submenu { items, .. } => Some(items.iter().map(|t| t.0).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            commands,
+            vec![
+                vec![Command::Hyperv, Command::VmStop],
+                vec![Command::StartOne(0)]
+            ]
+        );
+        for cmd in [
+            Command::Hyperv,
+            Command::VmStart,
+            Command::VmStop,
+            Command::VmRecover,
+        ] {
+            assert_eq!(Command::from_id(cmd.id()), Some(cmd));
+            assert!(cmd.id() < RECOVER_ONE_BASE);
+        }
+    }
     #[test]
     fn command_ids_round_trip_and_zero_is_no_choice() {
         assert_eq!(Command::from_id(0), None);

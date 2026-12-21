@@ -237,6 +237,11 @@ fn reconcile_after_boot(
 }
 
 fn run(mut command: Command) -> Result<u8, Failure> {
+    if let Command::Hyperv(args) = command {
+        // The VM has its own owner lock, journal, network and DNS ledger.
+        // In particular do not reconcile WSL records or contact its daemon.
+        return controller::hyperv::execute(args).map_err(|why| Failure::new("hyperv", why));
+    }
     if matches!(command, Command::Rpc) {
         use std::io::Read;
         const LIMIT: u64 = 1024 * 1024;
@@ -251,8 +256,15 @@ fn run(mut command: Command) -> Result<u8, Failure> {
         }
         let req = serde_json::from_slice(without_bom(&bytes))
             .map_err(|_| Failure::new("rpc_input", "Expected one JSON request"))?;
-        let reply =
-            wsl_proxyctl::ipc::request(&req).map_err(|e| Failure::new("rpc_transport", e))?;
+        #[cfg(windows)]
+        let response =
+            wsl_proxyctl::deployment::previous_controller().and_then(|peer| match peer {
+                Some(peer) => peer.request(&req),
+                None => wsl_proxyctl::ipc::request(&req),
+            });
+        #[cfg(not(windows))]
+        let response = wsl_proxyctl::ipc::request(&req);
+        let reply = response.map_err(|e| Failure::new("rpc_transport", e))?;
         let rc = if reply.get("code").is_some() {
             1
         } else if reply.get("passed").and_then(|v| v.as_bool()) == Some(false) {
@@ -327,6 +339,11 @@ fn run(mut command: Command) -> Result<u8, Failure> {
         }
         return Ok(0);
     }
+    // Only the account-wide owner may finish an online desktop move. Never
+    // create an empty store if the final copy failed.
+    let directory = host::data_dir().map_err(|e| Failure::new("controller_error", e))?;
+    wsl_proxyctl::deployment::finish_handoff(&directory)
+        .map_err(|e| Failure::new("controller_error", e))?;
     // Records of a release before decision 40 move to their environment
     // before anything reads them.
     transition::migrate_legacy().map_err(|e| Failure::new("controller_error", e))?;

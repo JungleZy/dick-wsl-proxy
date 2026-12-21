@@ -266,22 +266,19 @@ fn forwarding_sessions(sessions: &[Value]) -> impl Iterator<Item = &Value> {
 }
 
 /// 全部有转发观测的环境的某一项流量之和；一个都没有时返回 `None`。
-fn summed(sessions: &[Value], key: &str) -> Option<f64> {
+fn summed(sessions: &[Value], vm: Option<&Value>, key: &str) -> Option<f64> {
     forwarding_sessions(sessions)
-        .map(|session| {
-            session["forwarding"]["traffic"][key]
-                .as_f64()
-                .unwrap_or_default()
-                .max(0.)
-        })
+        .map(|s| &s["forwarding"])
+        .chain(vm)
+        .map(|entry| entry["traffic"][key].as_f64().unwrap_or_default().max(0.))
         .reduce(|total, value| total + value)
 }
 
 /// 全部有转发观测的环境的上行、下行速率之和（字节每秒）；没有任何环境在转发时返回 `None`。
-pub(crate) fn summed_rates(sessions: &[Value]) -> Option<(f64, f64)> {
+pub(crate) fn summed_rates(sessions: &[Value], vm: Option<&Value>) -> Option<(f64, f64)> {
     Some((
-        summed(sessions, "tx_bytes_per_sec")?,
-        summed(sessions, "rx_bytes_per_sec")?,
+        summed(sessions, vm, "tx_bytes_per_sec")?,
+        summed(sessions, vm, "rx_bytes_per_sec")?,
     ))
 }
 
@@ -432,9 +429,12 @@ impl Desktop {
         } else {
             &[]
         };
-        let observed = forwarding_sessions(sessions).count();
-        let sum = |key: &str| json!(summed(sessions, key).unwrap_or_default());
-        let total = |key: &str| bytes(summed(sessions, key).unwrap_or_default() as u64);
+        let traffic = self.vm.traffic();
+        let vm = traffic.as_ref();
+        let observed =
+            forwarding_sessions(sessions).count() + self.vm.rows().filter(|m| m.running()).count();
+        let sum = |key: &str| json!(summed(sessions, vm, key).unwrap_or_default());
+        let total = |key: &str| bytes(summed(sessions, vm, key).unwrap_or_default() as u64);
         let (tx_rate, rx_rate) = (
             rate(&sum("tx_bytes_per_sec")),
             rate(&sum("rx_bytes_per_sec")),
@@ -728,12 +728,22 @@ impl Desktop {
             .items_center()
             .justify_end()
             .gap_3()
+            .when(self.vm.visible(), |bar| {
+                bar.child(
+                    Button::new("connection-hyperv")
+                        .small()
+                        .outline()
+                        .label(format!("Hyper-V · {}", self.vm.summary()))
+                        .tooltip("查看虚拟机独立的出口和转发计数。下方连接记录来自 WSL。")
+                        .on_click(cx.listener(|this, _, _, cx| this.open_vm(cx))),
+                )
+            })
             .child(self.probe_button(cx))
             .child(
                 ButtonGroup::new("connection-actions")
                     .child(
                         self.button("export", "导出脱敏诊断", UiAction::Export, locked, cx)
-                            .tooltip("导出全部环境的状态，密码等敏感信息已去掉。")
+                            .tooltip("导出 WSL 环境的脱敏诊断。")
                             .small(),
                     )
                     .child(
@@ -742,7 +752,10 @@ impl Desktop {
                             "重置 DNS 别名",
                             UiAction::ResetDnsAliases,
                             // 别名记录是全部环境共用的：所有环境都空闲时才能重置。
-                            locked || !self.status_valid || !self.owned_sessions().is_empty(),
+                            locked
+                                || !self.status_valid
+                                || !self.owned_sessions().is_empty()
+                                || self.vm.in_use(),
                             cx,
                         )
                         .tooltip("只在提示 DNS 别名号段已用完时使用；需要先停止全部环境的接管。")
@@ -1338,9 +1351,12 @@ mod tests {
     #[test]
     fn traffic_sums_every_forwarding_environment_and_is_none_without_any() {
         let sessions = two_sessions();
-        assert_eq!(summed_rates(&sessions), Some((120.0, 400.5)));
-        assert_eq!(summed_rates(&sessions[2..]), None);
-        assert_eq!(summed_rates(&[]), None);
+        assert_eq!(summed_rates(&sessions, None), Some((120.0, 400.5)));
+        assert_eq!(summed_rates(&sessions[2..], None), None);
+        assert_eq!(summed_rates(&[], None), None);
+        let vm = json!({"traffic":{"tx_bytes_per_sec":4,"rx_bytes_per_sec":7}});
+        assert_eq!(summed_rates(&sessions, Some(&vm)), Some((124.0, 407.5)));
+        assert_eq!(summed_rates(&[], Some(&vm)), Some((4.0, 7.0)));
     }
 
     #[test]

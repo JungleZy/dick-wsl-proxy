@@ -79,6 +79,18 @@ pub struct Unanswered {
 }
 
 impl ManagedDns {
+    pub(crate) fn for_vm(
+        policy: Arc<crate::policy::Policy>,
+        dir: &std::path::Path,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            resolver: Arc::new(Resolver::with_ledger(
+                policy,
+                Some(dir.join("dns-alias.highwater")),
+            )?),
+        })
+    }
+
     pub fn new(policy: Arc<crate::policy::Policy>) -> Result<Self, String> {
         Ok(Self {
             resolver: Arc::new(Resolver::new(policy)?),
@@ -123,6 +135,30 @@ impl ManagedDns {
     /// What managed DNS did since this takeover started.
     pub fn report(&self) -> serde_json::Value {
         self.resolver.report()
+    }
+
+    pub(crate) fn is_vm(&self) -> bool {
+        self.resolver.vm.is_some()
+    }
+
+    pub(crate) fn vm_isolation(&self) -> Option<serde_json::Value> {
+        self.resolver.vm.as_ref().map(VmDns::snapshot)
+    }
+
+    pub(crate) fn vm_failures(&self) -> u64 {
+        self.resolver
+            .vm
+            .as_ref()
+            .map_or(0, |s| s.failed.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn vm_rechecking(&self, enabled: bool) {
+        if let Some(vm) = &self.resolver.vm {
+            vm.rechecking.store(enabled, Ordering::Release);
+            if enabled {
+                lock(&self.resolver.upstreams.idle).clear();
+            }
+        }
     }
 
     /// Search suffixes from the target's resolver configuration: names under
@@ -248,6 +284,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The state behind `ManagedDns`, shared with background refreshes.
 struct Resolver {
     policy: Arc<crate::policy::Policy>,
+    vm: Option<VmDns>,
     tls: TlsConnector,
     aliases: Mutex<Aliases>,
     probe: Mutex<Probe>,
@@ -271,6 +308,33 @@ struct Resolver {
     fake_enabled: AtomicBool,
     fake_unavailable: Mutex<Option<String>>,
     search: Mutex<Vec<String>>,
+}
+
+/// One count per logical DoH exchange, including a possible reconnect.
+/// Kept per VM session, never per hostname or per workstation.
+#[derive(Default)]
+struct VmDns {
+    rechecking: AtomicBool,
+    chain: AtomicU64,
+    chain_ok: AtomicU64,
+    direct: AtomicU64,
+    direct_ok: AtomicU64,
+    failed: AtomicU64,
+    closed: AtomicU64,
+    denied_direct: AtomicU64,
+}
+
+impl VmDns {
+    fn snapshot(&self) -> serde_json::Value {
+        let read = |v: &AtomicU64| v.load(Ordering::Relaxed);
+        serde_json::json!({
+            "rechecking": self.rechecking.load(Ordering::Acquire),
+            "chain": read(&self.chain), "chain_ok": read(&self.chain_ok),
+            "allowlist": read(&self.direct), "allowlist_ok": read(&self.direct_ok),
+            "failed": read(&self.failed), "closed": read(&self.closed),
+            "denied_direct": read(&self.denied_direct),
+        })
+    }
 }
 
 /// What managed DNS did, for the status report.
@@ -386,6 +450,13 @@ struct Alias {
 
 impl Resolver {
     fn new(policy: Arc<crate::policy::Policy>) -> Result<Self, String> {
+        Self::with_ledger(policy, None)
+    }
+
+    fn with_ledger(
+        policy: Arc<crate::policy::Policy>,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
         let mut builder = TlsConnector::builder();
         builder.min_protocol_version(Some(Protocol::Tlsv12));
         let tls = builder
@@ -396,10 +467,16 @@ impl Resolver {
         // Only when fake-ip may be used: otherwise, or when the ledger has
         // already gone past the lower half, the ledger keeps the whole range.
         let mut aliases = Aliases::default();
+        if let Some(path) = &path {
+            aliases.ledger = AliasLedger::at(path.clone());
+        }
         let (fake, fake_unavailable) = if !policy.fake_ip() {
             (None, Some("fake_ip_off_in_policy".to_owned()))
         } else {
-            match ledger::current_high() {
+            match path
+                .as_deref()
+                .map_or_else(ledger::current_high, ledger::read_alias_highwater)
+            {
                 Ok(high) if high <= fake::LEDGER_FLOOR => {
                     match FakePool::above(fake::LEDGER_FLOOR) {
                         Some(pool) => {
@@ -421,6 +498,7 @@ impl Resolver {
         };
         Ok(Self {
             policy,
+            vm: path.is_some().then(VmDns::default),
             tls,
             aliases: Mutex::new(aliases),
             probe: Mutex::new(Probe::default()),
@@ -505,6 +583,12 @@ impl Resolver {
     /// malformed query, goes to the worker, which also gives error answers.
     fn answer_now(&self, wire: &[u8]) -> Option<Vec<u8>> {
         let query = Message::query(wire).ok()?;
+        if self.vm.as_ref().is_some_and(|vm| {
+            vm.rechecking.load(Ordering::Acquire) || !self.policy.residential_open()
+        }) {
+            // The worker sends SERVFAIL for ordinary questions.
+            return None;
+        }
         // The readiness probe must reach the upstream, never the cache.
         if self.probe.lock().ok()?.name.as_deref() == Some(query.question.name.as_str()) {
             return None;
@@ -548,6 +632,9 @@ impl Resolver {
 
     fn arm_probe(&self, name: &str) -> Result<(), String> {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
+        if self.vm.is_some() && self.policy.allows_domain(&name) {
+            return Err("vm_dns_probe_is_direct".into());
+        }
         if name.is_empty()
             || name.len() > 253
             || name.split('.').any(|label| {
@@ -591,9 +678,11 @@ impl Resolver {
         wire: &[u8],
         udp: bool,
     ) -> Result<Vec<u8>, String> {
-        let direct = query.question.kind == 1
-            && !query.dnssec
-            && self.policy.allows_domain(&query.question.name);
+        let allowlisted = self.policy.allows_domain(&query.question.name);
+        if !allowlisted && let Some(vm) = &self.vm {
+            self.require_question(vm, &query.question.name)?;
+        }
+        let direct = query.question.kind == 1 && !query.dnssec && allowlisted;
         let limit = if udp { query.udp_size } else { MAX_DNS };
         // The readiness probe must reach the upstream through the chain, so
         // its name never comes from the cache.
@@ -618,7 +707,9 @@ impl Resolver {
         let cached = if probing {
             None
         } else {
-            self.answers.lookup(&key, wire, now)
+            self.answers
+                .lookup(&key, wire, now)
+                .filter(|hit| !hit.stale || allowlisted || self.vm.is_none())
         };
         let fresh = cached.is_none();
         // Count once at the final cache decision. A miss in answer_now
@@ -645,6 +736,9 @@ impl Resolver {
                 .flights
                 .run(&key, wire, || self.ask_upstream(query, wire))?,
         };
+        if !allowlisted && let Some(vm) = &self.vm {
+            self.require_question(vm, &query.question.name)?;
+        }
         let response = Message::response(&response_wire, query)?;
         let answer = finish_answer(
             query,
@@ -658,6 +752,7 @@ impl Resolver {
             self.answers.put(key, &response_wire, now);
         }
         if !direct
+            && (fresh || self.vm.is_none())
             && query.question.kind == 1
             && matches!(response.flags & 15, 0 | 3)
             && response.flags & 0x0200 == 0
@@ -742,8 +837,73 @@ impl Resolver {
 
     fn ask_upstream(&self, query: &Message, wire: &[u8]) -> Result<Vec<u8>, String> {
         self.ask_with(query, |route, waited| {
-            self.exchange_via(route, wire, waited)
+            self.guarded_exchange(route, wire, || self.exchange_via(route, wire, waited))
         })
+    }
+
+    // systemd-resolved stays available to the probe UID while ordinary
+    // guest processes are fenced. Restrict its forwarded questions too.
+    fn require_question(&self, vm: &VmDns, name: &str) -> Result<(), String> {
+        self.require_residential(vm)?;
+        if vm.rechecking.load(Ordering::Acquire)
+            && !matches!(name, "my.ippure.com" | "api.ipify.org")
+            && lock(&self.probe).name.as_deref() != Some(name)
+        {
+            vm.closed.fetch_add(1, Ordering::Relaxed);
+            return Err("vm_dns_awaiting_exit".into());
+        }
+        Ok(())
+    }
+
+    fn require_residential(&self, vm: &VmDns) -> Result<(), String> {
+        if self.policy.residential_open() {
+            return Ok(());
+        }
+        vm.closed.fetch_add(1, Ordering::Relaxed);
+        Err("residential_dialer_closed".into())
+    }
+
+    /// Enforce on the actual question at the last boundary shared by
+    /// pooled and fresh DoH. No exchange, including a refresh, can grant
+    /// itself permission to use the direct resolver.
+    fn guarded_exchange(
+        &self,
+        route: Route<'_>,
+        wire: &[u8],
+        exchange: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let Some(vm) = &self.vm else {
+            return exchange();
+        };
+        let query = Message::query(wire)?;
+        let (attempts, successes) = match route {
+            Route::Direct(addr, tls) => {
+                if self.policy.direct_dns() != Some((addr, tls))
+                    || !self.policy.allows_domain(&query.question.name)
+                {
+                    vm.denied_direct.fetch_add(1, Ordering::Relaxed);
+                    return Err("vm_dns_direct_denied".into());
+                }
+                (&vm.direct, &vm.direct_ok)
+            }
+            Route::Chain => {
+                self.require_question(vm, &query.question.name)?;
+                (&vm.chain, &vm.chain_ok)
+            }
+        };
+        attempts.fetch_add(1, Ordering::Relaxed);
+        let result = exchange();
+        // A valid HTTPS exchange may still be a refused or incorrect DNS reply.
+        if result.as_ref().is_ok_and(|wire| match route {
+            Route::Direct(..) => direct_answer_usable(&query, wire),
+            Route::Chain => Message::response(wire, &query)
+                .is_ok_and(|r| matches!(r.flags & 15, 0 | 3) && r.flags & 0x0200 == 0),
+        }) {
+            successes.fetch_add(1, Ordering::Relaxed);
+        } else if matches!(route, Route::Chain) {
+            vm.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     fn ask_with(
@@ -949,9 +1109,19 @@ impl Resolver {
         wire: &[u8],
         budget: Duration,
     ) -> Result<Vec<u8>, String> {
+        if let Some(vm) = &self.vm
+            && matches!(route, Route::Chain)
+        {
+            self.require_residential(vm)?;
+        }
         // Each query gets its own I/O budget, also on a connection kept from earlier.
         upstream.reader.get_mut().get_mut().deadline = Instant::now() + budget;
         let response = post_query(&mut upstream.reader, self.tls_name(route), wire)?;
+        if let Some(vm) = &self.vm
+            && matches!(route, Route::Chain)
+        {
+            self.require_residential(vm)?;
+        }
         upstream.uses += 1;
         // Reuse only an exactly framed HTTP/1.1 exchange with nothing left over.
         if response.keep_alive

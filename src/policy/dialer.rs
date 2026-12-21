@@ -324,6 +324,14 @@ impl Dialer {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
+    pub(super) fn ensure_open(&self) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            Err("residential_dialer_closed".into())
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn path(&self) -> ResidentialPath {
         match self.path.load(Ordering::Acquire) {
             PATH_DIRECT => ResidentialPath::Direct,
@@ -342,6 +350,7 @@ impl Dialer {
     /// A chain to `dest`: on a pooled tunnel when one is alive, otherwise a
     /// fresh one. A silent pooled tunnel cannot spend the fresh setup budget.
     pub(super) fn chain(self: &Arc<Self>, target: &ChainTarget) -> Result<TcpStream, String> {
+        self.ensure_open()?;
         self.chain_with_pooled_timeout(target, SETUP_TIMEOUT)
     }
 
@@ -705,6 +714,7 @@ impl Dialer {
     /// Direct mode resolves a configured host name on Windows because the
     /// first hop is no longer used for that transport.
     pub(super) fn open_residential(&self, deadline: Instant) -> Result<TcpStream, String> {
+        self.ensure_open()?;
         if self.path() == ResidentialPath::Direct {
             return self.open_residential_direct(deadline);
         }

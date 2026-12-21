@@ -90,6 +90,37 @@ pub(super) struct MetadataLanes {
 }
 
 impl MetadataLanes {
+    pub(super) fn vm(
+        lookup: super::VmLookup,
+        stopping: &Arc<AtomicBool>,
+        max_tcp: usize,
+    ) -> Result<Self, String> {
+        Self::start_with(max_tcp, |name, capacity| {
+            let (send, recv) = mpsc::sync_channel(capacity);
+            let query = Arc::clone(&lookup);
+            let stopping = Arc::clone(stopping);
+            let worker = thread::Builder::new()
+                .name(name.replace("wsl-", "vm-"))
+                .spawn(move || {
+                    dispatch(
+                        recv,
+                        &stopping,
+                        KEEPALIVE_IDLE,
+                        move |batch| query(batch),
+                        || {},
+                    );
+                    Ok(())
+                })
+                .map_err(|_| "vm_metadata_thread_unavailable")?;
+            Ok(MetadataLane {
+                stats: Arc::default(),
+                helper: HelperWatch::default(),
+                jobs: Some(send),
+                worker: Some(worker),
+            })
+        })
+    }
+
     pub(super) fn start(
         plan: &Plan,
         stopping: &Arc<AtomicBool>,

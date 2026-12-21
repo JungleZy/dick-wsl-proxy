@@ -265,6 +265,21 @@ fn open(path: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
+/// A separate VM controller reads the common policy without creating a DB,
+/// migrating the schema or accessing any distribution's residential row.
+pub(crate) fn read_only_policy(path: &Path) -> Result<Config, String> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| "vm_profile_open_failed")?;
+    let profile: String = db
+        .query_row(
+            "SELECT profile_json FROM desktop_state WHERE id = 1 AND revision > 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "vm_profile_read_failed")?;
+    serde_json::from_str(&profile).map_err(|_| "vm_profile_invalid".into())
+}
+
 /// Stores written before HTTP proxies were supported lack the protocol
 /// column; their saved proxy is SOCKS5. Earlier releases name the columns they
 /// read and write, so they keep working on a migrated store.

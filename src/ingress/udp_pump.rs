@@ -381,15 +381,8 @@ mod tests {
 
     fn plan(origins: Vec<SocketAddrV4>) -> Plan {
         Plan {
-            target: crate::host::Distro {
-                id: "test-id".into(),
-                name: "test-distro".into(),
-                base_path: "test-path".into(),
-                version: 2,
-            },
-            cgroup_ns: "test-cgroup-ns".into(),
-            cgroup_root: "/test-cgroup".into(),
-            boot_id: "test-boot".into(),
+            target: "test-distro".into(),
+            isolated_vm: false,
             guest: Ipv4Addr::LOCALHOST,
             ingress: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18080),
             origins,

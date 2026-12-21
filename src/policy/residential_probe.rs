@@ -23,6 +23,25 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 type Outcome = Result<(), &'static str>;
 
 impl Policy {
+    /// Match the VM startup route. If the direct handshake fails, verify
+    /// that the fallback actually works before attempting an exit lookup.
+    #[cfg(windows)]
+    pub(crate) fn probe_vm_transport(&self) -> Result<(), &'static str> {
+        match self.probe_direct() {
+            Ok(()) => {
+                self.dialer.use_direct();
+                Ok(())
+            }
+            Err(direct) => self.probe_chained().map_err(|chained| {
+                if chained.starts_with("first_hop_") || direct == "residential_auth_rejected" {
+                    direct
+                } else {
+                    chained
+                }
+            }),
+        }
+    }
+
     /// Authenticates to the residential proxy and asks it to CONNECT to the
     /// DNS upstream once directly from Windows and once through the first hop.
     /// The direct path is only a transport check. It never connects the final

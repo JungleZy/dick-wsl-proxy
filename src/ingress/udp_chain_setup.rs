@@ -175,6 +175,17 @@ impl<K: Ord + Copy + Send + 'static, T: Send + 'static> ChainSetups<K, T> {
         }
     }
 
+    pub(super) fn reset_vm(&mut self) {
+        for (_, item) in std::mem::take(&mut self.pending) {
+            item.stats.stopped();
+            self.retiring.push(item.worker);
+        }
+        for item in self.ready.drain(..) {
+            item.stats.stopped();
+        }
+        self.backoff.clear();
+    }
+
     /// Starts `connect` on its own thread and holds `datagram` until it
     /// finishes. A refusal hands the accounting record back to the caller.
     pub(super) fn start(
@@ -323,6 +334,29 @@ mod tests {
             assert!(Instant::now() < deadline, "setup did not finish");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn vm_reset_discards_payloads_even_if_pending_setup_succeeds_later() {
+        let stats = Arc::new(FlowStats::new());
+        let mut setups: ChainSetups<u16, u8> = ChainSetups::new();
+        let (release, gate) = mpsc::channel::<()>();
+        setups
+            .start(1, address(443), b"old", stats.begin("udp"), move || {
+                gate.recv().unwrap();
+                Ok(7)
+            })
+            .map_err(|(_, e)| e)
+            .unwrap();
+        setups.reset_vm();
+        release.send(()).unwrap();
+        setups
+            .start(1, address(443), b"new", stats.begin("udp"), || Ok(8))
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let ready = wait_ready(&mut setups, Instant::now());
+        assert_eq!(ready.datagrams, vec![b"new".to_vec()]);
+        assert!(setups.finished(Instant::now()).is_empty());
     }
 
     #[test]

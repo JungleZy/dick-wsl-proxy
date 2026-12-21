@@ -9,6 +9,39 @@ const TRAFFIC_SAMPLE_LIMIT: usize = 60;
 /// 首页事件时间线显示的运行日志条数。
 const EVENT_LIMIT: usize = 5;
 
+/// Only the UI schedules reconnects. A failed write is never put back on
+/// the queue. Keep the deadline until a complete bootstrap has succeeded.
+#[derive(Default)]
+pub(super) struct Reconnect {
+    deadline: Option<Instant>,
+    failures: u8,
+    automatic: bool,
+}
+
+impl Reconnect {
+    fn failed(&mut self, kind: Kind, error: &str, now: Instant) {
+        // A busy pipe is still owned. Keep polling it normally. On a lost
+        // pin, re-read the handoff receipt and authenticate the owner again.
+        let lost = matches!(
+            error,
+            "ipc_unavailable: Windows error 2" | "ipc_untrusted_server: ipc_untrusted_server_image"
+        ) || error.starts_with("ipc_sibling_unavailable:");
+        if lost || kind == Kind::Bootstrap {
+            let delay = [2, 4, 8, 16, 30][usize::from(self.failures.min(4))];
+            self.deadline = Some(now + Duration::from_secs(delay));
+            self.failures = self.failures.saturating_add(1);
+        }
+    }
+
+    fn poll(&self, now: Instant, blocked: bool) -> Option<Kind> {
+        match self.deadline {
+            None => Some(Kind::Status),
+            Some(at) if now >= at && !blocked && !self.automatic => Some(Kind::Bootstrap),
+            Some(_) => None,
+        }
+    }
+}
+
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::notification::Notification;
@@ -316,6 +349,7 @@ impl Desktop {
         }));
         let (sender, replies) = worker();
         let mut this = Self {
+            vm: super::hyperv::Fleet::load(),
             page: Page::Overview,
             log_filter: LogFilter::All,
             logs: Vec::new(),
@@ -352,6 +386,8 @@ impl Desktop {
             reading_kind: None,
             refreshing: false,
             last_poll: Instant::now(),
+            reconnect: Reconnect::default(),
+            environment_refresh: Default::default(),
             primary_session: None,
             status_at: None,
             status_valid: false,
@@ -444,13 +480,15 @@ impl Desktop {
             error_notice_seq: 0,
             reminder: None,
             status_notice: None,
-            island_enabled: super::island::enabled_preference(),
-            system_notifications: super::alerts::enabled_preference(),
+            island_enabled: !super::backend::attached() && super::island::enabled_preference(),
+            system_notifications: !super::backend::attached()
+                && super::alerts::enabled_preference(),
             alerts: super::alerts::Alerts::default(),
             opacity,
             updater: super::update::Updater::new(),
             // 第一次打开时从第一步开始引导；首页正好是第一步的页面。
-            onboarding: (!super::onboarding::done_preference()).then_some(0),
+            onboarding: (!super::backend::attached() && !super::onboarding::done_preference())
+                .then_some(0),
         };
         this.send(Kind::Bootstrap, Value::Null, cx);
         cx.spawn_in(window, async move |view, cx| {
@@ -540,6 +578,7 @@ impl Desktop {
             let Some(name) = request["name"].as_str() else {
                 return;
             };
+            self.environment_refresh.detail_requested();
             detail_epoch = Some(self.detail_requests.begin(name));
         } else if kind == Kind::Preflight {
             let Some(target) = request["target"].as_str() else {
@@ -967,9 +1006,12 @@ impl Desktop {
         }
         let name = &task.name;
         let install = task.install.clone();
-        // The controller writes this file beside its EXE, which is this EXE's sibling.
-        let progress_file = wsl_proxyctl::paths::data_dir()
-            .ok()
+        // Use the authenticated WSL controller's database directory, including
+        // when the UI and the controller are in separate installations.
+        let progress_file = self
+            .profile_path
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).parent())
             .map(|directory| directory.join(format!("environment-progress-{name}.json")));
         let epoch = task.epoch;
         self.environment_progress_reading = true;
@@ -1004,6 +1046,7 @@ impl Desktop {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vm_tick(window, cx);
         // 开机自启后第一次叫出主窗口：要经过 gpui 激活，窗口才会摆成打开时给的
         // 位置和大小；直接显示会停在 Windows 的默认大小（`tray::show_main_window`）。
         if super::tray::take_first_show() {
@@ -1014,12 +1057,13 @@ impl Desktop {
         while let Ok(reply) = self.replies.try_recv() {
             self.handle_reply(reply, window, cx);
         }
+        self.environment_refresh_tick(window, cx);
         if !self.locked()
             && let Some(reply) = self.deferred_preflight.take()
         {
             self.handle_reply(reply, window, cx);
         }
-        let operation_active = self.busy.is_some() || self.reading;
+        let operation_active = self.busy.is_some() || (self.reading && !self.reconnect.automatic);
         // 进度框里的已用时间每过一秒重画一次。
         if self.loading_dialog_open
             && let Some(started) = self.operation_started
@@ -1058,7 +1102,9 @@ impl Desktop {
                 up: sample.tx,
                 down: sample.rx,
             });
-        self.sync_island_apps(cx);
+        if !super::backend::attached() || self.island_enabled {
+            self.sync_island_apps(cx);
+        }
         if let Some(request) = super::island::take_request().filter(|_| !self.exiting) {
             self.handle_island_request(request, cx);
         }
@@ -1074,8 +1120,23 @@ impl Desktop {
         super::tray::publish(snapshot);
         // 退出进行中不轮询：后台关闭后再查状态只会报连不上。
         if !self.exiting && self.last_poll.elapsed() >= STATUS_POLL_INTERVAL {
-            self.last_poll = Instant::now();
-            self.send(Kind::Status, json!({"command":"status"}), cx);
+            let now = Instant::now();
+            let blocked = self.refreshing
+                || self.management_locked()
+                || self.target_ops.active()
+                || self.updater.busy()
+                || self.exit_confirm_pending
+                || self.exit_anyway_pending
+                || window.has_active_dialog(cx);
+            if let Some(kind) = self.reconnect.poll(now, blocked) {
+                self.last_poll = now;
+                if kind == Kind::Bootstrap {
+                    self.send(kind, Value::Null, cx);
+                    self.reconnect.automatic = self.reading_kind == Some(kind);
+                } else {
+                    self.send(kind, json!({"command":"status"}), cx);
+                }
+            }
         }
         if self.confirmation_pending && !self.loading_dialog_open {
             self.confirmation_pending = false;
@@ -1158,6 +1219,10 @@ impl Desktop {
     /// 处理后台的一条回复。各类读取的结果先单独处理；其余按成功或失败更新页面，
     /// 再统一收尾（状态错误、退出流程、环境结果框、日志刷新），收尾部分依赖这里的顺序。
     fn handle_reply(&mut self, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(reply.kind, Kind::List | Kind::EnvironmentPeek) {
+            self.accept_environment_refresh(reply, window, cx);
+            return;
+        }
         if reply.kind == Kind::Connections {
             self.accept_connection_history(reply.result, cx);
             cx.notify();
@@ -1278,6 +1343,13 @@ impl Desktop {
             self.reading = false;
             self.reading_kind = None;
         }
+        if reply.kind == Kind::Bootstrap
+            && self.reconnect.automatic
+            && (!current_epoch || self.exiting)
+        {
+            self.reconnect.automatic = false;
+            return;
+        }
         if reply.kind == Kind::Shutdown {
             self.finish_exit(reply.result, cx);
             cx.notify();
@@ -1308,6 +1380,9 @@ impl Desktop {
         match reply.result {
             Err(error) => self.on_reply_error(reply.kind, error, window, cx),
             Ok(value) => self.on_reply_value(reply.kind, value, window, cx),
+        }
+        if reply.kind == Kind::Bootstrap {
+            self.reconnect.automatic = false;
         }
         if background {
             // 完成时用独立的通知，不打断另一个环境的操作或正在显示的错误。
@@ -1407,11 +1482,12 @@ impl Desktop {
     ) {
         if matches!(kind, Kind::Status | Kind::Bootstrap) {
             self.status_valid = false;
+            self.reconnect.failed(kind, &error, Instant::now());
         }
         // 查状态（主要是 2 秒一次的轮询）失败不写错误通知：错误通知是用户操作的结果，
         // 例如后台被命令行发起的启动占着时，它会盖掉预检未通过这类原因，状态恢复后还挂着。
         // 改弹一条不自动消失的通知，状态重新读到时撤掉。
-        if kind == Kind::Status {
+        if kind == Kind::Status || (kind == Kind::Bootstrap && self.reconnect.automatic) {
             self.show_status_failure(&error, window, cx);
             cx.notify();
             return;
@@ -1513,6 +1589,7 @@ impl Desktop {
         match kind {
             Kind::Bootstrap => {
                 if let Some(distributions) = value["distributions"].as_array() {
+                    self.environment_refresh.list_loaded();
                     self.distributions = distributions.clone();
                     self.forget_missing_environment(window, cx);
                 }
@@ -1522,7 +1599,12 @@ impl Desktop {
                 let job = value["status"]["environment_job"].clone();
                 self.accept_status(value["status"].take());
                 if self.status_valid {
+                    self.reconnect = Reconnect::default();
                     self.clear_status_failure(window, cx);
+                } else {
+                    self.reconnect
+                        .failed(kind, "invalid_status", Instant::now());
+                    return;
                 }
                 self.accept_logs(&value["logs"], false);
                 // 连接时读到的就是未筛选的最新日志，首页时间线直接用它。
@@ -1598,15 +1680,7 @@ impl Desktop {
             | Kind::EnvironmentAppCommand
             | Kind::IslandApps
             | Kind::IslandLaunch => {}
-            Kind::List => {
-                self.distributions = value.as_array().cloned().unwrap_or_default();
-                // 和自动清除用同一条规则判断目标还在不在，界面和库里才不会不一致。
-                self.forget_missing_environment(window, cx);
-                self.preflight = None;
-                self.pending_prepare = None;
-                self.unsaved = self.draft_unsaved(cx);
-                self.notice = "列表已刷新；未启动 WSL。".into();
-            }
+            Kind::List | Kind::EnvironmentPeek => unreachable!("handled above"),
             // 已在循环开头单独处理，不会走到这里。
             Kind::Logs => {}
             // 只重置这次保存的那一页；其他页没保存的输入原样保留。
@@ -2036,6 +2110,14 @@ impl Desktop {
         match action {
             // 托盘自己打开窗口，不经过界面。
             Command::Open => {}
+            Command::Hyperv => self.open_vm(cx),
+            Command::VmStart => self.vm_prompt(super::hyperv::Action::Start, None, window, cx),
+            Command::VmStop => self.vm_prompt(super::hyperv::Action::Stop, None, window, cx),
+            Command::VmRecover => self.vm_prompt(super::hyperv::Action::Recover, None, window, cx),
+            Command::Detach => self.detach_desktop(cx),
+            Command::Exit if self.vm.in_use() => {
+                self.prompt_vm_first(super::hyperv::Follow::Exit, window, cx)
+            }
             Command::Exit => self.request_exit(cx),
             Command::Reconnect => self.refresh_or_reconnect(cx),
             Command::Environments => self.open_page(Page::Environment, cx),
@@ -2056,6 +2138,10 @@ impl Desktop {
                 self.prompt_stop_all(window, cx);
             }
             // 托盘或状态岛上已经确认过：直接停，主窗口不出来（决策 48）。
+            Command::StopNow if self.vm.in_use() => {
+                super::tray::show_main_window();
+                self.prompt_stop_all(window, cx);
+            }
             Command::StopNow => self.stop_all_now(cx),
             // 托盘「启动或停止接管」里点的那个环境（决策 51）。启动照常在主窗口里
             // 预检、确认；停止已经在托盘里确认过，直接停。菜单画好后环境不见了就不做。
@@ -2148,6 +2234,12 @@ impl Desktop {
     }
 
     fn accept_status(&mut self, status: Value) {
+        let selected_active = |this: &Self| {
+            this.selected
+                .as_deref()
+                .is_some_and(|id| this.phase_for(id) != "idle")
+        };
+        let was_active = selected_active(self);
         if !merge_sessions(&mut self.sessions, status) {
             self.status_valid = false;
             self.error = true;
@@ -2157,8 +2249,23 @@ impl Desktop {
             return;
         }
         self.primary_session = primary_session(&self.sessions);
-        // 多个环境同时接管时，曲线画的是全部转发中环境的速率之和。
-        if let Some((tx, rx)) = super::diagnostics::summed_rates(&self.sessions) {
+        self.status_valid = true;
+        if selected_active(self) != was_active {
+            self.environment_refresh.activity_changed();
+        }
+        self.sample_traffic();
+        self.update_wsl_details();
+    }
+
+    pub(super) fn sample_traffic(&mut self) {
+        let sessions = if self.status_valid {
+            self.sessions.as_slice()
+        } else {
+            &[]
+        };
+        if let Some((tx, rx)) =
+            super::diagnostics::summed_rates(sessions, self.vm.traffic().as_ref())
+        {
             // 后台的速率是浮点数。每次有效快照都采样（包括 0），横轴才对应真实时间。
             self.traffic_history.push(super::model::TrafficSample {
                 at: Instant::now(),
@@ -2173,6 +2280,9 @@ impl Desktop {
             // 没有任何环境有转发观测（都未接管或需要恢复），不保留上一次接管的曲线。
             self.traffic_history.clear();
         }
+    }
+
+    fn update_wsl_details(&mut self) {
         let status = self.status();
         let dns_latency = status["startup_verified"]["dns_latency_ms"]
             .as_f64()
@@ -2189,21 +2299,27 @@ impl Desktop {
             }
         }
         self.live_connections = super::model::ConnectionRow::live_sessions(&self.sessions);
-        self.status_valid = true;
         self.status_at = Some(Instant::now());
     }
 
     /// 列表里已经没有正在查看的环境（比如在别处删掉了）：右侧详情一起清掉，
     /// 免得对着不存在的环境点编辑、备份、删除。
-    fn forget_missing_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn forget_missing_environment(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let gone = self
             .environment_selected
             .as_deref()
             .is_some_and(|selected| {
-                !self
-                    .distributions
-                    .iter()
-                    .any(|distro| names_target(distro, selected))
+                !self.distributions.iter().any(|distro| {
+                    names_target(distro, selected)
+                        && self
+                            .selected
+                            .as_deref()
+                            .is_none_or(|id| names_target(distro, id))
+                })
             });
         if gone {
             self.detail_requests.cancel();
@@ -2211,6 +2327,8 @@ impl Desktop {
             self.environment_edit_target = None;
             self.environment_selected = None;
             self.environment_detail = None;
+            self.environment_apps = None;
+            self.environment_apps_requested = None;
             self.environment_backup_target = None;
             self.select_environment(None, window, cx);
         }
@@ -2319,7 +2437,7 @@ impl Desktop {
         });
     }
 
-    fn accept_environment_detail(
+    pub(super) fn accept_environment_detail(
         &mut self,
         value: Value,
         window: &mut Window,
@@ -2339,6 +2457,7 @@ impl Desktop {
             self.environment_apps_requested = None;
         }
         self.environment_apps_error = None;
+        self.environment_refresh.detail_requested();
         self.environment_detail = Some(value.clone());
         // 应用窗口开着时跟着详情换环境、刷新；没开着就不在发行版里多跑一次列表脚本。
         self.refresh_open_launcher(cx);
@@ -2435,7 +2554,48 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_sessions, primary_session, status_failure_message};
+    use super::{Kind, Reconnect, merge_sessions, primary_session, status_failure_message};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn handoff_reauthenticates_instead_of_polling_the_expired_pin() {
+        let now = Instant::now();
+        for error in [
+            "ipc_unavailable: Windows error 2",
+            "ipc_untrusted_server: ipc_untrusted_server_image",
+            "ipc_sibling_unavailable: Windows error 2",
+        ] {
+            let mut retry = Reconnect::default();
+            retry.failed(Kind::Status, error, now);
+            let due = now + Duration::from_secs(2);
+            assert_eq!(retry.poll(now, false), None);
+            assert_eq!(retry.poll(due, true), None);
+            assert_eq!(retry.poll(due, false), Some(Kind::Bootstrap));
+            retry.automatic = true;
+            assert_eq!(retry.poll(due, false), None);
+        }
+    }
+
+    #[test]
+    fn startup_retries_are_bounded_and_busy_status_never_spawns_a_daemon() {
+        let mut now = Instant::now();
+        let mut retry = Reconnect::default();
+        for error in [
+            "ipc_unavailable: Windows error 121",
+            "ipc_unavailable: ipc_timeout",
+            "ipc_unavailable: Windows error 5",
+            "ipc_untrusted_server: ipc_untrusted_peer_sid",
+        ] {
+            retry.failed(Kind::Status, error, now);
+            assert_eq!(retry.poll(now, false), Some(Kind::Status));
+        }
+        for seconds in [2, 4, 8, 16, 30, 30, 30] {
+            retry.failed(Kind::Bootstrap, "ipc_daemon_exited_before_pipe", now);
+            now += Duration::from_secs(seconds);
+            assert_eq!(retry.poll(now - Duration::from_millis(1), false), None);
+            assert_eq!(retry.poll(now, false), Some(Kind::Bootstrap));
+        }
+    }
     use serde_json::json;
 
     #[test]

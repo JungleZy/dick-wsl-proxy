@@ -456,15 +456,8 @@ fn udp_flow_keeps_source_for_multiple_and_empty_datagrams() {
 fn metadata_plan() -> Plan {
     let guest = Ipv4Addr::new(172, 20, 0, 2);
     Plan {
-        target: crate::host::Distro {
-            id: "test-id".into(),
-            name: "test-distro".into(),
-            base_path: "test-path".into(),
-            version: 2,
-        },
-        cgroup_ns: "test-cgroup-ns".into(),
-        cgroup_root: "/test-cgroup".into(),
-        boot_id: "test-boot".into(),
+        target: "test-distro".into(),
+        isolated_vm: false,
         guest,
         ingress: SocketAddrV4::new(Ipv4Addr::new(172, 20, 0, 1), 18080),
         origins: vec![SocketAddrV4::new(guest, 443)],
@@ -472,6 +465,22 @@ fn metadata_plan() -> Plan {
         cookie: 1,
         ipv6: None,
     }
+}
+
+#[test]
+fn hyperv_keeps_host_and_private_peers_out_of_the_direct_allowlist() {
+    let mut plan = metadata_plan();
+    plan.system_dns = Some("192.0.2.53".parse().unwrap());
+    plan.origins.clear();
+    let runtime = crate::managed::Runtime::for_test_with_direct_ips(false, &["10.203.254.1"]);
+    let peer = "10.203.254.1:443".parse().unwrap();
+    assert!(matches!(
+        route(&plan, Some(&runtime), "tcp", peer),
+        Ok(Route::Direct(_))
+    ));
+    plan.isolated_vm = true;
+    assert!(route(&plan, Some(&runtime), "tcp", peer).is_err());
+    assert!(route(&plan, Some(&runtime), "udp", peer).is_err());
 }
 
 /// The fourth packet changes destination. The fifth returns to the original
@@ -1186,15 +1195,8 @@ fn an_upstream_reset_is_still_a_relay_error() {
 fn fake_addresses_route_by_name_and_unknown_ones_are_refused() {
     let guest = Ipv4Addr::new(172, 20, 0, 2);
     let plan = Plan {
-        target: crate::host::Distro {
-            id: "test-id".into(),
-            name: "test-distro".into(),
-            base_path: "test-path".into(),
-            version: 2,
-        },
-        cgroup_ns: "test-cgroup-ns".into(),
-        cgroup_root: "/test-cgroup".into(),
-        boot_id: "test-boot".into(),
+        target: "test-distro".into(),
+        isolated_vm: false,
         guest,
         ingress: SocketAddrV4::new(Ipv4Addr::new(172, 20, 0, 1), 18080),
         origins: Vec::new(),
@@ -1238,17 +1240,47 @@ fn fake_addresses_route_by_name_and_unknown_ones_are_refused() {
 }
 
 #[test]
+fn vm_direct_gate_rejects_changed_endpoints_and_udp_after_close() {
+    let runtime = crate::managed::Runtime::for_test_with_direct_ips(false, &["203.0.113.0/24"]);
+    let mut plan = metadata_plan();
+    plan.isolated_vm = true;
+    plan.system_dns = Some("192.0.2.53".parse().unwrap());
+    let white = "203.0.113.5:443".parse().unwrap();
+    let normal: SocketAddrV4 = "93.184.216.34:443".parse().unwrap();
+    let alias = runtime
+        .dns
+        .assign_alias("allowed.example", *normal.ip())
+        .unwrap();
+    let addressed = SocketAddrV4::new(alias, 443);
+    assert!(vm_direct_allowed(Some(&runtime), addressed, normal));
+    assert!(!vm_direct_allowed(Some(&runtime), addressed, white));
+    assert!(!vm_direct_allowed(Some(&runtime), normal, normal));
+    assert!(vm_direct_allowed(Some(&runtime), white, white));
+    assert!(!vm_direct_allowed(
+        Some(&runtime),
+        white,
+        "203.0.113.5:80".parse().unwrap()
+    ));
+    assert!(!vm_direct_allowed(None, white, white));
+    assert_eq!(
+        route(&plan, Some(&runtime), "udp", white),
+        Ok(Route::Chain(white))
+    );
+    runtime.policy.stop_dialing();
+    assert!(route(&plan, Some(&runtime), "udp", white).is_err());
+    assert!(route(&plan, Some(&runtime), "udp", normal).is_err());
+    assert_eq!(
+        route(&plan, Some(&runtime), "tcp", white),
+        Ok(Route::Direct(white))
+    );
+    assert!(route(&plan, Some(&runtime), "udp", "8.8.8.8:53".parse().unwrap()).is_err());
+}
+
+#[test]
 fn allowlisted_tcp_is_direct_but_udp_stays_on_the_residential_chain() {
     let plan = Plan {
-        target: crate::host::Distro {
-            id: "test-id".into(),
-            name: "test-distro".into(),
-            base_path: "test-path".into(),
-            version: 2,
-        },
-        cgroup_ns: "test-cgroup-ns".into(),
-        cgroup_root: "/test-cgroup".into(),
-        boot_id: "test-boot".into(),
+        target: "test-distro".into(),
+        isolated_vm: false,
         guest: Ipv4Addr::new(172, 20, 0, 2),
         ingress: SocketAddrV4::new(Ipv4Addr::new(172, 20, 0, 1), 18080),
         origins: Vec::new(),
@@ -1336,15 +1368,8 @@ fn a_connection_is_accepted_while_the_udp_half_is_stuck() {
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let plan = Arc::new(Plan {
-        target: crate::host::Distro {
-            id: "test-id".into(),
-            name: "test-distro".into(),
-            base_path: "test-path".into(),
-            version: 2,
-        },
-        cgroup_ns: "test-cgroup-ns".into(),
-        cgroup_root: "/test-cgroup".into(),
-        boot_id: "test-boot".into(),
+        target: "test-distro".into(),
+        isolated_vm: false,
         guest: Ipv4Addr::LOCALHOST,
         ingress: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18080),
         origins: Vec::new(),

@@ -104,7 +104,9 @@ fn running_desktop(
         {
             return Ok(false);
         }
-        Ok(same_path(&image_path(&process)?, &target.join(DESKTOP)))
+        let image = image_path(&process)?;
+        Ok(same_path(&image, &target.join(DESKTOP))
+            || super::components::desktop_slot(target, &image))
     })();
     match matches {
         Ok(true) => Ok(Some(process)),

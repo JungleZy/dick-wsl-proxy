@@ -22,6 +22,8 @@ pub enum LockError {
 }
 
 #[cfg(windows)]
+pub(crate) use windows::system_directory;
+#[cfg(windows)]
 pub use windows::{
     acquire, data_dir, distributions, guest_script, guest_script_observed,
     guest_script_with_timeout, ipv6_scope_id, launch_user_script, state_dir,
@@ -318,7 +320,7 @@ mod windows {
         read != 0 && elevation.TokenIsElevated != 0
     }
 
-    fn system_directory() -> Result<PathBuf, String> {
+    pub(crate) fn system_directory() -> Result<PathBuf, String> {
         let mut buffer = vec![0u16; 260];
         loop {
             // The initialized buffer is writable for the length passed to Windows.

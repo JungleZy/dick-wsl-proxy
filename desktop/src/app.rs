@@ -13,6 +13,8 @@ mod diagnostics;
 mod distributions;
 mod drafts;
 mod environment_facts;
+mod environment_refresh;
+mod hyperv;
 mod instance;
 mod integrity;
 mod island;
@@ -44,13 +46,44 @@ pub fn run() {
         integrity::warn();
         return;
     }
-    let Some(_instance) = instance::acquire() else {
+    let to_tray = autostart::started_to_tray();
+    if !std::env::args_os().any(|v| v == "--attach-wsl") {
+        let resolve = || -> Result<bool, String> {
+            let base = wsl_proxyctl::paths::data_dir()?;
+            let dir = wsl_proxyctl::paths::program_dir()?;
+            let exe = wsl_proxyctl::installer::components::desktop(&base)?;
+            if exe.parent() == Some(&dir) {
+                return Ok(false);
+            }
+            if base != dir {
+                return Err("该版本已经停用，请从安装目录启动。".into());
+            }
+            let mut cmd = std::process::Command::new(exe);
+            if to_tray {
+                cmd.arg("--tray");
+            }
+            cmd.current_dir(&base).spawn().map_err(|e| e.to_string())?;
+            Ok(true)
+        };
+        match resolve() {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                integrity::alert("桌面组件加载失败", &error);
+                return;
+            }
+        }
+    }
+    let Some(_instance) = instance::acquire(to_tray) else {
         return;
     };
-    autostart::refresh();
+    backend::init_connection();
+    if !backend::attached() {
+        autostart::refresh();
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             gpui_kit::component::set_locale("zh-CN");
             theme::apply(theme::load_mode(), cx);
@@ -62,10 +95,13 @@ pub fn run() {
             // 开机自启时先不显示主窗口，托盘图标出来后就一直藏着（决策 49）。
             // 这样打开的窗口 gpui 还没摆上面的位置和大小，第一次显示要交给界面线程
             // 用 gpui 激活（`tray::show_main_window`）。
-            let to_tray = autostart::started_to_tray();
             options.show = !to_tray;
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                window.set_window_title(TITLE);
+                window.set_window_title(if backend::attached() {
+                    "WSL Proxy · Hyper-V 环境"
+                } else {
+                    TITLE
+                });
                 // 托盘靠这个句柄找主窗口（显示、藏起、退出时关闭）；按枚举找会把
                 // 同进程的状态岛、应用窗口错认成主窗口。
                 tray::set_main_window(island::hwnd_of(window), !to_tray);
@@ -102,7 +138,7 @@ pub fn run() {
                 return;
             }
             tray::start();
-            if island::enabled_preference() {
+            if !backend::attached() && island::enabled_preference() {
                 island::open(cx);
             }
             if to_tray {

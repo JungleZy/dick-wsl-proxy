@@ -3,7 +3,124 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, PartialEq)]
+// An explicit attachment can only talk to an existing controller. Normal
+// launches (including --tray) use IPC's authenticated sibling and may start it.
+static ATTACHED: std::sync::OnceLock<Result<wsl_proxyctl::ipc::RunningController, String>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn init_connection() {
+    let mut args = std::env::args_os().skip(1);
+    if args.any(|arg| arg == "--attach-wsl") {
+        let result = args
+            .next()
+            .ok_or_else(|| "ipc_invalid_executable".to_owned())
+            .and_then(|path| {
+                wsl_proxyctl::ipc::RunningController::attach(std::path::Path::new(&path))
+            });
+        let _ = ATTACHED.set(result);
+    }
+}
+
+pub(super) fn attached() -> bool {
+    ATTACHED.get().is_some()
+}
+
+// Keep the original peer only while it owns the account lock. A reconnect
+// after its exit always starts the sibling packaged with this desktop.
+static PREVIOUS: std::sync::RwLock<Option<std::sync::Arc<wsl_proxyctl::ipc::RunningController>>> =
+    std::sync::RwLock::new(None);
+
+pub(super) fn transitioning() -> bool {
+    PREVIOUS.read().is_ok_and(|peer| peer.is_some())
+}
+pub(super) fn external_owner() -> bool {
+    attached() || transitioning()
+}
+fn connect() -> Result<(), String> {
+    if attached() {
+        return Ok(());
+    }
+    let previous = wsl_proxyctl::deployment::previous_controller()?;
+    // Keep the old pin (and the prohibition on shutting it down) until the
+    // replacement has passed IPC authentication. Never follow a pipe by name.
+    if previous.is_none() {
+        wsl_proxyctl::ipc::ensure_daemon()?;
+    }
+    *PREVIOUS.write().map_err(|_| "handoff_unavailable")? = previous.map(std::sync::Arc::new);
+    Ok(())
+}
+
+// During a side-by-side upgrade the sibling is a file symlink to the installed
+// WSL controller. IPC opens its canonical image and starts it in its original
+// directory, keeping the live database in place. Hyper-V commands must always
+// use the matching local build, never the older WSL image.
+fn split_install() -> bool {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        wsl_proxyctl::paths::data_dir().is_ok_and(|dir| dir.join("wsl-proxyctl.exe").is_symlink())
+    })
+}
+
+pub(super) fn separate_updates() -> bool {
+    attached() || split_install()
+}
+
+pub(super) fn hyperv_controller() -> Result<std::path::PathBuf, &'static str> {
+    let dir = wsl_proxyctl::paths::data_dir().map_err(|_| "无法定位控制器。")?;
+    if !split_install() && !attached() {
+        let image = wsl_proxyctl::installer::components::hyperv(&dir)
+            .map_err(|_| "Hyper-V 组件校验失败，请检查版本目录。")?;
+        if image.parent() != Some(&dir) {
+            return Ok(image);
+        }
+    }
+    hyperv_image(&dir, split_install())
+}
+
+fn hyperv_image(dir: &std::path::Path, split: bool) -> Result<std::path::PathBuf, &'static str> {
+    let base = if split {
+        dir.join("hyperv")
+    } else {
+        dir.to_owned()
+    };
+    let exe = base.join("wsl-proxyctl.exe");
+    if !exe.is_file() || exe.is_symlink() {
+        return Err("缺少配套的 Hyper-V 控制器，请检查桌面程序的安装目录。");
+    }
+    Ok(exe)
+}
+
+#[test]
+fn split_install_never_falls_back_to_the_wsl_image() {
+    let root = std::env::temp_dir().join(format!("wpl-layout-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let wsl = root.join("wsl-proxyctl.exe");
+    std::fs::write(&wsl, b"original").unwrap();
+    assert_eq!(hyperv_image(&root, false).unwrap(), wsl);
+    assert!(hyperv_image(&root, true).is_err());
+    let dir = root.join("hyperv");
+    std::fs::create_dir(&dir).unwrap();
+    let vm = dir.join("wsl-proxyctl.exe");
+    std::fs::write(&vm, b"local").unwrap();
+    assert_eq!(hyperv_image(&root, true).unwrap(), vm);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn transport(value: &Value) -> Result<Value, String> {
+    match ATTACHED.get() {
+        None => {
+            let previous = PREVIOUS.read().map_err(|_| "handoff_unavailable")?.clone();
+            match previous {
+                Some(peer) => peer.request(value),
+                None => wsl_proxyctl::ipc::request(value),
+            }
+        }
+        Some(Ok(peer)) => peer.request(value),
+        Some(Err(e)) => Err(e.clone()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Kind {
     Bootstrap,
     Status,
@@ -23,6 +140,7 @@ pub(crate) enum Kind {
     Export,
     Probe,
     EnvironmentView,
+    EnvironmentPeek,
     /// 读环境里装的图形应用：静默，结果只写进环境详情的应用卡片。
     EnvironmentApps,
     /// 启动环境里的一个应用：静默，不锁界面，结果弹成通知。
@@ -114,6 +232,7 @@ impl Kind {
             Self::Export => "导出诊断",
             Self::Probe => "检测出口",
             Self::EnvironmentView => "查看环境",
+            Self::EnvironmentPeek => "自动更新环境详情",
             Self::EnvironmentApps => "读取已安装应用",
             Self::EnvironmentLaunch => "启动应用",
             Self::EnvironmentAppCommand => "放到桌面",
@@ -362,7 +481,7 @@ fn humanize_code(code: &str, message: &str) -> String {
         // 管道只对同一账户开放；这里还被拒绝，就是后台以管理员身份运行、
         // 而这个界面不是（决策 21）。
         "ipc_unavailable" if message.trim() == "Windows error 5" => {
-            "后台正以管理员身份运行，当前界面权限较低，连不上它。请同样以管理员身份打开界面；或者在任务管理器里结束 wsl-proxyctl.exe 后台进程，再正常打开。".into()
+            "后台正以管理员身份运行，当前界面权限较低，连不上它。请用相同权限打开界面。每台正在接管的虚拟机也有独立后台，请保留这些进程。".into()
         }
         // 后台一次只服务一个管道连接。它在处理长操作（例如命令行发起的启动，要一两分钟）时
         // 管道一直忙，`open_pipe` 等满期限：`WaitNamedPipeW` 超时报 ERROR_SEM_TIMEOUT（121），
@@ -371,12 +490,18 @@ fn humanize_code(code: &str, message: &str) -> String {
             PIPE_BUSY.into()
         }
         // ERROR_FILE_NOT_FOUND：管道不存在，后台进程没有在运行。
+        "ipc_unavailable" if message.trim() == "Windows error 2" && attached() => {
+            "原 WSL 后台未运行。仅连接模式不会启动后台，请先从原安装目录启动。".into()
+        }
+        "ipc_untrusted_server" => {
+            "已有 WSL 后台与当前安装不匹配。请核对程序目录，现有接管保持不变。".into()
+        }
         "ipc_unavailable" if message.trim() == "Windows error 2" => {
-            "后台没有在运行。点底部状态栏最左边的后台图标重新连接，会重新拉起后台。".into()
+            "后台没有在运行。界面会自动重连，也可以点底部状态栏最左边的后台图标立即重试。".into()
         }
         "desktop_request_failed" | "controller_error" => humanize_error(message),
-        "not_registered" => "找不到指定的 WSL 环境，请刷新列表后重试。".into(),
-        "ambiguous_target" => "目标 WSL 名称不唯一，请刷新列表后重试。".into(),
+        "not_registered" => "找不到指定的 WSL 环境，请等列表自动更新后重试。".into(),
+        "ambiguous_target" => "目标 WSL 名称不唯一，请等列表自动更新后重试。".into(),
         "not_wsl2" => "该发行版不是 WSL 2，无法执行此操作。".into(),
         "enumeration_failed" => "读取 WSL 环境列表失败，请检查 WSL 服务状态。".into(),
         "probe_failed" => probe_failure(message),
@@ -544,7 +669,7 @@ fn humanize_code(code: &str, message: &str) -> String {
             "后台正在执行环境操作，请等它完成后再试。".into()
         }
         "environment_job_missing" => {
-            "后台没有这次环境操作的结果（后台可能重启过），请刷新环境列表确认。".into()
+            "后台没有这次环境操作的结果（后台可能重启过），请在列表自动更新后确认。".into()
         }
         "abandon_requires_unregistered_target" => {
             "目标发行版仍在 WSL 注册表里，请用「停止接管」正常停止。".into()
@@ -700,7 +825,7 @@ pub(crate) fn blocker_text(blocker: &str) -> String {
             "WSL 不是 NAT 网络模式：只支持 NAT 模式（.wslconfig 里 networkingMode=nat）".into()
         }
         "identity.registered_guest_name_mismatch" => {
-            "WSL 注册的名称和目标里看到的不一致：请刷新环境列表后重试".into()
+            "WSL 注册的名称和目标里看到的不一致：请等环境列表自动更新后重试".into()
         }
         "network.default_ipv4_gateway_ambiguous_or_absent" => {
             "目标没有唯一的 IPv4 默认网关：请检查目标的网络配置".into()
@@ -999,6 +1124,10 @@ const DAEMON_ABSENT: &str = "ipc_unavailable: Windows error 2";
 /// 关闭后台。后台只在空闲且没有环境任务时接受，否则如实返回拒绝原因；
 /// 后台本来就不在运行时没有东西要关，同样算关闭成功。
 fn shutdown_daemon() -> Result<Value, String> {
+    if !separate_updates() {
+        wsl_proxyctl::hyperv_desktop::manager::shutdown()
+            .map_err(|_| "自动任务后台仍在运行，请稍后再试。".to_string())?;
+    }
     match request(&json!({"command":"shutdown_daemon"})) {
         Err(error) if error == DAEMON_ABSENT => Ok(json!({"shutdown":true,"absent":true})),
         result => result,
@@ -1006,7 +1135,7 @@ fn shutdown_daemon() -> Result<Value, String> {
 }
 
 pub(crate) fn request(value: &Value) -> Result<Value, String> {
-    let reply = wsl_proxyctl::ipc::request(value)?;
+    let reply = transport(value)?;
     if let Some(message) = reply.get("message").and_then(Value::as_str)
         && let Some(code) = reply.get("code").and_then(Value::as_str)
     {
@@ -1025,7 +1154,7 @@ fn wait_environment_job(started: Value) -> Result<Value, String> {
     let mut transport_failures = 0;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        match wsl_proxyctl::ipc::request(&json!({"command":"environment_job"})) {
+        match transport(&json!({"command":"environment_job"})) {
             Err(error) => {
                 transport_failures += 1;
                 if transport_failures >= 30 {
@@ -1147,13 +1276,15 @@ fn save_created_environment(
         .as_str()
         .is_some_and(|name| name.eq_ignore_ascii_case(expected_name))
     {
-        return Err("后台返回的环境名与新建请求不符，未保存住宅代理。请刷新环境列表。".into());
+        return Err(
+            "后台返回的环境名与新建请求不符，未保存住宅代理。请在列表自动更新后确认。".into(),
+        );
     }
     let Some(id) = value["environment"]["id"]
         .as_str()
         .filter(|id| !id.is_empty())
     else {
-        return Err("后台未返回新建环境的 ID，未保存住宅代理。请刷新环境列表。".into());
+        return Err("后台未返回新建环境的 ID，未保存住宅代理。请在列表自动更新后确认。".into());
     };
     let request = super::drafts::environment_save_request(id, residential, None, &Value::Null);
     if let Ok(record) = save(&request)
@@ -1167,7 +1298,8 @@ fn save_created_environment(
 
 fn execute(job: Job) -> Reply {
     let result = if job.kind == Kind::Bootstrap {
-        wsl_proxyctl::ipc::ensure_daemon().and_then(|()| {
+        let connected = connect();
+        connected.and_then(|()| {
             // 读日志失败不影响连接后台，但要把原因带回去，日志页和首页时间线显示读取失败，
             // 而不是「暂无记录」。
             let logs = request(&json!({"command":"runtime_logs","limit":500})).unwrap_or_else(

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 
+pub(crate) mod hyperv;
 pub(crate) mod journal;
 pub(crate) mod lifecycle;
 #[cfg(windows)]

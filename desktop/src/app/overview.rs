@@ -49,6 +49,47 @@ impl Desktop {
             .gap_1()
             .flex_shrink_0()
             .text_sm();
+        if self.vm.visible() {
+            let wsl = if !self.status_valid {
+                "WSL 待连接".to_owned()
+            } else {
+                let count = self
+                    .owned_sessions()
+                    .iter()
+                    .filter(|s| {
+                        s["phase"]
+                            .as_str()
+                            .is_some_and(|p| p.starts_with("forwarding"))
+                    })
+                    .count();
+                if self.overall_phase() == "recovery_required" {
+                    format!("WSL {count} 个接管中 · 需要恢复")
+                } else if self.overall_phase() == "unknown"
+                    || self
+                        .sessions
+                        .iter()
+                        .any(|session| session["operation_in_progress"] == true)
+                {
+                    "WSL 处理中 · 状态待确认".to_owned()
+                } else if count == 0 {
+                    "WSL 未接管".to_owned()
+                } else {
+                    format!("WSL {count} 个接管中")
+                }
+            };
+            return row
+                .child(
+                    div()
+                        .text_color(rgb(if self.overall_phase() == "recovery_required" {
+                            RUST
+                        } else {
+                            MUTED
+                        }))
+                        .child(wsl),
+                )
+                .child(div().pl_2().text_color(rgb(MUTED)).child("Hyper-V"))
+                .child(self.vm.fleet_badge());
+        }
         if !self.status_valid {
             return row.text_color(rgb(AMBER)).child("后台状态未确认");
         }
@@ -96,7 +137,7 @@ impl Desktop {
     pub(crate) fn tray_snapshot(&self) -> super::tray::Snapshot {
         use super::tray::{Look, Primary, Snapshot};
         let sessions = self.owned_sessions();
-        let owned: Vec<(&str, String)> = sessions
+        let mut owned: Vec<(&str, String)> = sessions
             .iter()
             .map(|session| {
                 (
@@ -105,7 +146,28 @@ impl Desktop {
                 )
             })
             .collect();
-        let look = Look::from_status(self.status_valid, self.overall_phase());
+        let mut look = Look::from_status(self.status_valid, self.overall_phase());
+        let recovering_vm = self.vm.recovering();
+        for m in self.vm.rows() {
+            let recovery = m.phase() == Some(wsl_proxyctl::hyperv_desktop::Phase::Recover);
+            if m.running() || recovery {
+                owned.push((
+                    if recovery {
+                        "recovery_required"
+                    } else {
+                        "forwarding_managed"
+                    },
+                    format!("Hyper-V · {}", m.name),
+                ));
+                if recovery {
+                    look = Look::Recovery;
+                } else if look == Look::Idle {
+                    look = Look::Managed;
+                }
+            } else if m.in_use() && !m.local() && look == Look::Idle {
+                look = Look::Unknown;
+            }
+        }
         // 有环境需要恢复时先带用户去恢复；只剩已注销的要恢复时放弃它的记录。
         // 其余情况在接管的就「停止全部接管」（决策 44）。
         let recovering: Vec<String> = self
@@ -115,7 +177,7 @@ impl Desktop {
             .collect();
         let primary = if !self.status_valid {
             Primary::Reconnect
-        } else if sessions.is_empty() {
+        } else if sessions.is_empty() && !self.vm.any_running() && !recovering_vm {
             Primary::Environments
         } else if !recovering.is_empty() {
             Primary::Recover
@@ -138,13 +200,28 @@ impl Desktop {
             None => None,
         };
         Snapshot {
+            vm: self.vm.visible().then(|| {
+                use super::{hyperv::Action, tray::Command};
+                if self.vm.count() > 1 {
+                    return (format!("Hyper-V · {}", self.vm.summary()), None);
+                }
+                (
+                    format!("Hyper-V · {} · {}", self.vm.name, self.vm.label()),
+                    self.vm.main_action().and_then(|a| match a {
+                        Action::Start => Some(Command::VmStart),
+                        Action::Stop => Some(Command::VmStop),
+                        Action::Recover => Some(Command::VmRecover),
+                        _ => None,
+                    }),
+                )
+            }),
             look,
             target,
             primary,
             busy,
             autostart: self.autostart_enabled,
             island: self.island_enabled,
-            owned: sessions.len(),
+            owned: owned.len(),
             recovering,
             reason,
             probe_targets: sessions
@@ -174,8 +251,9 @@ impl Desktop {
     pub(crate) fn island_details(&self) -> Option<super::island::Details> {
         let text = |value: &Value| value.as_str().map(str::to_owned);
         let owned = self.owned_sessions();
-        if owned.len() > 1 {
-            let environments = owned
+        let vm_recovery = self.vm.recovering();
+        if owned.len() > 1 || self.vm.any_running() || vm_recovery {
+            let mut environments: Vec<_> = owned
                 .into_iter()
                 .map(|session| {
                     let exit = &session["recent_exit"];
@@ -195,6 +273,34 @@ impl Desktop {
                     }
                 })
                 .collect();
+            for machine in self.vm.rows() {
+                if machine.phase() == Some(wsl_proxyctl::hyperv_desktop::Phase::Recover) {
+                    environments.push(super::island::Environment {
+                        name: format!("Hyper-V · {}", machine.name),
+                        exit_ip: None,
+                        exit_country: None,
+                        exit_matches: None,
+                        recovering: true,
+                        rates: None,
+                    });
+                } else if let Some(live) = machine.live() {
+                    environments.push(super::island::Environment {
+                        name: format!("Hyper-V · {}", machine.name),
+                        exit_ip: None,
+                        exit_country: None,
+                        exit_matches: Some(true),
+                        recovering: false,
+                        rates: Some(super::island::Rates {
+                            up: live["traffic"]["tx_bytes_per_sec"]
+                                .as_f64()
+                                .unwrap_or_default() as f32,
+                            down: live["traffic"]["rx_bytes_per_sec"]
+                                .as_f64()
+                                .unwrap_or_default() as f32,
+                        }),
+                    });
+                }
+            }
             return Some(super::island::Details {
                 apps: super::island::Apps::Listed(Default::default()),
                 environments,
@@ -223,7 +329,7 @@ impl Desktop {
     fn traffic_card(&self) -> Div {
         const TITLE: &str = "流量";
         const CAPTION: &str = "上行 / 下行速率，约 2 秒采样一次";
-        if !self.status_valid {
+        if !self.status_valid && !self.vm.any_running() {
             return chart_card(
                 TITLE,
                 CAPTION,
@@ -235,13 +341,19 @@ impl Desktop {
                     .child(empty_note("后台状态未确认，暂停采样。")),
             );
         }
-        let routes = route_counts(&self.sessions);
+        let routes = route_counts(self.forwarding_data());
         let idle = routes.is_none();
         let active = self
             .live_connections
             .iter()
             .filter(|row| row.active())
-            .count();
+            .count()
+            + self
+                .vm
+                .rows()
+                .filter_map(|m| m.live())
+                .filter_map(|v| v["active_tcp"].as_u64())
+                .sum::<u64>() as usize;
         let per_second = |value: f64| format!("{}/s", bytes(value.max(0.) as u64));
         let summary = if idle {
             "未接管 · 启动接管后开始采样".to_owned()
@@ -459,12 +571,16 @@ fn udp_state(session: &Value) -> &'static str {
 }
 
 /// 先合并所有转发环境的计数再计算占比。没有转发与刚开始转发、计数为零分开显示。
-fn route_counts(sessions: &[Value]) -> Option<[u128; 4]> {
+fn route_counts<'a>(sessions: impl IntoIterator<Item = &'a Value>) -> Option<[u128; 4]> {
     sessions
-        .iter()
-        .filter(|s| s["forwarding"].is_object())
+        .into_iter()
+        .filter(|s| s["forwarding"].is_object() || s["counters"].is_object())
         .map(|s| {
-            let counters = &s["forwarding"]["counters"];
+            let counters = if s["forwarding"].is_object() {
+                &s["forwarding"]["counters"]
+            } else {
+                &s["counters"]
+            };
             let count = |key: &str| u128::from(counters[key].as_u64().unwrap_or_default());
             [
                 count("direct_tcp") + count("direct_udp"),

@@ -39,10 +39,31 @@ pub(super) fn forward_tcp(
     flow.stage("connect");
     // Keeps a fake address bound to its name until the relay ends.
     let mut fake_lease = None;
+    let failed = |_: String| {
+        if plan.isolated_vm {
+            shared
+                .vm
+                .chain_tcp_failed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        "residential proxy TCP connect failed".to_string()
+    };
     let upstream = match selected {
         Route::Direct(target) => {
-            TcpStream::connect_timeout(&SocketAddr::V4(target), CONNECT_TIMEOUT)
-                .map_err(|e| format!("connect to authorized direct endpoint: {e}"))?
+            use std::sync::atomic::Ordering::Relaxed;
+            if plan.isolated_vm {
+                if !super::vm_direct_allowed(runtime, origin, target) {
+                    shared.vm.denied_direct.fetch_add(1, Relaxed);
+                    return Err("vm_tcp_direct_denied".into());
+                }
+                shared.vm.allowlist_tcp.fetch_add(1, Relaxed);
+            }
+            let stream = TcpStream::connect_timeout(&SocketAddr::V4(target), CONNECT_TIMEOUT)
+                .map_err(|e| format!("connect to authorized direct endpoint: {e}"))?;
+            if plan.isolated_vm {
+                shared.vm.allowlist_tcp_ok.fetch_add(1, Relaxed);
+            }
+            stream
         }
         Route::Chain(target) => shared
             .tcp_setup
@@ -52,7 +73,7 @@ pub(super) fn forward_tcp(
                     .policy
                     .chain(target)
             })
-            .map_err(|_| "residential proxy TCP connect failed".to_string())?,
+            .map_err(failed)?,
         Route::ChainName => {
             let runtime = runtime.expect("fake-ip route requires M2 runtime");
             let (name, lease) = runtime
@@ -63,7 +84,7 @@ pub(super) fn forward_tcp(
             shared
                 .tcp_setup
                 .measure(|| runtime.policy.chain_name(&name, origin.port()))
-                .map_err(|_| "residential proxy TCP connect by name failed".to_string())?
+                .map_err(failed)?
         }
         Route::Dns => unreachable!("DNS handled internally"),
     };

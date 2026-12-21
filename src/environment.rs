@@ -172,7 +172,7 @@ fn absolute_path(path: &str, field: &str) -> Result<PathBuf, String> {
     Ok(value)
 }
 
-fn is_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

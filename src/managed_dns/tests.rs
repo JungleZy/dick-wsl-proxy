@@ -1378,6 +1378,128 @@ fn an_upstream_failure_gets_servfail_every_time_and_is_never_cached() {
 }
 
 #[test]
+fn vm_residential_dns_has_no_direct_fallback_or_stale_answers() {
+    let first_hop = crate::loopback::Server::start(drop);
+    let policy = policy_via(&first_hop.address().to_string(), false);
+    let dns = ManagedDns::for_vm(policy, &std::env::temp_dir()).unwrap();
+    let wire = query("ordinary.example");
+    dns.resolver.answers.put(
+        key_for(&wire),
+        &response(&wire, Ipv4Addr::new(93, 184, 216, 34)),
+        Instant::now() - Duration::from_secs(65),
+    );
+    for tcp in [false, true] {
+        assert!(dns.answer_now(&wire).is_none());
+        let reply = if tcp {
+            dns.answer_tcp(&wire)
+        } else {
+            dns.answer(&wire)
+        }
+        .unwrap_err()
+        .reply
+        .unwrap();
+        assert_eq!(word(&reply, 2).unwrap(), 0x8180 | SERVFAIL);
+    }
+    let stats = dns.vm_isolation().unwrap();
+    assert_eq!(stats["chain"], 2);
+    assert_eq!(stats["failed"], 2);
+    assert_eq!(stats["allowlist"], 0);
+    assert_eq!(dns.report()["stale_served"], 0);
+}
+
+#[test]
+fn vm_closed_dialer_and_recheck_block_cache_fake_and_pooled_queries() {
+    let policy = fake_ip_policy(true);
+    let dns = ManagedDns::for_vm(policy.clone(), &std::env::temp_dir()).unwrap();
+    let wire = query("ordinary.example");
+    dns.resolver.answers.put(
+        key_for(&wire),
+        &response(&wire, Ipv4Addr::new(93, 184, 216, 34)),
+        Instant::now(),
+    );
+    assert!(dns.answer_now(&wire).is_some());
+    dns.vm_rechecking(true);
+    assert!(dns.answer_now(&wire).is_none());
+    assert!(dns.answer_tcp(&wire).is_err());
+    assert!(
+        dns.resolver
+            .guarded_exchange(Route::Chain, &wire, || panic!("pooled query"))
+            .is_err()
+    );
+    dns.arm_probe("check.example").unwrap();
+    assert!(
+        dns.resolver
+            .guarded_exchange(Route::Chain, &query("check.example"), || Ok(response(
+                &query("check.example"),
+                Ipv4Addr::new(93, 184, 216, 34)
+            )))
+            .is_ok()
+    );
+    dns.vm_rechecking(false);
+    assert!(dns.answer_now(&wire).is_some());
+    dns.set_fake_ip(true).unwrap();
+    policy.stop_dialing();
+    assert!(dns.answer_now(&wire).is_none());
+    assert_eq!(
+        word(&error_reply(&dns, &wire, wire.len()), 2).unwrap(),
+        0x8180 | SERVFAIL
+    );
+    assert!(
+        dns.resolver
+            .guarded_exchange(Route::Chain, &wire, || panic!("closed"))
+            .is_err()
+    );
+    let stats = dns.vm_isolation().unwrap();
+    assert_eq!(stats["chain"], 1);
+    assert_eq!(stats["chain_ok"], 1);
+    assert_eq!(stats["closed"], 4);
+    assert!(
+        ManagedDns::new(fake_ip_policy(false))
+            .unwrap()
+            .vm_isolation()
+            .is_none()
+    );
+}
+
+#[test]
+fn vm_dns_checks_the_actual_wire_question_before_direct_doh() {
+    let policy = fake_ip_policy(false);
+    let dns = ManagedDns::for_vm(policy.clone(), &std::env::temp_dir()).unwrap();
+    let (endpoint, tls) = policy.direct_dns().unwrap();
+    let direct = Route::Direct(endpoint, tls);
+    let white = query("allowed.example");
+    assert!(dns.arm_probe("allowed.example").is_err());
+    assert!(
+        dns.resolver
+            .guarded_exchange(direct, &white, || Ok(response(
+                &white,
+                Ipv4Addr::new(93, 184, 216, 34)
+            )))
+            .is_ok()
+    );
+    for kind in [1, 28, 65] {
+        let wire = typed("allowed.example.invalid", kind);
+        assert!(
+            dns.resolver
+                .guarded_exchange(direct, &wire, || panic!("unapproved"))
+                .is_err()
+        );
+    }
+    assert!(
+        dns.resolver
+            .guarded_exchange(Route::Direct(endpoint, "wrong.example"), &white, || panic!(
+                "wrong upstream"
+            ))
+            .is_err()
+    );
+    let stats = dns.vm_isolation().unwrap();
+    assert_eq!(stats["allowlist"], 1);
+    assert_eq!(stats["allowlist_ok"], 1);
+    assert_eq!(stats["denied_direct"], 4);
+    assert_eq!(stats["chain"], 0);
+}
+
+#[test]
 fn only_fake_ip_and_fresh_cached_answers_are_given_without_a_worker() {
     let dns = ManagedDns::new(fake_ip_policy(true)).unwrap();
     dns.set_fake_ip(true).unwrap();

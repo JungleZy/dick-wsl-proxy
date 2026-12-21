@@ -14,6 +14,7 @@ pub(crate) type EnvironmentDistributionSelectState =
 pub(crate) enum Page {
     Overview,
     Environment,
+    Residences,
     Policy,
     Connection,
     Logs,
@@ -430,7 +431,6 @@ pub(crate) struct EnvironmentResult {
 }
 #[derive(Clone)]
 pub(crate) enum UiAction {
-    List,
     /// 只保存这一页的输入。
     Save(super::drafts::SaveScope),
     /// 停止或放弃某一个环境的接管（scope 或注册表 GUID）。

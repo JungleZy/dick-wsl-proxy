@@ -184,7 +184,7 @@ mod inner {
         }
     }
 
-    fn token_sid(process: HANDLE) -> io::Result<String> {
+    pub(super) fn token_sid(process: HANDLE) -> io::Result<String> {
         let mut token = null_mut();
         if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
             return Err(io::Error::last_os_error());
@@ -264,6 +264,22 @@ mod inner {
         ))
     }
 
+    /// Use the volume and the 128-bit file ID, so alternate spellings of
+    /// a path compare equal without conflating case-sensitive directories.
+    pub(crate) fn same_directory(a: &Path, b: &Path) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let open = |dir: &Path| {
+            File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+        };
+        let (Ok(left), Ok(right)) = (open(a), open(b)) else {
+            return false;
+        };
+        matches!((file_identity(&left),file_identity(&right)),(Ok(i),Ok(j)) if i==j)
+    }
+
     struct Executable {
         path: PathBuf,
         // Deny replacement/writes while launching or authenticating the daemon.
@@ -293,14 +309,9 @@ mod inner {
         }
 
         fn sibling() -> io::Result<Self> {
-            let current = std::env::current_exe()?;
-            let directory = current.parent().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ipc_missing_executable_directory",
-                )
-            })?;
-            Self::open(&directory.join("wsl-proxyctl.exe"))
+            let base = crate::paths::data_dir().map_err(io::Error::other)?;
+            let exe = crate::installer::components::wsl(&base).map_err(io::Error::other)?;
+            Self::open(&exe)
         }
 
         fn verify_process(&self, process: HANDLE, sid: &str) -> io::Result<()> {
@@ -794,6 +805,84 @@ mod inner {
         // request failure. The server simply stays alive if it misses the ACK.
         let _ = pipe.write_all(&[framing::ACK]);
         Ok(response)
+    }
+
+    /// Explicit connection to a separately deployed, already running controller.
+    /// This handle cannot launch a program. Pin the file identity, not a mutable
+    /// path, and still authenticate the server on every pipe connection.
+    pub struct RunningController {
+        path: PathBuf,
+        identity: FileIdentity,
+    }
+
+    impl RunningController {
+        pub fn attach(path: &Path) -> Result<Self, String> {
+            use std::path::{Component, Prefix};
+            if !path.is_absolute()
+                || !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+                || !path
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("wsl-proxyctl.exe"))
+            {
+                return Err("ipc_invalid_executable".into());
+            }
+            let image = Executable::open(path).map_err(|e| report("ipc_sibling_unavailable", e))?;
+            Ok(Self {
+                path: image.path,
+                identity: image.identity,
+            })
+        }
+        // A queued component switch can retire only the verified deployment
+        // recorded by the installer. General attach handles stay read-only
+        // with respect to process lifetime.
+        pub(crate) fn retire_for_update(&self) -> Result<Value, String> {
+            self.request_pinned(&serde_json::json!({"command":"shutdown_daemon"}))
+        }
+        pub fn request(&self, req: &Value) -> Result<Value, String> {
+            if req["command"] == "shutdown_daemon" {
+                return Err("ipc_attached_shutdown_forbidden".into());
+            }
+            self.request_pinned(req)
+        }
+        fn request_pinned(&self, req: &Value) -> Result<Value, String> {
+            let image =
+                Executable::open(&self.path).map_err(|e| report("ipc_sibling_unavailable", e))?;
+            if image.identity != self.identity {
+                return Err("ipc_untrusted_server: ipc_untrusted_server_image".into());
+            }
+            let sid = current_sid().map_err(|e| report("ipc_identity_unavailable", e))?;
+            let name = pipe_name(&sid).map_err(|e| report("ipc_invalid_name", e))?;
+            request_at(&name, &image, &sid, req)
+        }
+    }
+
+    #[test]
+    fn an_explicit_attachment_never_starts_stops_or_follows_a_replaced_peer() {
+        for bad in [
+            r"wsl-proxyctl.exe",
+            r"\\server\share\wsl-proxyctl.exe",
+            r"C:\other.exe",
+        ] {
+            assert!(RunningController::attach(Path::new(bad)).is_err());
+        }
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("wsl-proxyctl.exe");
+        std::fs::write(&path, b"test identity").unwrap();
+        let peer = RunningController::attach(&path).unwrap();
+        assert_eq!(
+            peer.request(&serde_json::json!({"command":"shutdown_daemon"}))
+                .unwrap_err(),
+            "ipc_attached_shutdown_forbidden"
+        );
+        std::fs::rename(&path, dir.join("old.exe")).unwrap();
+        std::fs::write(&path, b"new identity").unwrap();
+        assert!(
+            peer.request(&serde_json::json!({"command":"status"}))
+                .unwrap_err()
+                .contains("ipc_untrusted_server_image")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     pub(crate) fn request(req: &Value) -> Result<Value, String> {
@@ -1338,4 +1427,10 @@ mod inner {
     }
 }
 
+pub use inner::RunningController;
+pub(crate) use inner::same_directory;
+pub fn process_sid(process: &std::os::windows::io::OwnedHandle) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    inner::token_sid(process.as_raw_handle())
+}
 pub(super) use inner::{ensure_daemon, request, serve};

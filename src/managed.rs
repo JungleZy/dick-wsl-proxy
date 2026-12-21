@@ -15,15 +15,33 @@ use std::time::{Duration, Instant};
 
 // The leading code lets the desktop translate this when it surfaces as last_error.
 const UDP_CHAIN_UNSUPPORTED: &str = "udp_chain_unavailable: chained UDP failed its readiness probe; application UDP, whitelisted or not, is refused until the next start or switch";
-const HTTPS_PROBE_ATTEMPTS: usize = 2;
-const HTTPS_PROBE_RETRY_DELAY: Duration = Duration::from_millis(250);
+// The guest is still restricted to the probe UID. Retry transport errors
+// only. Never retry an invalid HTTPS response or a missing guest guard.
+fn https_retry(vm: bool, attempt: usize, error: &str) -> Option<Duration> {
+    match (vm, attempt, error) {
+        (false, 0, _) => Some(Duration::from_millis(250)),
+        (true, 0, "guest_https_failed") => Some(Duration::from_secs(1)),
+        (true, 1, "guest_https_failed") => Some(Duration::from_secs(3)),
+        _ => None,
+    }
+}
+const UDP_CHECK: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 443);
+
+pub(crate) enum UdpReadiness<'a> {
+    Once,
+    ProvisionedVm(&'a mut Vec<crate::policy::udp_probe::Attempt>),
+}
+
+pub(crate) enum Probe<'a> {
+    Dns { name: &'a str, tcp: bool },
+    Https(&'a str),
+}
 
 pub struct Runtime {
     pub policy: Arc<Policy>,
     pub dns: ManagedDns,
-    // Set when the readiness UDP probe fails for any reason (UDP ASSOCIATE
-    // refused, hop unreachable, timeout). There is no in-session retry: a fresh
-    // Runtime (new start or switch) starts unset and is probed again.
+    // VM startup and explicit VM repair keep the gate closed until a
+    // successful association, including for allowlisted UDP.
     udp_chain_unsupported: AtomicBool,
 }
 
@@ -170,6 +188,16 @@ impl Runtime {
         Self::with_policy(Arc::new(policy)).unwrap()
     }
 
+    pub(crate) fn for_vm(policy: Policy, dir: &Path) -> Result<Arc<Self>, String> {
+        let policy = Arc::new(policy);
+        let dns = ManagedDns::for_vm(Arc::clone(&policy), dir)?;
+        Ok(Arc::new(Self {
+            policy,
+            dns,
+            udp_chain_unsupported: AtomicBool::new(true),
+        }))
+    }
+
     fn with_policy(policy: Arc<Policy>) -> Result<Arc<Self>, String> {
         let dns = ManagedDns::new(Arc::clone(&policy))?;
         Ok(Arc::new(Self {
@@ -205,10 +233,7 @@ impl Runtime {
     /// Check the selected SOCKS5 control path before accepting application
     /// datagrams. A failed association must close the gate for both families.
     fn check_udp_capability(&self) -> Result<(), String> {
-        let result = self
-            .policy
-            .chain_udp(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 443))
-            .map(drop);
+        let result = self.policy.chain_udp(UDP_CHECK).map(drop);
         self.record_udp_capability(result.is_ok());
         result
     }
@@ -216,6 +241,20 @@ impl Runtime {
     fn record_udp_capability(&self, supported: bool) {
         self.udp_chain_unsupported
             .store(!supported, Ordering::Release);
+    }
+
+    pub(crate) fn startup_udp(&self, mode: UdpReadiness<'_>) -> bool {
+        match mode {
+            UdpReadiness::Once => self.check_udp_capability().is_ok(),
+            UdpReadiness::ProvisionedVm(attempts) => {
+                // Keep the gate closed until a complete association succeeds.
+                // No application flow can trigger or wait for these retries.
+                self.record_udp_capability(false);
+                let supported = self.policy.probe_vm_udp(UDP_CHECK, attempts);
+                self.record_udp_capability(supported);
+                supported
+            }
+        }
     }
 
     /// The refusal for every new chained UDP flow once the readiness probe has
@@ -253,72 +292,27 @@ impl Runtime {
     /// Exercise the actual target's sockets (not a Windows probe that skips the NAT rules).
     pub fn verify(&self, p: &Plan) -> Result<Readiness, String> {
         let server = p.system_dns.ok_or("missing_system_resolver")?;
-        let mut dns_elapsed = Duration::ZERO;
-        for (label, tcp) in [("udp", false), ("tcp", true)] {
-            let name = format!("wpl-{:08x}-{label}.example.com", p.cookie);
-            self.dns.arm_probe(&name)?;
-            // Only typed IPs, generated ASCII labels, and integer literals enter this script.
-            let script = format!(
-                "exec /usr/bin/python3 -I - <<'WPL_DNS'\nname='{name}'\nserver='{server}'\ntcp={}\n{}\nWPL_DNS\n",
-                u8::from(tcp),
-                include_str!("guest/dns_probe.py")
-            );
-            let started = Instant::now();
-            // Probe output carries no credentials, only the cause worth seeing.
-            let result = host::guest_script(&p.target, &script).map_err(|error| {
-                format!("{label}_dns_probe_failed: {}", host::failure_tail(&error))
-            })?;
-            dns_elapsed = dns_elapsed.saturating_add(started.elapsed());
-            if result.trim() != "ok" || !self.dns.probe_seen() {
-                return Err(format!("{label}_dns_not_verified_through_upstream"));
-            }
-        }
-        // DNS and HTTPS are the readiness gates for ordinary web traffic. A
-        // residential SOCKS5 endpoint may support CONNECT while rejecting
-        // UDP-ASSOCIATE. Keep that capability in the readiness snapshot so
-        // TCP applications can still use the managed path and UDP callers can
-        // receive an explicit flow error instead of taking a direct fallback.
-        // The probe bypasses the gate so a fresh check is never short-circuited.
-        let udp_supported = self.check_udp_capability().is_ok();
-        let host = self.policy.health_domain();
-        if self.policy.allows_domain(host) {
-            return Err("health_domain_is_direct_not_chain".into());
-        }
-        // Before the HTTPS probe, so that probe goes the way ordinary traffic
-        // will: by fake address and name when fake-ip is on.
-        let fake_ip_reason = self.enable_fake_ip(host);
-        // No shell interpolation of a user-configured hostname, no curl proxy environment.
-        let encoded = host
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        let script = format!(
-            "exec /usr/bin/python3 -I - <<'WPL_TLS'\nname=bytes.fromhex('{encoded}').decode('ascii')\n{}\nWPL_TLS\n",
-            include_str!("guest/https_probe.py")
-        );
-        // A transient WSL or proxy reset should not leave a newly installed
-        // target in recovery solely because the readiness request lost its
-        // first connection attempt. Retry only the guest execution failure.
-        let mut response = None;
-        for attempt in 0..HTTPS_PROBE_ATTEMPTS {
-            match host::guest_script(&p.target, &script) {
-                Ok(value) => {
-                    response = Some(value);
-                    break;
+        self.verify_over(server, p.cookie, UdpReadiness::Once, |probe| {
+            let script = match probe {
+                Probe::Dns { name, tcp } => format!(
+                    "exec /usr/bin/python3 -I - <<'WPL_DNS'\nname='{name}'\nserver='{server}'\ntcp={}\n{}\nWPL_DNS\n",
+                    u8::from(tcp),
+                    include_str!("guest/dns_probe.py")
+                ),
+                Probe::Https(host) => {
+                    // No shell interpolation of a user-configured hostname.
+                    let encoded = host.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+                    format!(
+                        "exec /usr/bin/python3 -I - <<'WPL_TLS'\nname=bytes.fromhex('{encoded}').decode('ascii')\n{}\nWPL_TLS\n",
+                        include_str!("guest/https_probe.py")
+                    )
                 }
-                Err(_) if attempt + 1 < HTTPS_PROBE_ATTEMPTS => {
-                    std::thread::sleep(HTTPS_PROBE_RETRY_DELAY);
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "target_https_probe_failed: {}",
-                        host::failure_tail(&error)
-                    ));
-                }
-            }
-        }
-        let response = response.expect("HTTPS probe attempts must be nonzero");
+            };
+            host::guest_script(&p.target, &script)
+        })
+    }
+
+    pub(crate) fn verified_https_status(&self, response: &str) -> Result<u16, String> {
         let (ip, code) = response
             .trim()
             .split_once(' ')
@@ -339,6 +333,56 @@ impl Runtime {
         {
             return Err("https_probe_not_successful_nonwhite_path".into());
         }
+        Ok(status)
+    }
+
+    pub(crate) fn verify_over(
+        &self,
+        server: Ipv4Addr,
+        cookie: u32,
+        udp: UdpReadiness<'_>,
+        mut execute: impl FnMut(Probe<'_>) -> Result<String, String>,
+    ) -> Result<Readiness, String> {
+        let mut dns_elapsed = Duration::ZERO;
+        for (label, tcp) in [("udp", false), ("tcp", true)] {
+            let name = format!("wpl-{cookie:08x}-{label}.example.com");
+            self.dns.arm_probe(&name)?;
+            let started = Instant::now();
+            let result = execute(Probe::Dns { name: &name, tcp }).map_err(|error| {
+                format!("{label}_dns_probe_failed: {}", host::failure_tail(&error))
+            })?;
+            dns_elapsed = dns_elapsed.saturating_add(started.elapsed());
+            if result.trim() != "ok" || !self.dns.probe_seen() {
+                return Err(format!("{label}_dns_not_verified_through_upstream"));
+            }
+        }
+        // Probe the active residential path. A failed association blocks ordinary UDP.
+        // The probe bypasses the gate so a fresh check is never short-circuited.
+        let udp_supported = self.startup_udp(udp);
+        let host = self.policy.health_domain();
+        if self.policy.allows_domain(host) {
+            return Err("health_domain_is_direct_not_chain".into());
+        }
+        // Before the HTTPS probe, so that probe goes the way ordinary traffic
+        // will: by fake address and name when fake-ip is on.
+        let fake_ip_reason = self.enable_fake_ip(host);
+        let mut attempt = 0;
+        let response = loop {
+            match execute(Probe::Https(host)) {
+                Ok(value) => break value,
+                Err(error) => {
+                    let Some(delay) = https_retry(self.dns.is_vm(), attempt, &error) else {
+                        return Err(format!(
+                            "target_https_probe_failed: {}",
+                            host::failure_tail(&error)
+                        ));
+                    };
+                    attempt += 1;
+                    std::thread::sleep(delay);
+                }
+            }
+        };
+        let status = self.verified_https_status(&response)?;
         Ok(Readiness {
             system_dns: server,
             fresh_udp_dns: true,
@@ -360,6 +404,48 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vm_startup_retries_only_guest_https_errors_with_a_fixed_bound() {
+        let transient = "guest_https_failed";
+        assert_eq!(
+            https_retry(true, 0, transient),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            https_retry(true, 1, transient),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(https_retry(true, 2, transient), None);
+        for fault in [
+            "vm_stop_requested",
+            "vm_isolation_blocked",
+            "vm_guard_unconfirmed",
+            "vm_probe_timeout",
+            "vm_channel_lost",
+        ] {
+            assert_eq!(https_retry(true, 0, fault), None);
+        }
+        assert_eq!(
+            https_retry(false, 0, "guest reset"),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(https_retry(false, 1, "guest reset"), None);
+    }
+
+    #[test]
+    fn retiring_one_egress_rejects_new_tcp_and_udp_for_that_runtime() {
+        let r = Runtime::for_test(false);
+        let address = "203.0.113.17:443".parse::<SocketAddrV4>().unwrap();
+        r.policy.stop_dialing();
+        assert_eq!(
+            r.policy.chain(address).err().as_deref(),
+            Some("residential_dialer_closed")
+        );
+        assert_eq!(
+            r.policy.chain_udp(address).err().as_deref(),
+            Some("residential_dialer_closed")
+        );
+    }
     #[test]
     fn refuses_unprotected_resolver_paths() {
         assert_eq!(
@@ -422,6 +508,14 @@ mod tests {
             crate::policy::RESIDENTIAL_HTTP_NO_UDP
         );
         assert_eq!(runtime.udp_chain_refusal(), Some(UDP_CHAIN_UNSUPPORTED));
+        let mut attempts = vec![];
+        assert!(!runtime.startup_udp(UdpReadiness::ProvisionedVm(&mut attempts)));
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            serde_json::to_value(attempts).unwrap()[0]["outcome"],
+            "http_no_udp"
+        );
+        assert_eq!(runtime.udp_chain_refusal(), Some(UDP_CHAIN_UNSUPPORTED));
         let v4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 443);
         let v6: SocketAddr = "[2001:db8::9]:443".parse().unwrap();
         for target in [SocketAddr::V4(v4), v6] {
@@ -438,6 +532,69 @@ mod tests {
 
         runtime.record_udp_capability(true);
         assert!(!runtime.udp_chain_unsupported.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn startup_udp_gate_stays_closed_during_retries_and_after_exhaustion() {
+        use std::io::{ErrorKind, Read};
+        use std::net::TcpListener;
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        first.set_nonblocking(true).unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "first_hop":first.local_addr().unwrap().to_string(),
+            "credential":"fixture","dns_upstream":"8.8.8.8:443","dns_tls_name":"dns.google",
+            "direct_ips":[],"direct_domains":[],"direct_suffixes":[],"allow_loopback_residential":true
+        })).unwrap();
+        let policy = Policy::assemble_for_store(
+            crate::policy::Validated::new(config).unwrap(),
+            crate::credential::fixture(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9)),
+        )
+        .unwrap();
+        let runtime = Runtime::with_policy(Arc::new(policy)).unwrap();
+        for (vm, expected) in [(false, 1), (true, 3)] {
+            let other = Arc::clone(&runtime);
+            let task = std::thread::spawn(move || {
+                let mut attempts = vec![];
+                let mode = if vm {
+                    UdpReadiness::ProvisionedVm(&mut attempts)
+                } else {
+                    UdpReadiness::Once
+                };
+                assert!(!other.startup_udp(mode));
+                attempts
+            });
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut count = 0;
+            while !task.is_finished() {
+                assert!(Instant::now() < deadline, "unbounded UDP retry");
+                match first.accept() {
+                    Ok((mut socket, _)) => {
+                        if vm {
+                            assert_eq!(runtime.udp_chain_refusal(), Some(UDP_CHAIN_UNSUPPORTED));
+                        }
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut greeting = [0; 3];
+                        socket.read_exact(&mut greeting).unwrap();
+                        assert_eq!(greeting, [5, 1, 0]);
+                        count += 1;
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            let attempts = task.join().unwrap();
+            assert_eq!(count, expected);
+            assert_eq!(attempts.len(), if vm { expected } else { 0 });
+            assert_eq!(
+                runtime.chain_udp(UDP_CHECK).err().as_deref(),
+                Some(UDP_CHAIN_UNSUPPORTED)
+            );
+            assert_eq!(first.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
     }
 
     #[test]

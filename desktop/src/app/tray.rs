@@ -63,6 +63,10 @@ const NOTIFY_MESSAGE: u32 = WM_APP + 4;
 /// System notifications waiting for the tray thread: (title, text).
 static NOTIFICATIONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 const TRAY_CLASS: &str = "WSLProxyLabTrayWindow";
+const LEGACY_CLASSES: [&str; 2] = [
+    "WSLProxyLabAttachedTrayWindow",
+    "WSLProxyLabFleetTrayWindow",
+];
 const TRAY_TIMER: usize = 1;
 /// Runs only while the icon animates.
 const ANIMATION_TIMER: usize = 2;
@@ -138,6 +142,19 @@ pub(crate) fn ready() -> bool {
     TRAY_READY.load(Ordering::Acquire)
 }
 
+pub(crate) fn hidden_in_tray() -> bool {
+    let hwnd = MAIN_WINDOW.load(Ordering::Acquire);
+    // A minimized window is still visible to Win32. Never interpret an absent
+    // window, a pending show or a lost notification icon as tray mode.
+    ready()
+        && !hwnd.is_null()
+        && !FIRST_SHOW_REQUESTED.load(Ordering::Acquire)
+        && unsafe {
+            IsWindow(hwnd) != 0
+                && windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) == 0
+        }
+}
+
 /// 界面每次刷新都调用；和上次一样时什么都不做，变了才让托盘重画图标和提示。
 pub(crate) fn publish(snapshot: Snapshot) {
     {
@@ -209,7 +226,13 @@ pub(crate) fn request_action(command: Command) {
 /// Asks the instance that already runs in this session to show its window.
 /// Returns false when no such tray window exists.
 pub(crate) fn activate_running_instance() -> bool {
-    let class_name = wide(TRAY_CLASS);
+    std::iter::once(TRAY_CLASS)
+        .chain(LEGACY_CLASSES)
+        .any(activate_class)
+}
+
+fn activate_class(class: &str) -> bool {
+    let class_name = wide(class);
     // SAFETY: `class_name` is NUL-terminated and outlives the call; a null
     // window name matches any title.
     let hwnd = unsafe { FindWindowW(class_name.as_ptr(), null()) };
@@ -316,23 +339,39 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-fn run() {
-    let class_name = wide(TRAY_CLASS);
+// Older launchers know only their own window class. These hidden receivers
+// accept activation only. They never register icons, menus or timers.
+unsafe extern "system" fn legacy_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> isize {
+    if message == SHOW_MESSAGE {
+        show_main_window();
+        return 0;
+    }
+    // SAFETY: forwards the arguments supplied by Windows unchanged.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn create_receiver(name: &str, proc: windows_sys::Win32::UI::WindowsAndMessaging::WNDPROC) -> HWND {
+    let class_name = wide(name);
     // SAFETY: a null name asks for this executable's own module handle.
     let instance = unsafe { GetModuleHandleW(null()) };
     let class = WNDCLASSW {
         hInstance: instance,
-        lpfnWndProc: Some(window_proc),
+        lpfnWndProc: proc,
         lpszClassName: class_name.as_ptr(),
         ..Default::default()
     };
     // SAFETY: `class` and the name it points to outlive the call.
     if unsafe { RegisterClassW(&class) } == 0 {
-        return;
+        return null_mut();
     }
     // SAFETY: the class is registered above, both names are NUL-terminated and
     // outlive the call, and every other argument is a plain value or null.
-    let hwnd = unsafe {
+    unsafe {
         CreateWindowExW(
             WS_OVERLAPPED,
             class_name.as_ptr(),
@@ -347,13 +386,20 @@ fn run() {
             instance,
             null(),
         )
-    };
+    }
+}
+
+fn run() {
+    let hwnd = create_receiver(TRAY_CLASS, Some(window_proc));
     if hwnd.is_null() {
         return;
     }
     // SAFETY: `hwnd` is the live window just created on this thread.
     unsafe { ShowWindow(hwnd, SW_HIDE) };
     TRAY_WINDOW.store(hwnd, Ordering::Release);
+    for name in LEGACY_CLASSES {
+        create_receiver(name, Some(legacy_proc));
+    }
     let taskbar_created = wide("TaskbarCreated");
     // SAFETY: the name is NUL-terminated and outlives the call.
     let taskbar_created = unsafe { RegisterWindowMessageW(taskbar_created.as_ptr()) };
@@ -561,7 +607,7 @@ fn show_menu(hwnd: HWND) {
         // 开关状态岛同样不用打开窗口。
         Some(Command::Island) => request_action(Command::Island),
         // 停止全部在这里原地确认，不叫出主窗口（决策 48）。
-        Some(Command::Stop) => {
+        Some(Command::Stop) if snapshot().vm.is_none() => {
             if confirm_stop_all(hwnd) {
                 request_action(Command::StopNow);
             }
@@ -663,8 +709,8 @@ fn find_main_window(excluded: HWND) -> HWND {
             GetWindowThreadProcessId(hwnd, &mut pid);
             GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32)
         };
-        let is_tray_window = class_length > 0
-            && String::from_utf16_lossy(&class[..class_length as usize]) == TRAY_CLASS;
+        let name = String::from_utf16_lossy(&class[..class_length as usize]);
+        let is_tray_window = name == TRAY_CLASS || LEGACY_CLASSES.contains(&name.as_str());
         // 状态岛、应用窗口和主窗口同属这个进程、同一个 gpui 窗口类，只能按句柄排除。
         let is_island = hwnd == super::island::hwnd();
         let is_launcher = hwnd == super::launcher::hwnd();

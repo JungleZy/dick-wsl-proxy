@@ -82,7 +82,6 @@ impl Default for AliasLedger {
 }
 
 impl AliasLedger {
-    #[cfg(test)]
     pub(super) fn at(path: PathBuf) -> Self {
         Self {
             mapping_path: Some(path.with_extension("map")),
@@ -94,6 +93,7 @@ impl AliasLedger {
             used: HashMap::new(),
             loaded: false,
             loaded_len: 0,
+            #[cfg(test)]
             cleanup: None,
         }
     }

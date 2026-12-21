@@ -169,6 +169,9 @@ fn environment_exit(environment: &Environment) -> Fact {
         return fact("需要恢复".to_owned(), Tone::Error);
     }
     let Some(ip) = &environment.exit_ip else {
+        if environment.exit_matches == Some(true) {
+            return fact("出口一致".to_owned(), Tone::Ok);
+        }
         return fact("未检测".to_owned(), Tone::Off);
     };
     let value = match &environment.exit_country {

@@ -11,6 +11,26 @@ use super::{
     outcome_text, overlaps, updates_dir, upgrade_blocker,
 };
 
+#[test]
+fn automatic_handoff_waits_for_continuous_idle_tray_and_stops_on_interaction() {
+    use super::{TRAY_DELAY, TrayInstall, Version};
+    let now = std::time::Instant::now();
+    let mut tray = TrayInstall::default();
+    let version = Version::current();
+    assert!(!tray.begin(version, now));
+    tray.observe(true, now);
+    assert!(!tray.begin(version, now));
+    tray.observe(false, now + TRAY_DELAY);
+    assert!(!tray.begin(version, now + TRAY_DELAY));
+    tray.observe(true, now + TRAY_DELAY);
+    assert!(tray.begin(version, now + TRAY_DELAY * 2));
+    tray.observe(false, now + TRAY_DELAY * 2);
+    tray.observe(true, now + TRAY_DELAY * 3);
+    assert!(tray.interrupted);
+    tray.background = false;
+    assert!(!tray.begin(version, now + TRAY_DELAY * 4));
+}
+
 fn outcome(ok: bool, stage: &str) -> Outcome {
     Outcome {
         ok,

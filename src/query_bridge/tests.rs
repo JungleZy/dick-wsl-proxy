@@ -253,8 +253,10 @@ fn child_loss_reopens_only_for_a_fresh_query() {
         assert_eq!(lines.next().unwrap().unwrap(), "init");
         println!("{}", serde_json::json!({"kind":"ready"}));
         std::io::stdout().flush().unwrap();
+        // Only protocol messages belong on this child pipe. Returning to
+        // libtest would write a test report after the parent closes it.
         if role == "idle" {
-            return;
+            std::process::exit(0);
         }
         for line in lines {
             let request: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -267,7 +269,7 @@ fn child_loss_reopens_only_for_a_fresh_query() {
             println!("{reply}");
             std::io::stdout().flush().unwrap();
         }
-        return;
+        std::process::exit(0);
     }
 
     let open = |role, watch: &HelperWatch| {

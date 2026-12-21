@@ -379,7 +379,7 @@ fn status_line(
 /// 详情页系统信息里的一格：上面是 muted 名称，下面是等宽的值。
 /// 详情「系统信息」里的一格：名称在上、值在下。值只占一行，放不下时截断，
 /// 悬停看全文；九格排成三行三列，每格一样高。
-fn info_cell(label: &'static str, value: impl Into<SharedString>) -> Div {
+pub(super) fn info_cell(label: &'static str, value: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .flex_col()
@@ -405,7 +405,7 @@ fn info_label(label: &'static str) -> Div {
 }
 
 /// 两段之间的分隔线；内容放在它下面。
-fn section_rule() -> Div {
+pub(super) fn section_rule() -> Div {
     div().pt_3().border_t_1().border_color(rgb(RULE))
 }
 
@@ -478,12 +478,13 @@ impl Desktop {
                     .flex_1()
                     .window_control_area(WindowControlArea::Drag)
                     .child(app_icon(23.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .child("WSL Proxy"),
-                    )
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).child(
+                        if super::backend::attached() {
+                            "WSL Proxy · 已连接外部后台"
+                        } else {
+                            "WSL Proxy"
+                        },
+                    ))
                     // 应用名后面空一格写有几个环境在接管、几个需要恢复（决策 49）。
                     .child(self.takeover_summary().min_w_0())
                     .child(div().flex_1()),
@@ -513,8 +514,9 @@ impl Desktop {
         self.select_page(page);
         match page {
             Page::Overview => self.refresh_events(cx),
-            // 切到环境页不自动读详情：读详情要在发行版里跑检查，没启动的会被拉起来。
+            // 环境页由后台按需同步，进入页面不会唤醒未运行的发行版。
             Page::Environment | Page::Policy => {}
+            Page::Residences => self.open_residences(),
             Page::Connection => self.refresh_connection_history(cx),
             Page::Logs => self.refresh_logs(cx),
             Page::Settings => self.check_wsl_platform(cx),
@@ -533,6 +535,7 @@ impl Desktop {
         let id = match page {
             Page::Overview => "nav-overview",
             Page::Environment => "nav-environment",
+            Page::Residences => "nav-residences",
             Page::Policy => "nav-policy",
             Page::Connection => "nav-connection",
             Page::Logs => "nav-logs",
@@ -577,10 +580,11 @@ impl Desktop {
         let pages = [
             (Page::Overview, 0, "首页", "dashboard"),
             (Page::Environment, 1, "环境", "environment"),
-            (Page::Policy, 2, "规则", "policy"),
-            (Page::Connection, 3, "连接", "connection"),
-            (Page::Logs, 4, "日志", "logs"),
-            (Page::Settings, 5, "设置", "settings"),
+            (Page::Residences, 2, "代理", "residences"),
+            (Page::Policy, 3, "规则", "policy"),
+            (Page::Connection, 4, "连接", "connection"),
+            (Page::Logs, 5, "日志", "logs"),
+            (Page::Settings, 6, "设置", "settings"),
         ];
         let mut navigation = div().flex().flex_col().gap_1().px_2().pt_3();
         for (page, index, label, icon_path) in pages {
@@ -621,7 +625,14 @@ impl Desktop {
             "recovery_required" => "需要恢复",
             _ => "状态未知",
         };
-        let overall = self.overall_phase();
+        use wsl_proxyctl::hyperv_desktop::Phase;
+        let overall = match (self.overall_phase(), self.vm.headline().0) {
+            (_, Some(Phase::Recover)) => "recovery_required",
+            ("idle", Some(Phase::Active)) => "forwarding_managed",
+            ("idle", Some(Phase::Idle | Phase::Local)) => "idle",
+            ("idle", _) => "unknown",
+            (wsl, _) => wsl,
+        };
         let idle_tone = match overall {
             "idle" => StatusTone::Off,
             "forwarding_managed" => StatusTone::Ok,
@@ -630,7 +641,10 @@ impl Desktop {
         };
         let owned = self.owned_sessions();
         let mut idle_tip = Tip::new("接管状态").row("状态", phase_label(overall));
-        if owned.len() > 1 {
+        if self.vm.visible() {
+            idle_tip = idle_tip.row("Hyper-V", self.vm.summary());
+        }
+        if owned.len() > 1 || self.vm.visible() {
             for session in &owned {
                 idle_tip = idle_tip.row(
                     Self::session_name(session),
@@ -1587,10 +1601,13 @@ impl Desktop {
             .gap_2()
             .size_full()
             .overflow_x_scroll();
+        for index in 0..self.vm.count() {
+            row = row.child(self.vm_tile(index, true, cx));
+        }
         for (index, distro) in self.ordered_distributions() {
             row = row.child(self.home_environment_tile(index, distro, locked, cx));
         }
-        if self.distributions.is_empty() {
+        if self.distributions.is_empty() && !self.vm.visible() {
             row = row.child(
                 div()
                     .flex()
@@ -1779,7 +1796,6 @@ impl Desktop {
                 };
                 let disabled = change_blocked.is_some();
                 menu.accessibility_label("其他环境操作")
-                    .item(item("刷新", Self::environment_view))
                     .when_some(change_blocked, |menu, reason| menu.separator().label(reason))
                     .item(item("编辑", Self::environment_edit).disabled(disabled))
                     .item(item("清理指纹", Self::environment_fingerprint_reset).disabled(disabled))
@@ -2512,8 +2528,12 @@ impl Desktop {
 
     fn environment_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let locked = self.locked();
-        let controls_locked = self.management_locked() || self.environment_editor.is_some();
-        let selected = self.environment_selected.as_deref();
+        let controls_locked =
+            self.management_locked() || self.environment_editor.is_some() || self.vm.editing();
+        let selected = self
+            .environment_selected
+            .as_deref()
+            .filter(|_| !self.vm.selected);
         let scroll = window
             .use_keyed_state("environment-scroll", cx, |_, _| ScrollHandle::new())
             .read(cx)
@@ -2527,7 +2547,11 @@ impl Desktop {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&scroll);
+        for index in 0..self.vm.count() {
+            rows = rows.child(self.vm_tile(index, false, cx));
+        }
         for (position, (index, distro)) in self.ordered_distributions().into_iter().enumerate() {
+            let position = position + self.vm.count();
             let id = text(distro, "id", "");
             let name = text(distro, "name", "未命名发行版");
             let version = distro["version"].as_u64().unwrap_or_default();
@@ -2632,9 +2656,16 @@ impl Desktop {
                                     .flex_1()
                                     .min_w_0()
                                     .child(
-                                        truncated(("environment-row-name", index), name)
-                                            .text_sm()
-                                            .text_color(rgb(if active { PRIMARY } else { INK })),
+                                        truncated(
+                                            ("environment-row-name", index),
+                                            if self.vm.visible() {
+                                                format!("WSL {version} · {name}")
+                                            } else {
+                                                name
+                                            },
+                                        )
+                                        .text_sm()
+                                        .text_color(rgb(if active { PRIMARY } else { INK })),
                                     )
                                     .children(state_line),
                             )
@@ -2642,7 +2673,13 @@ impl Desktop {
                     ),
             );
         }
-        if self.distributions.is_empty() {
+        if self.environment_refresh.list_stale() {
+            rows = rows.child(alert(
+                "environment-list-stale",
+                AlertTone::Warning,
+                "WSL 列表暂时无法更新，将自动重试。",
+            ));
+        } else if self.distributions.is_empty() && !self.vm.visible() {
             rows = rows.child(
                 div()
                     .flex()
@@ -2658,7 +2695,7 @@ impl Desktop {
                         div()
                             .text_sm()
                             .text_color(rgb(MUTED))
-                            .child("刷新后重新读取系统注册信息。"),
+                            .child("新建或注册环境后，列表会自动更新。"),
                     ),
             );
         }
@@ -2666,7 +2703,7 @@ impl Desktop {
             .child(
                 self.button(
                     "environment-create-top",
-                    "新增",
+                    "WSL",
                     UiAction::EnvironmentCreate,
                     controls_locked,
                     cx,
@@ -2679,19 +2716,21 @@ impl Desktop {
                 }),
             )
             .child(
-                self.button(
-                    "environment-list",
-                    if self.reading { "读取中" } else { "刷新" },
-                    UiAction::List,
-                    controls_locked,
-                    cx,
-                )
-                .icon(design_icon("refresh", 15., MUTED))
-                .outline()
-                .small()
-                .when(controls_locked, |button| {
-                    button.tooltip(self.controls_locked_reason())
-                }),
+                Button::new("environment-new-hyperv")
+                    .small()
+                    .outline()
+                    .label("Hyper-V")
+                    .icon(design_icon("plus", 15., PRIMARY))
+                    .tooltip("新建 Hyper-V 虚拟机")
+                    .accessibility_label("新建 Hyper-V 虚拟机")
+                    .disabled(
+                        self.environment_editor.is_some()
+                            || self.vm.editing()
+                            || self.vm.deleting()
+                            || self.environment_task.is_some()
+                            || self.confirmation.is_some(),
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.new_vm(w, cx))),
             );
         // 左右两栏合成一个外框：左栏左边两个角、右栏右边两个角是卡片圆角；
         // 中间只隔着拖动条，挨着它的一侧保持直角，两栏才接得齐。
@@ -2712,15 +2751,32 @@ impl Desktop {
                     .justify_between()
                     .flex_shrink_0()
                     .gap_2()
-                    .child(card_header("WSL 环境", ""))
                     .child(top_actions),
             )
+            .when(self.vm.count() > 0, |left| {
+                left.child(
+                    Button::new("environment-hyperv-batch")
+                        .small()
+                        .outline()
+                        .label("Hyper-V 批量管理")
+                        .accessibility_label("Hyper-V 批量管理")
+                        .disabled(
+                            self.environment_editor.is_some()
+                                || self.vm.editing()
+                                || self.environment_task.is_some()
+                                || self.confirmation.is_some(),
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.open_batch(w, cx))),
+                )
+            })
             .child(rows);
         let submitting = self.environment_editor.is_some()
             && self.environment_task.as_ref().is_some_and(|task| {
                 matches!(task.kind, Kind::EnvironmentCreate | Kind::EnvironmentEdit)
             });
-        let right_main = if self.detail_requests.loading() {
+        let right_main = if self.vm.selected && (self.vm.visible() || self.vm.editing()) {
+            self.vm_detail(cx)
+        } else if self.detail_requests.loading() {
             card(
                 "环境详情",
                 "正在读取环境详情…",
@@ -2750,7 +2806,7 @@ impl Desktop {
                     .text_color(rgb(MUTED))
                     .child(design_icon("environment", 24., MUTED))
                     .child("点左侧的环境查看详情。")
-                    .child("读取详情要在该发行版里运行检查，没启动的发行版会被启动。"),
+                    .child("列表会自动更新。查看详情不会启动已停止的发行版。"),
             )
         };
         // 两栏是固定高度的分栏，外层页面滚动管不到栏内；详情比窗口高时右栏自己滚动。
@@ -2766,7 +2822,7 @@ impl Desktop {
                 self.environment_progress()
                     .map(|progress| card("后台任务", "", progress).flex_shrink_0()),
             )
-            .children(self.backup_result(cx))
+            .children(self.backup_result(cx).filter(|_| !self.vm.selected))
             .child(
                 right_main
                     .rounded_none()
@@ -2795,6 +2851,7 @@ impl Desktop {
         match self.page {
             Page::Overview => self.overview(cx),
             Page::Environment => self.environment_page(window, cx),
+            Page::Residences => self.residences_page(cx),
             Page::Policy => self.policy_page(),
             Page::Connection => self.connection_page(window, cx),
             Page::Logs => self.logs_page(window, cx),
@@ -2803,6 +2860,9 @@ impl Desktop {
     }
 
     fn logs_page(&self, window: &Window, cx: &Context<Self>) -> Div {
+        if let Some(page) = self.hyperv_logs(window, cx) {
+            return page;
+        }
         let list_height = (window.viewport_size().height - px(280.)).max(px(260.));
         let search = match &self.fields.log_search {
             Field::Single(state) => Input::new(state).w(px(240.)).into_any_element(),
@@ -2965,6 +3025,17 @@ impl Desktop {
                 .flex_col()
                 .w_full()
                 .min_h_0()
+                .child(
+                    div().flex().mb_2().child(
+                        Button::new("open-hv-history")
+                            .small()
+                            .outline()
+                            .label("Hyper-V 日志中心")
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.show_hyperv_logs(false, w, cx)),
+                            ),
+                    ),
+                )
                 .child(
                     div()
                         .flex()
@@ -3387,7 +3458,7 @@ impl Desktop {
     /// 设置页「关于」分区：logo、名称、版本和一句说明，下面是组成、运行平台和配置库位置。
     /// 版本是这个桌面端编译时的版本；后台状态里没有版本号，这里不显示正在运行的后台版本。
     fn about_page(&self) -> SettingPage {
-        const SUMMARY: &str = "接管选定的 WSL2 发行版新建的出站连接：白名单 TCP 直连，其余经住宅代理出网；住宅端点可从 Windows 直连或经宿主 SOCKS5 双跳，链路失败就断网。每个环境用自己的住宅代理，可以同时接管多个环境；其他发行版和 Windows 本身的网络不变。";
+        const SUMMARY: &str = "在同一个窗口管理 WSL2 和 Hyper-V 环境。每个环境可以单独配置住宅代理，同时接管。白名单 TCP 直连，其余经住宅代理出网，链路失败时阻断连接。";
         let version = env!("CARGO_PKG_VERSION");
         let profile_path: SharedString = self
             .profile_path
@@ -3439,11 +3510,15 @@ impl Desktop {
                 .item(header)
                 .item(value_item(
                     "按环境",
-                    "住宅代理按环境保存在配置库里，Windows 入口端口由程序分配；新建环境可以指定主机名，写进 /etc/wsl.conf",
+                    "WSL 配置由 WSL 后台保存，Hyper-V 每台虚拟机有独立的配置库和转发进程。",
                 ))
                 .item(value_item(
                     "组成",
-                    "桌面端 wsl-proxy-desktop.exe 和后台 wsl-proxyctl.exe，需同一版本、放在同一目录",
+                    if super::backend::separate_updates() {
+                        "桌面与 WSL 后台分开安装，Hyper-V 使用桌面配套的控制器。"
+                    } else {
+                        "桌面、Hyper-V 和 WSL 后台可分别更新。退出桌面后，独立后台继续管理自动任务。"
+                    },
                 ))
                 .item(value_item(
                     "运行平台",
@@ -3537,13 +3612,21 @@ impl Desktop {
         let notifications = self.system_notifications;
         let notifications_view = view.clone();
         let opacity = self.opacity.clone();
+        let wsl_status = if self.status_valid {
+            format!("已连接 · {} 个环境由后台管理", self.owned_sessions().len())
+        } else {
+            "未确认，请点击底栏后台图标重新连接".to_owned()
+        };
+        let vm_status = self.vm.summary();
         let runtime = SettingPage::new("桌面运行").resettable(false).group(
             SettingGroup::new()
+                .title("启动与托盘")
+                .description("登录 Windows 后启动到托盘，连接 WSL 后台并读取各虚拟机会话。不会自动启动虚拟机。")
                 .item(setting_row("开机自动启动", move |_| {
                     let view = autostart_view.clone();
                     Checkbox::new("settings-autostart")
                         .checked(autostart)
-                        .disabled(locked)
+                        .disabled(locked || super::backend::attached())
                         .on_click(move |checked: &bool, _, cx: &mut App| {
                             view.update(cx, |this, cx| this.set_autostart(*checked, cx));
                         })
@@ -3568,9 +3651,19 @@ impl Desktop {
                 .item(setting_row("不透明度", move |_| {
                     opacity_control(&opacity)
                 }))
-                .item(value_item("关闭窗口", "隐藏到托盘"))
-                .item(value_item("托盘退出", "停止全部接管并关闭后台"))
-                .item(value_item("配置库", "SQLite"))
+                .item(value_item("关闭窗口", "隐藏到托盘，保留接管"))
+                .item(value_item("托盘退出", if super::backend::attached() {
+                    "虚拟机空闲后仅关闭界面，保留 WSL 后台"
+                } else {
+                    "请先停止虚拟机，WSL 接管按确认提示处理"
+                })),
+        ).group(
+            SettingGroup::new()
+                .title("后台管理")
+                .description("在「环境」页分别启停。多个转发进程可以同时运行。")
+                .item(value_item("WSL 后台", wsl_status))
+                .item(value_item("Hyper-V", vm_status))
+                .item(value_item("WSL 配置库", "SQLite"))
                 .item(value_item(
                     "配置状态",
                     if self.profile_exists {
@@ -3594,10 +3687,16 @@ impl Desktop {
             )));
         let auto_update = self.updater.auto;
         let auto_update_view = view.clone();
-        let about = self.about_page().group(
+        let auto_install = self.updater.auto_install;
+        let auto_install_view = view.clone();
+        let about = self.about_page().group(if super::backend::separate_updates() {
             SettingGroup::new()
                 .title("更新")
-                .description("自动检查时，打开程序 15 秒后查一次 GitHub 上的新版本，之后每天一次；只经已配置的宿主 SOCKS5，代理不可用就停止，不会直连。每次检查都会让 GitHub 看到代理出口 IP。")
+                .item(value_item("手动更新", "桌面与 WSL 后台分开安装，请分别管理更新。"))
+        } else {
+            SettingGroup::new()
+                .title("更新")
+                .description("启动 15 秒后检查 GitHub，之后每天一次。只经宿主 SOCKS5，GitHub 会看到代理出口 IP。开启两项后，所有环境空闲且隐藏到托盘满 1 分钟才会自动下载并安装。发布包校验 SHA-256，尚无代码签名。")
                 .item(setting_row("自动检查更新", move |_| {
                     let view = auto_update_view.clone();
                     Checkbox::new("settings-auto-update")
@@ -3606,12 +3705,18 @@ impl Desktop {
                             view.update(cx, |this, cx| this.set_auto_update(*checked, cx));
                         })
                 }))
+                .item(setting_row("空闲时在托盘自动安装",move |_|{
+                    let view=auto_install_view.clone();
+                    Checkbox::new("settings-auto-install").checked(auto_install).on_click(move |checked:&bool,_,cx:&mut App|{
+                        view.update(cx,|this,cx|this.set_auto_install(*checked,cx));
+                    })
+                }))
                 .item(view_item(
                     &view,
                     &["更新", "升级", "新版本", "检查更新"],
                     |this, cx| this.update_panel(cx),
-                )),
-        );
+                ))
+        });
         let onboarding_view = view.clone();
         let about = about.group(
             SettingGroup::new()

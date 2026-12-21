@@ -18,11 +18,22 @@ pub fn state_dir() -> Result<PathBuf, String> {
     }
 }
 
-/// Runtime data the program produces (the desktop store, environment progress,
-/// diagnostics exports and scratch files) lives in the directory of the running
-/// EXE. The two EXEs always ship side by side, so the controller and the
-/// desktop resolve the same directory, spelled the same way.
+/// The desktop store, environment progress and diagnostics stay at the
+/// installation root even when executables run from separate component slots.
 pub fn data_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        static BASE: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+        BASE.get_or_init(|| crate::installer::components::installation(&program_dir()?))
+            .clone()
+    }
+    #[cfg(not(windows))]
+    program_dir()
+}
+
+/// A versioned component has its own executable directory but shares
+/// the stable installation's profile and recovery files.
+pub fn program_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         let executable = std::env::current_exe()

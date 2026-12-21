@@ -1,5 +1,12 @@
 use serde_json::Value;
 
+#[cfg(windows)]
+pub use windows::RunningController;
+#[cfg(windows)]
+pub use windows::process_sid;
+#[cfg(windows)]
+pub(crate) use windows::same_directory;
+
 /// Sends one request without retrying a possibly applied mutation.
 pub fn request(req: &Value) -> Result<Value, String> {
     #[cfg(windows)]
@@ -17,6 +24,7 @@ pub fn request(req: &Value) -> Result<Value, String> {
 pub fn ensure_daemon() -> Result<(), String> {
     #[cfg(windows)]
     {
+        let _startup = crate::installer::components::startup_lock()?;
         windows::ensure_daemon()
     }
     #[cfg(not(windows))]

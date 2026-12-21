@@ -1,3 +1,5 @@
 /target/
+/hyperv-guest/target/
 /.env
+/.dev
 __pycache__/

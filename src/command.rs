@@ -12,6 +12,9 @@ use std::path::PathBuf;
 #[derive(Subcommand, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
+    /// Manage a separately paired Hyper-V Linux VM (independent of the WSL daemon).
+    #[serde(skip)]
+    Hyperv(crate::controller::hyperv::Args),
     /// Enumerate registered distributions without starting them.
     List,
     /// Report live state (or a recorded instance requiring recovery).
@@ -543,6 +546,7 @@ pub(crate) fn dispatch_result(
             status
         }
         Command::Session
+        | Command::Hyperv(_)
         | Command::Daemon
         | Command::Rpc
         | Command::Maintenance

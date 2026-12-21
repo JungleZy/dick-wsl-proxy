@@ -1,5 +1,7 @@
 use super::*;
 
+const GUEST_LOCK: &str = "licenses/wpl-hyperv-guest/Cargo.lock";
+
 struct Fixture {
     root: PathBuf,
     target: PathBuf,
@@ -11,8 +13,8 @@ impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("wp-test-{}", uuid::Uuid::new_v4().simple()));
         let target = root.join("portable");
-        let old = package(&target, "0.2.0");
-        let new = package(&root.join("source"), "0.2.1");
+        let old = package(&target, "0.2.0", false);
+        let new = package(&root.join("source"), "0.2.1", true);
         fs::write(target.join("desktop.sqlite"), b"configuration").unwrap();
         fs::write(target.join("desktop.sqlite-wal"), b"journal").unwrap();
         Self {
@@ -25,6 +27,7 @@ impl Fixture {
 
     fn verify(&self, committed: bool) {
         let expected = if committed { &self.new } else { &self.old };
+        assert_eq!(self.target.join(GUEST_LOCK).exists(), committed);
         assert_eq!(
             get_package(&self.target, Layout::Portable).unwrap().digest,
             expected.digest
@@ -46,11 +49,16 @@ impl Drop for Fixture {
     }
 }
 
-fn package(root: &Path, version: &str) -> Package {
+fn package(root: &Path, version: &str, guest: bool) -> Package {
     fs::create_dir_all(root).unwrap();
     let license = format!("licenses/sample-{version}/LICENSE");
     let mut files = Vec::new();
-    for name in ROOT_NAMES.iter().copied().chain([license.as_str()]) {
+    for name in ROOT_NAMES
+        .iter()
+        .copied()
+        .chain([license.as_str()])
+        .chain(guest.then_some(GUEST_LOCK))
+    {
         let file = root.join(name);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, version).unwrap();
@@ -66,6 +74,19 @@ fn package(root: &Path, version: &str) -> Package {
     });
     fs::write(root.join(MANIFEST), manifest.to_string()).unwrap();
     get_package(root, Layout::Source).unwrap()
+}
+
+#[test]
+fn guest_lock_is_verified_without_expanding_the_root_allowlist() {
+    assert!(!relative_allowed("hyperv-guest-Cargo.lock"));
+    let fixture = Fixture::new();
+    let path = fixture.new.root.join(GUEST_LOCK);
+    fs::write(&path, b"0.2.2").unwrap();
+    assert!(get_package(&fixture.new.root, Layout::Source).is_err());
+    fs::write(&path, b"0.2.1").unwrap();
+    get_package(&fixture.new.root, Layout::Source).unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(get_package(&fixture.new.root, Layout::Source).is_err());
 }
 
 #[test]

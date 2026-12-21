@@ -107,7 +107,7 @@ echo ok
 /// Asks `LOOKUP_HOST` up to `LOOKUP_ATTEMPTS` times, then `FALLBACK_HOST`,
 /// all through the two hops. The first answer with a valid timezone wins; when
 /// none does, the error names every attempt's failure.
-fn exit_info(runtime: &Runtime) -> Result<ExitInfo, String> {
+pub(crate) fn exit_info(runtime: &Runtime) -> Result<ExitInfo, String> {
     // Asked directly, the service would report the Windows address instead.
     if runtime.policy.allows_domain(LOOKUP_HOST) {
         return Err("timezone_lookup_domain_is_direct".into());

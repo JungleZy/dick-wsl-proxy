@@ -18,8 +18,10 @@ pub(crate) mod domestic;
 mod http_connect;
 pub(crate) mod profile;
 mod residential_probe;
+pub(crate) mod udp_probe;
 pub(crate) use dialer::ChainTarget;
 use dialer::{Dialer, ResidentialPath};
+use udp_probe::Stage;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Why a UDP chain is refused when the residential proxy is an HTTP proxy.
 pub(crate) const RESIDENTIAL_HTTP_NO_UDP: &str = "residential HTTP proxy cannot relay UDP";
@@ -206,6 +208,7 @@ pub struct Policy {
     fake_ip: bool,
     /// Builds the TCP chains and keeps a few authenticated tunnels ready.
     dialer: Arc<Dialer>,
+    vm_udp: Option<udp_probe::Recovery>,
 }
 
 impl Drop for Policy {
@@ -476,7 +479,7 @@ impl UdpChain {
         self.socket.set_nonblocking(nonblocking)
     }
 
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.socket.set_read_timeout(timeout)
     }
@@ -632,6 +635,7 @@ impl Policy {
             direct_dns: config.direct_dns,
             fake_ip: config.fake_ip,
             dialer,
+            vm_udp: None,
         })
     }
 
@@ -650,6 +654,18 @@ impl Policy {
 
     pub(crate) fn residential_path(&self) -> &'static str {
         self.dialer.path().as_str()
+    }
+
+    /// Retire only this session's dialer. An ingress can remain bound while
+    /// rejecting new connections. Do not change the saved profile or other VMs.
+    pub(crate) fn stop_dialing(&self) {
+        self.dialer.close();
+    }
+
+    /// A cached DNS response or a pooled DoH connection does not open a
+    /// fresh tunnel. Check the same session latch on those paths as well.
+    pub(crate) fn residential_open(&self) -> bool {
+        self.dialer.ensure_open().is_ok()
     }
 
     pub(crate) fn limits(&self) -> Limits {
@@ -732,11 +748,22 @@ impl Policy {
         if !valid_chain_name(name) || port == 0 {
             return Err("UDP chain name is not a valid host name".into());
         }
-        self.associate(UdpTarget::named(name, port))
+        self.open_udp_flow(|limit, stage| {
+            self.associate(UdpTarget::named(name, port), limit, stage)
+        })
     }
 
     pub(crate) fn chain_udp(&self, dest: impl Into<SocketAddr>) -> Result<UdpChain, String> {
         let dest = dest.into();
+        self.open_udp_flow(|limit, stage| self.chain_udp_before(dest, limit, stage))
+    }
+
+    fn chain_udp_before(
+        &self,
+        dest: SocketAddr,
+        limit: Option<Instant>,
+        stage: &mut Stage,
+    ) -> Result<UdpChain, String> {
         let valid = match dest {
             SocketAddr::V4(dest) => {
                 dest != self.first_hop
@@ -749,21 +776,29 @@ impl Policy {
         if !valid {
             return Err("UDP chain destination is reserved or unsupported".into());
         }
-        self.associate(UdpTarget::Address(dest))
+        self.associate(UdpTarget::Address(dest), limit, stage)
     }
 
     /// Every application UDP flow uses a residential envelope. In first-hop
     /// mode it is carried inside a second envelope addressed to that relay.
-    fn associate(&self, target: UdpTarget) -> Result<UdpChain, String> {
+    fn associate(
+        &self,
+        target: UdpTarget,
+        limit: Option<Instant>,
+        stage: &mut Stage,
+    ) -> Result<UdpChain, String> {
+        self.dialer.ensure_open()?;
         // Nothing is dialed: an HTTP proxy has no UDP to offer, and SOCKS5
         // bytes, credentials least of all, must not reach it.
         if self.residential.protocol() == credential::Protocol::Http {
             return Err(RESIDENTIAL_HTTP_NO_UDP.into());
         }
-        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let normal = Instant::now() + SETUP_TIMEOUT;
+        let deadline = limit.map_or(normal, |t| normal.min(t));
         // Only the first hop speaks unauthenticated SOCKS5. Its UDP control
         // channel stays open for as long as the outer envelope is in use.
         let outer = if self.dialer.path() == ResidentialPath::FirstHop {
+            *stage = Stage::FirstHopConnect;
             let mut control = TcpStream::connect_timeout(
                 &SocketAddr::V4(self.first_hop),
                 remaining(deadline)?,
@@ -772,7 +807,9 @@ impl Policy {
             control
                 .set_nodelay(true)
                 .map_err(|_| "cannot configure first-hop UDP control socket".to_string())?;
+            *stage = Stage::FirstHopMethod;
             negotiate_no_auth(&mut control, deadline)?;
+            *stage = Stage::FirstHopAssociate;
             let relay = local_udp_relay(&mut control, deadline, "first-hop")?;
             Some((control, relay))
         } else {
@@ -781,7 +818,9 @@ impl Policy {
 
         // open_residential has already completed the first-hop CONNECT when
         // needed. Both paths now start the same residential SOCKS5 session.
+        *stage = Stage::ResidentialConnect;
         let mut control = self.dialer.open_residential(deadline)?;
+        *stage = Stage::ResidentialMethod;
         send(&mut control, &[5, 1, 2], deadline)?;
         expect(
             &mut control,
@@ -789,6 +828,7 @@ impl Policy {
             deadline,
             "residential UDP authentication method rejected",
         )?;
+        *stage = Stage::ResidentialAuth;
         {
             let mut packet = AuthPacket([0; 513]);
             let len = self.residential.auth_packet(&mut packet.0);
@@ -800,6 +840,7 @@ impl Policy {
             deadline,
             "residential UDP authentication rejected",
         )?;
+        *stage = Stage::ResidentialAssociate;
         let (first_control, relay, residential_relay) = match outer {
             Some((first, relay)) => {
                 let bound = udp_associate(&mut control, deadline, "residential")?;
@@ -815,6 +856,7 @@ impl Policy {
         if matches!(&target, UdpTarget::Address(addr) if *addr == SocketAddr::V4(relay)) {
             return Err("SOCKS5 UDP relay equals the requested destination".into());
         }
+        *stage = Stage::LocalSocket;
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .map_err(|error| format!("bind SOCKS5 UDP socket: {error}"))?;
         socket
@@ -1664,6 +1706,187 @@ mod tests {
         read_credentials(stream);
         stream.write_all(&[1, 0]).unwrap();
         assert_eq!(read::<10>(stream), [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn vm_udp_probe_reopens_a_closed_control_without_sending_application_data() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let policy = policy(endpoint(&first), endpoint(&server));
+        policy.dialer.use_direct();
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let [hi, lo] = relay.local_addr().unwrap().port().to_be_bytes();
+        let worker = thread::spawn(move || {
+            let mut one = accept(&server);
+            expect_residential_udp(&mut one);
+            one.shutdown(Shutdown::Write).unwrap();
+            drop(one);
+            let mut two = accept(&server);
+            expect_residential_udp(&mut two);
+            two.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, hi, lo]).unwrap();
+        });
+        let mut attempts = vec![];
+        assert!(policy.probe_vm_udp("198.51.100.1:443".parse().unwrap(), &mut attempts));
+        worker.join().unwrap();
+        let log = serde_json::to_value(&attempts).unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(log[0]["stage"], "residential_associate");
+        assert_eq!(log[0]["outcome"], "closed");
+        assert_eq!(log[1]["outcome"], "ok");
+        assert!(!log.to_string().contains("fixture"));
+        first.set_nonblocking(true).unwrap();
+        assert_eq!(
+            first.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        relay.set_nonblocking(true).unwrap();
+        assert_eq!(
+            relay.recv_from(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn vm_udp_flow_retries_one_early_eof_and_sends_the_payload_only_once() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut policy = policy(endpoint(&first), endpoint(&server));
+        policy.dialer.use_direct();
+        policy.enable_vm_udp_recovery();
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let [hi, lo] = relay.local_addr().unwrap().port().to_be_bytes();
+        let worker = thread::spawn(move || {
+            let mut one = accept(&server);
+            assert_eq!(read::<3>(&mut one), [5, 1, 2]);
+            one.shutdown(Shutdown::Write).unwrap();
+            drop(one);
+            let mut two = accept(&server);
+            expect_residential_udp(&mut two);
+            two.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, hi, lo]).unwrap();
+            let _ = two.read_to_end(&mut Vec::new());
+        });
+        let target: SocketAddrV4 = "203.0.113.9:443".parse().unwrap();
+        let chain = policy.chain_udp(target).unwrap();
+        let stats = policy.vm_udp_recovery().unwrap();
+        assert_eq!(stats["retried"], 1);
+        assert_eq!(stats["recovered"], 1);
+        assert_eq!(stats["last_retry"]["stage"], "residential_method");
+        relay.set_nonblocking(true).unwrap();
+        let mut buf = [0; 64];
+        assert_eq!(
+            relay.recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        chain.send(b"once").unwrap();
+        relay.set_nonblocking(false).unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let n = relay.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], UdpChain::packet(target, b"once"));
+        drop(chain);
+        worker.join().unwrap();
+        relay.set_nonblocking(true).unwrap();
+        assert_eq!(
+            relay.recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn vm_udp_named_flow_stops_after_two_closures_and_does_not_retry_explicit_rejection() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut policy = policy(endpoint(&first), endpoint(&server));
+        policy.dialer.use_direct();
+        policy.enable_vm_udp_recovery();
+        let worker = thread::spawn(move || {
+            for _ in 0..2 {
+                let mut stream = accept(&server);
+                expect_residential_udp(&mut stream);
+                stream.shutdown(Shutdown::Write).unwrap();
+            }
+            let mut third = accept(&server);
+            expect_residential_udp(&mut third);
+            third.write_all(&[5, 7, 0, 1]).unwrap();
+        });
+        assert_eq!(
+            policy.chain_udp_name("example.org", 443).err().as_deref(),
+            Some("SOCKS5 chain reply closed")
+        );
+        assert!(
+            policy
+                .chain_udp_name("example.org", 443)
+                .err()
+                .unwrap()
+                .ends_with("0x07")
+        );
+        worker.join().unwrap();
+        let stats = policy.vm_udp_recovery().unwrap();
+        assert_eq!(stats["retried"], 1);
+        assert_eq!(stats["recovered"], 0);
+    }
+
+    #[test]
+    fn vm_udp_probe_has_a_shared_deadline_and_suppresses_unbounded_retries() {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let policy = policy(endpoint(&first), endpoint(&server));
+        policy.dialer.use_direct();
+        // The TCP handshake completes, but the server never replies to the greeting.
+        let mut attempts = vec![];
+        let start = Instant::now();
+        assert!(!policy.probe_vm_udp_with(
+            "198.51.100.1:443".parse().unwrap(),
+            &mut attempts,
+            Duration::from_millis(150),
+            &[Duration::from_secs(1); 2]
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(attempts.len(), 1);
+        let log = serde_json::to_value(attempts).unwrap();
+        assert_eq!(log[0]["stage"], "residential_method");
+        assert_eq!(log[0]["outcome"], "timeout");
+    }
+
+    #[test]
+    fn vm_udp_probe_does_not_retry_auth_refusal_unsupported_command_or_unsafe_relay() {
+        for (reply, expected) in [
+            (vec![1, 1], serde_json::json!("auth_rejected")),
+            (
+                vec![5, 7, 0, 1],
+                serde_json::json!({"associate_rejected":7}),
+            ),
+            (
+                vec![5, 0, 0, 1, 127, 0, 0, 2, 10, 10],
+                serde_json::json!("invalid_relay"),
+            ),
+            (vec![7, 0, 0, 1], serde_json::json!("invalid_reply")),
+        ] {
+            let first = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let policy = policy(endpoint(&first), endpoint(&server));
+            policy.dialer.use_direct();
+            let worker = thread::spawn(move || {
+                let mut stream = accept(&server);
+                if reply.len() == 2 {
+                    assert_eq!(read::<3>(&mut stream), [5, 1, 2]);
+                    stream.write_all(&[5, 2]).unwrap();
+                    read_credentials(&mut stream);
+                } else {
+                    expect_residential_udp(&mut stream);
+                }
+                stream.write_all(&reply).unwrap();
+            });
+            let mut attempts = vec![];
+            assert!(!policy.probe_vm_udp("198.51.100.1:443".parse().unwrap(), &mut attempts));
+            worker.join().unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(
+                serde_json::to_value(attempts).unwrap()[0]["outcome"],
+                expected
+            );
+        }
     }
 
     #[test]

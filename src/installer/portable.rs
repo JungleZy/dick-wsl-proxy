@@ -45,7 +45,7 @@ pub fn check_upgrade_target(dir: &Path, current_version: &str) -> Result<(), Str
         return Err("上一次升级未完成。请先用完整发布包中的安装器执行 recover。".into());
     }
     let package = if present(&target.join(MARKER_NAME))? {
-        resolve_target(Some(&target))?;
+        validate_managed_target(&target, false)?;
         get_install(&target, &target)?.package
     } else {
         if !present(&target.join(MANIFEST))? {

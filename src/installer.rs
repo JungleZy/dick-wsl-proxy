@@ -47,7 +47,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, Message
 use windows_sys::core::PWSTR;
 use zip::ZipArchive;
 
+pub mod components;
 mod desktop_process;
+mod environments;
+pub use environments::{check_environment_archive, check_environments, check_upgrade_archive};
 mod portable;
 use desktop_process::assert_gui_closed;
 pub use desktop_process::current_process_creation_time;
@@ -138,6 +141,7 @@ struct UpgradeArgs {
     result: PathBuf,
     desktop_pid: u32,
     desktop_created: Option<u64>,
+    tray: bool,
     version: String,
     from: String,
 }
@@ -146,6 +150,35 @@ struct UpgradeArgs {
 pub fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("component")
+            if args.len() == 7
+                && args[1] == "--install-dir"
+                && args[3] == "--role"
+                && args[5] == "--source" =>
+        {
+            let result = components::select(Path::new(&args[2]), &args[4], Path::new(&args[6]))?;
+            println!("{}", json!({"component":args[4], "build":result}));
+            Ok(())
+        }
+        Some("components") if args.len() == 3 && args[1] == "--install-dir" => {
+            let root = normalize_path(Path::new(&args[2]))?;
+            println!(
+                "{}",
+                serde_json::to_string(&components::report(&root)?).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Some("stage")
+            if args.len() == 5 && args[1] == "--from-dir" && args[3] == "--install-dir" =>
+        {
+            environments::stage(
+                &normalize_path(Path::new(&args[2]))?,
+                &normalize_path(Path::new(&args[4]))?,
+            )
+        }
+        Some("check") if args.len() == 3 && args[1] == "--install-dir" => {
+            environments::report(&normalize_path(Path::new(&args[2]))?)
+        }
         Some("install") | Some("uninstall") | Some("recover") => {
             let command = args[0].as_str();
             let options = parse_install_args(&args[1..])?;
@@ -229,6 +262,7 @@ fn parse_upgrade_args(args: &[String]) -> Result<UpgradeArgs, String> {
                 | "result"
                 | "desktop-pid"
                 | "desktop-created"
+                | "tray"
                 | "version"
                 | "from"
         ) {
@@ -252,6 +286,11 @@ fn parse_upgrade_args(args: &[String]) -> Result<UpgradeArgs, String> {
             .ok_or_else(|| format!("--{key} 缺少值"))
     };
     Ok(UpgradeArgs {
+        tray: match values.get("tray").map(String::as_str) {
+            Some("1") => true,
+            None | Some("0") => false,
+            _ => return Err("--tray 无效".into()),
+        },
         zip: path("zip")?,
         sha256: text("sha256")?,
         staging: path("staging")?,
@@ -274,7 +313,7 @@ fn parse_upgrade_args(args: &[String]) -> Result<UpgradeArgs, String> {
 }
 
 fn usage() -> String {
-    "用法：\n  wsl-proxy-installer.exe install [--source dir] [--install-dir dir] [--allow-downgrade] [--recover]\n  wsl-proxy-installer.exe uninstall [--source dir] [--install-dir dir] [--recover]\n  wsl-proxy-installer.exe recover [--source dir] [--install-dir dir]\n".into()
+    "用法：\n  wsl-proxy-installer.exe components --install-dir dir\n  wsl-proxy-installer.exe component --install-dir dir --role desktop|hyperv|hyperv-idle|wsl --source unpacked-dir\n  wsl-proxy-installer.exe stage --from-dir dir --install-dir new-dir\n  wsl-proxy-installer.exe check --install-dir dir\n  wsl-proxy-installer.exe install [--source dir] [--install-dir dir] [--allow-downgrade] [--recover]\n  wsl-proxy-installer.exe uninstall [--source dir] [--install-dir dir] [--recover]\n  wsl-proxy-installer.exe recover [--source dir] [--install-dir dir]\n".into()
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -395,7 +434,7 @@ fn normalize_path(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn assert_no_reparse(path: &Path) -> Result<(), String> {
+pub(crate) fn assert_no_reparse(path: &Path) -> Result<(), String> {
     let full = normalize_path(path)?;
     let text = full.to_string_lossy();
     let root = &text[..3];
@@ -451,7 +490,13 @@ fn is_reserved_component(component: &str) -> bool {
 }
 
 fn is_data_name(name: &str) -> bool {
-    if name == "desktop.sqlite" {
+    if matches!(
+        name,
+        "desktop.sqlite"
+            | crate::deployment::HANDOFF
+            | crate::deployment::HANDOFF_TEMP
+            | crate::deployment::NEXT
+    ) {
         return true;
     }
     if let Some(suffix) = name.strip_prefix("desktop.sqlite-") {
@@ -812,6 +857,10 @@ mod security {
     }
 }
 
+pub fn create_machine_directory(path: &Path) -> Result<(), String> {
+    security::create_private_directory(path)
+}
+
 fn new_private_directory(path: &Path) -> Result<(), String> {
     let parent = path.parent().ok_or("暂存目录没有父目录")?;
     security::assert_owned(parent)?;
@@ -1134,12 +1183,18 @@ fn overlaps(left: &Path, right: &Path) -> bool {
     left.starts_with(&right) || right.starts_with(&left)
 }
 
-fn resolve_target(value: Option<&Path>) -> Result<PathBuf, String> {
-    let default_target = value.is_none();
+// Resolve the effective path before checking the installation. The implicit
+// Programs directory must have the same gates as an explicit --install-dir.
+fn checked_install_target(
+    value: Option<&Path>,
+    state_dir: impl FnOnce() -> Result<PathBuf, String>,
+    package: Option<&Path>,
+    has_machines: bool,
+) -> Result<PathBuf, String> {
     let target = if let Some(path) = value {
         path.to_path_buf()
     } else {
-        let state = crate::paths::state_dir()?;
+        let state = state_dir()?;
         state
             .parent()
             .ok_or("无法取得 LocalAppData")?
@@ -1147,6 +1202,23 @@ fn resolve_target(value: Option<&Path>) -> Result<PathBuf, String> {
     };
     let target = normalize_path(&target)?;
     assert_no_reparse(&target)?;
+    if crate::deployment::pending(&target)?.is_some() {
+        return Err("原 WSL 后台尚未交接，暂不能修改程序。".into());
+    }
+    if let Some(source) = package
+        && (has_machines
+            || target
+                .join("release.json")
+                .try_exists()
+                .map_err(|e| e.to_string())?)
+    {
+        environments::require_support(&read_json(&source.join("release.json"))?)?;
+    }
+    Ok(target)
+}
+
+fn validate_managed_target(target: &Path, default_target: bool) -> Result<(), String> {
+    assert_no_reparse(target)?;
     let parent = target.parent().ok_or("安装目录没有父目录")?;
     if !parent.exists() {
         if default_target {
@@ -1163,7 +1235,7 @@ fn resolve_target(value: Option<&Path>) -> Result<PathBuf, String> {
     if leaf.starts_with(".wsl-proxy-") || target.to_string_lossy().len() > 180 {
         return Err("安装目录名称保留或路径超过 180 个字符".into());
     }
-    Ok(target)
+    Ok(())
 }
 
 fn assert_separate(source: &Path, target: &Path) -> Result<(), String> {
@@ -1198,6 +1270,10 @@ fn copy_package(
 
 fn copy_payload(package: &Package, destination: &Path) -> Result<(), String> {
     new_private_directory(destination)?;
+    fill_payload(package, destination)
+}
+
+fn fill_payload(package: &Package, destination: &Path) -> Result<(), String> {
     let mut directories: Vec<_> = package.directories.iter().collect();
     directories.sort_by_key(|path| path.len());
     for directory in directories {
@@ -1880,14 +1956,25 @@ fn run_install(
     if !cfg!(target_arch = "x86_64") {
         return Err("此安装包只支持 Windows x64".into());
     }
-    if !uninstall && let Some(dir) = install_dir {
-        let target = normalize_path(dir)?;
-        if portable::is_portable(&target)? {
-            return portable::run(&normalize_path(source_root)?, &target, recover);
-        }
-    }
-    let target = resolve_target(install_dir)?;
+    let fleet = environments::guard()?;
     let source = normalize_path(source_root)?;
+    let target = checked_install_target(
+        install_dir,
+        crate::paths::state_dir,
+        (!uninstall && !recover).then_some(source.as_path()),
+        fleet.len() > 1,
+    )?;
+    if !uninstall && !recover && target.join("release.json").is_file() {
+        let manifest = read_json(&source.join("release.json"))?;
+        components::check_full_version(
+            &target,
+            manifest["version"].as_str().ok_or("安装包缺少版本号")?,
+        )?;
+    }
+    if !uninstall && install_dir.is_some() && portable::is_portable(&target)? {
+        return portable::run(&source, &target, recover);
+    }
+    validate_managed_target(&target, install_dir.is_none())?;
     if !uninstall || recover {
         assert_separate(&source, &target)?;
     }
@@ -2190,6 +2277,9 @@ fn bootstrap_upgrade_helper(args: UpgradeArgs) -> Result<(), String> {
     let _pin = pin_program(&helper, &sha256_file(&current)?)?;
     let mut command = Command::new(&helper);
     command.arg("--upgrade-worker");
+    if args.tray {
+        command.args(["--tray", "1"]);
+    }
     if let Some(created) = args.desktop_created {
         command.arg("--desktop-created").arg(created.to_string());
     }
@@ -2254,11 +2344,19 @@ fn upgrade_worker(mut args: UpgradeArgs) -> Result<(), String> {
         let package_dir = args.staging.join("package");
         extract_zip(&args.zip, &package_dir)?;
         let manifest = read_json(&package_dir.join("release.json"))?;
+        environments::require_support(&manifest)?;
         if manifest["version"] != args.version {
             return Err(format!(
                 "包版本 {} 与预期 {} 不同",
                 manifest["version"], args.version
             ));
+        }
+        if args.tray {
+            let output = components::automatic(&args.install_dir, &package_dir)?;
+            save_result(&args.result, true, "installed", &output, &args)?;
+            drop(zip);
+            let _ = fs::remove_dir_all(&args.staging);
+            return Ok(());
         }
         let output = run_install(&package_dir, Some(&args.install_dir), false, false, false)?;
         let desktop = args.install_dir.join("wsl-proxy-desktop.exe");
@@ -2270,6 +2368,7 @@ fn upgrade_worker(mut args: UpgradeArgs) -> Result<(), String> {
         let _pin = pin_program(&desktop, digest)?;
         save_result(&args.result, true, "installed", &output, &args)?;
         Command::new(desktop)
+            .args(args.tray.then_some("--tray"))
             .current_dir(&args.install_dir)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -2291,6 +2390,31 @@ fn upgrade_worker(mut args: UpgradeArgs) -> Result<(), String> {
             show_recovery_message(&args);
         } else {
             let _ = fs::remove_dir_all(&args.staging);
+            // A late busy signal must not leave a tray user without a desktop.
+            // Only reopen an intact, verified installation of the prior build.
+            if args.tray
+                && assert_gui_closed(&args.install_dir).is_ok()
+                && check_upgrade_target(&args.install_dir, &args.from).is_ok()
+                && let Ok(package) = get_package(
+                    &args.install_dir,
+                    if args.install_dir.join(MARKER_NAME).is_file() {
+                        Layout::Installed
+                    } else {
+                        Layout::Portable
+                    },
+                )
+            {
+                let desktop = args.install_dir.join("wsl-proxy-desktop.exe");
+                if let Ok(_pin) =
+                    pin_program(&desktop, &package.files["wsl-proxy-desktop.exe"].sha256)
+                {
+                    let _ = Command::new(desktop)
+                        .arg("--tray")
+                        .current_dir(&args.install_dir)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+            }
         }
         reported.map_err(|e| format!("{error}。无法记录升级结果：{e}"))?;
     }
