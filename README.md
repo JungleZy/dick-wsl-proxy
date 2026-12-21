@@ -2,13 +2,13 @@
 
 # dick-wsl-proxy
 
-**只接管你选定的 WSL2 发行版的出站流量：白名单 TCP 直连，其余经「宿主代理 → 住宅 SOCKS5」双跳，任何一跳失败都不会偷偷直连。**
+**在 Windows 上管理选定的 WSL2 发行版和 Hyper-V 虚拟机，按环境配置住宅代理、监控出站流量和恢复网络隔离。**
 
 Windows 桌面端 `wsl-proxy-desktop` · 控制器与命令行 `wsl-proxyctl`
 
 ![平台](https://img.shields.io/badge/平台-Windows%20x64-0078D6)
 ![WSL](https://img.shields.io/badge/WSL2-NAT%20模式-4E9A06)
-![源码版本](https://img.shields.io/badge/源码版本-0.7.0-informational)
+![Hyper-V](https://img.shields.io/badge/Hyper--V-Ubuntu-informational)
 [![最新发布](https://img.shields.io/github/v/release/JungleZy/dick-wsl-proxy?include_prereleases&label=最新发布)](https://github.com/JungleZy/dick-wsl-proxy/releases)
 ![Rust](https://img.shields.io/badge/Rust-2024%20edition-B7410E)
 [![许可证](https://img.shields.io/badge/许可证-MIT-blue)](LICENSE)
@@ -18,7 +18,9 @@ Windows 桌面端 `wsl-proxy-desktop` · 控制器与命令行 `wsl-proxyctl`
 </div>
 
 > [!WARNING]
-> **每次启动接管都会重启目标发行版。** 接管前会把目标的时区改成住宅出口所在时区，然后只重启这个发行版，里面正在运行的程序都会被结束。命令行的 `start` 没有确认步骤。动手之前请先读[使用前必读](#使用前必读)。
+> **每次启动 WSL 接管都会重启目标发行版。** 接管前会把目标的时区改成住宅出口所在时区，然后只重启这个发行版，里面正在运行的程序都会被结束。命令行的 `start` 没有确认步骤。动手之前请先读[使用前必读](#使用前必读)。
+
+**使用 Hyper-V** 时，请在已启用 Hyper-V 的 Windows 上，从桌面端新建虚拟机。向导当前支持 Ubuntu 26.04.1 Desktop amd64 官方 ISO。安装时网卡断开，完成后自动关机。可以先留空住宅代理，之后通过「编辑」配置。使用动态内存前请同时更新桌面和 Hyper-V 后台。详见 [Hyper-V 使用与验证记录](docs/plans/hyperv/README.md)。下文主要介绍 WSL2。
 
 | 了解 | 上手 | 参考 | 开发 |
 | --- | --- | --- | --- |
@@ -534,6 +536,7 @@ $state = '{"command":"status"}' | & $ctl rpc | ConvertFrom-Json
 **准备**
 
 - Rust stable，host 是 `x86_64-pc-windows-msvc`。项目使用 Rust 2024 edition；仓库没有固定最低版本，维护者用的是 1.100.0。
+- 在 Windows 上运行一次 `rustup target add x86_64-unknown-linux-musl`。构建控制器时会自动编译并嵌入 Hyper-V 的 Linux 客机程序，使用 Rust 自带的链接器。宿主程序仍以 Windows MSVC 为目标。
 - Visual Studio 的 C++ 生成工具。
 - Windows SDK：编译桌面端时要用其中的 `fxc.exe` 编译着色器，也可以用环境变量 `GPUI_FXC_PATH` 指定位置。
 - 不要设置 `RUSTFLAGS`。仓库的 `.cargo/config.toml` 为 MSVC 目标开启了静态 C 运行库（`+crt-static`），设了 `RUSTFLAGS` 这项配置就不生效，编出的 EXE 会依赖 VC++ 运行库。

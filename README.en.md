@@ -2,13 +2,13 @@
 
 # dick-wsl-proxy
 
-**Takes over the outbound traffic of the WSL2 distributions you choose: allowlisted TCP goes direct, everything else goes through a two-hop chain (host proxy → residential SOCKS5), and a failed hop never silently falls back to a direct connection.**
+**Manage selected WSL2 distributions and Hyper-V virtual machines on Windows. Configure residential proxies, monitor outbound traffic and restore network isolation for each environment.**
 
 Windows desktop app `wsl-proxy-desktop` · controller and CLI `wsl-proxyctl`
 
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6)
 ![WSL](https://img.shields.io/badge/WSL2-NAT%20mode-4E9A06)
-![Source version](https://img.shields.io/badge/source%20version-0.7.0-informational)
+![Hyper-V](https://img.shields.io/badge/Hyper--V-Ubuntu-informational)
 [![Latest release](https://img.shields.io/github/v/release/JungleZy/dick-wsl-proxy?include_prereleases&label=latest%20release)](https://github.com/JungleZy/dick-wsl-proxy/releases)
 ![Rust](https://img.shields.io/badge/Rust-2024%20edition-B7410E)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -18,7 +18,9 @@ Windows desktop app `wsl-proxy-desktop` · controller and CLI `wsl-proxyctl`
 </div>
 
 > [!WARNING]
-> **Every takeover restarts the target distribution.** Before installing any rule, the controller sets the target's timezone to the residential exit's timezone and then restarts only that distribution, ending every program running in it. The CLI `start` command asks for no confirmation. Read [Read this first](#read-this-first) before you start.
+> **Every WSL takeover restarts the target distribution.** Before installing any rule, the controller sets the target's timezone to the residential exit's timezone and then restarts only that distribution, ending every program running in it. The CLI `start` command asks for no confirmation. Read [Read this first](#read-this-first) before you start.
+
+**To use Hyper-V**, enable it in Windows and create a VM in the desktop app. The wizard currently accepts the official Ubuntu 26.04.1 Desktop amd64 ISO. Installation runs with the network adapter disconnected and shuts down the VM when complete. You can leave the residential proxy blank and configure it later in the editor. Update both the desktop and Hyper-V components before enabling dynamic memory. See the [Hyper-V guide and test notes in Chinese](docs/plans/hyperv/README.md). The rest of this guide focuses on WSL2.
 
 | Overview | Getting started | Reference | Development |
 | --- | --- | --- | --- |
@@ -536,6 +538,7 @@ Final builds, tests and packaging must happen on Windows with the Windows Rust t
 **Prerequisites**
 
 - Rust stable with the `x86_64-pc-windows-msvc` host. The project uses the Rust 2024 edition; the repository pins no minimum version, and the maintainer uses 1.100.0.
+- Run `rustup target add x86_64-unknown-linux-musl` once on Windows. The controller build embeds the Hyper-V guest service using Rust's bundled linker. The host executables still target Windows MSVC.
 - Visual Studio C++ build tools.
 - The Windows SDK: building the desktop app uses its `fxc.exe` to compile shaders. You can point `GPUI_FXC_PATH` at it instead.
 - Leave `RUSTFLAGS` unset. The repository's `.cargo/config.toml` turns on the static C runtime (`+crt-static`) for MSVC targets; setting `RUSTFLAGS` overrides it, and the EXEs would then depend on the VC++ runtime.
