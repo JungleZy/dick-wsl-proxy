@@ -1022,6 +1022,7 @@ fn command(args: Args, run: String) -> Result<(), String> {
                 },
             );
             event("active", json!({"run":run,"vm_id":reg.vm_id}));
+            let mut warmup = runtime.dns.vm_warmup();
             while !stop.exists() {
                 pulse(&checks, false)?;
                 #[cfg(windows)]
@@ -1118,6 +1119,9 @@ fn command(args: Args, run: String) -> Result<(), String> {
                         event("exit_retry", json!({"attempt":checks.retry}));
                     }
                     pulse(&checks, true)?;
+                }
+                if checks.retry == 0 && !stop.exists() {
+                    warmup.tick();
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }

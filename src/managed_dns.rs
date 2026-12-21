@@ -51,6 +51,7 @@ mod direct;
 mod flights;
 use flights::{Flights, Slots};
 mod fake;
+mod warm;
 use fake::FakePool;
 
 pub fn reset_aliases() -> Result<(), String> {
@@ -155,6 +156,8 @@ impl ManagedDns {
     pub(crate) fn vm_rechecking(&self, enabled: bool) {
         if let Some(vm) = &self.resolver.vm {
             vm.rechecking.store(enabled, Ordering::Release);
+            // An in-flight warmup must not straddle a pause and recovery.
+            vm.warm.epoch.fetch_add(1, Ordering::AcqRel);
             if enabled {
                 lock(&self.resolver.upstreams.idle).clear();
             }
@@ -315,6 +318,8 @@ struct Resolver {
 #[derive(Default)]
 struct VmDns {
     rechecking: AtomicBool,
+    warm: warm::Stats,
+    last_chain_setup: Mutex<Option<serde_json::Value>>,
     chain: AtomicU64,
     chain_ok: AtomicU64,
     direct: AtomicU64,
@@ -333,6 +338,8 @@ impl VmDns {
             "allowlist": read(&self.direct), "allowlist_ok": read(&self.direct_ok),
             "failed": read(&self.failed), "closed": read(&self.closed),
             "denied_direct": read(&self.denied_direct),
+            "warmup": self.warm.snapshot(),
+            "last_chain_setup": *lock(&self.last_chain_setup),
         })
     }
 }
@@ -391,6 +398,25 @@ struct Upstream {
     uses: u32,
 }
 
+impl Upstream {
+    fn post(
+        &mut self,
+        host: &str,
+        wire: &[u8],
+        budget: Duration,
+    ) -> Result<http::HttpResponse, String> {
+        self.reader.get_mut().get_mut().deadline = Instant::now() + budget;
+        let response = post_query(&mut self.reader, host, wire)?;
+        self.uses += 1;
+        Ok(response)
+    }
+
+    // Only an exactly framed HTTP/1.1 exchange can return to the pool.
+    fn reusable(&self, response: &http::HttpResponse) -> bool {
+        response.keep_alive && self.reader.buffer().is_empty() && self.uses < MAX_UPSTREAM_USES
+    }
+}
+
 /// Idle connections, most recent last. Expired ones are dropped on every use.
 struct IdlePool<T> {
     idle: Mutex<Vec<(T, Instant)>>,
@@ -415,14 +441,20 @@ impl<T> IdlePool<T> {
     }
 
     fn put(&self, item: T, now: Instant) {
+        self.put_if(item, now, || true);
+    }
+
+    fn put_if(&self, item: T, now: Instant, allowed: impl FnOnce() -> bool) -> bool {
         let mut idle = self
             .idle
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         idle.retain(|(_, since)| now.saturating_duration_since(*since) < UPSTREAM_IDLE);
-        if idle.len() < MAX_IDLE_UPSTREAMS {
+        if idle.len() < MAX_IDLE_UPSTREAMS && allowed() {
             idle.push((item, now));
+            return true;
         }
+        false
     }
 }
 
@@ -1074,7 +1106,8 @@ impl Resolver {
     }
 
     fn connect_upstream(&self, route: Route) -> Result<Upstream, String> {
-        let deadline = Instant::now() + IO_DEADLINE;
+        let start = Instant::now();
+        let deadline = start + IO_DEADLINE;
         let socket = match route {
             Route::Chain => self.policy.chain(self.policy.dns_upstream())?,
             Route::Direct(upstream, _) => {
@@ -1090,12 +1123,19 @@ impl Resolver {
             }
         };
         let stream = DeadlineStream { socket, deadline };
+        let connected = Instant::now();
         // This is a preconnected literal-address stream. The DNS hostname is
         // used only for SNI, certificate verification, and the HTTP Host field.
         let tls = self
             .tls
             .connect(self.tls_name(route), stream)
             .map_err(|_| "DNS TLS verification/handshake failed".to_string())?;
+        if let (Some(vm), Route::Chain) = (&self.vm, route) {
+            *lock(&vm.last_chain_setup) = Some(serde_json::json!({
+                "proxy_ms": millis(connected.duration_since(start)),
+                "tls_ms": millis(connected.elapsed()),
+            }));
+        }
         Ok(Upstream {
             reader: BufReader::new(tls),
             uses: 0,
@@ -1115,19 +1155,13 @@ impl Resolver {
             self.require_residential(vm)?;
         }
         // Each query gets its own I/O budget, also on a connection kept from earlier.
-        upstream.reader.get_mut().get_mut().deadline = Instant::now() + budget;
-        let response = post_query(&mut upstream.reader, self.tls_name(route), wire)?;
+        let response = upstream.post(self.tls_name(route), wire, budget)?;
         if let Some(vm) = &self.vm
             && matches!(route, Route::Chain)
         {
             self.require_residential(vm)?;
         }
-        upstream.uses += 1;
-        // Reuse only an exactly framed HTTP/1.1 exchange with nothing left over.
-        if response.keep_alive
-            && upstream.reader.buffer().is_empty()
-            && upstream.uses < MAX_UPSTREAM_USES
-        {
+        if upstream.reusable(&response) {
             self.pool(route).put(upstream, Instant::now());
         }
         Ok(response.body)

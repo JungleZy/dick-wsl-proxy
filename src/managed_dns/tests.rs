@@ -1199,7 +1199,7 @@ fn fake_ip_policy(fake_ip: bool) -> Arc<crate::policy::Policy> {
     policy_via("127.0.0.1:19", fake_ip)
 }
 
-fn policy_via(first_hop: &str, fake_ip: bool) -> Arc<crate::policy::Policy> {
+pub(super) fn policy_via(first_hop: &str, fake_ip: bool) -> Arc<crate::policy::Policy> {
     let config: crate::policy::Config = serde_json::from_value(serde_json::json!({
         "first_hop": first_hop,
         "credential": "fixture",

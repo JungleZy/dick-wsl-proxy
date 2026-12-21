@@ -132,6 +132,16 @@ impl Drop for Slot<'_> {
 }
 
 impl Slots {
+    /// Background maintenance never queues behind foreground work.
+    pub(super) fn take_if_idle(&self) -> Option<Slot<'_>> {
+        let mut busy = lock(&self.busy);
+        if *busy != 0 {
+            return None;
+        }
+        *busy = 1;
+        Some(Slot(self))
+    }
+
     /// Waits for one of `MAX_ACTIVE` slots, or `SLOT_WAIT` at most.
     pub(super) fn acquire(&self) -> Option<Slot<'_>> {
         self.acquire_within(SLOT_WAIT)
