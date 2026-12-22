@@ -328,7 +328,7 @@ pub(super) fn probe(
     if job.repair {
         // Reinstall the same atomic DNAT/drop table only after proving the
         // current one is intact. Never remove a guard to diagnose a fault.
-        link.expect(json!(["activate", cookie]))?;
+        link.apply("activate", cookie, runtime)?;
         pulse()?;
         refresh_udp(runtime, &mut pulse)?;
     }

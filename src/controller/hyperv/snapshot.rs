@@ -529,6 +529,10 @@ pub(super) fn expand_root(t: &Target, p: &Profile, size: u16) -> Result<(), Stri
     run_guest(t, p, &format!("grow {size}"), &[], "expanded")
 }
 
+pub(super) fn upgrade_guest(t: &Target, p: &Profile) -> Result<(), String> {
+    run_guest(t, p, "upgrade", &[], "upgraded")
+}
+
 fn run_guest(
     t: &Target,
     p: &Profile,
@@ -542,8 +546,9 @@ fn run_guest(
     // No password or key is passed in process arguments. Keep stdin open
     // until sshd returns the completion token over the pinned private relay.
     let cmd = format!(
-        r#"sudo -k -S -p "" -- /bin/sh -ec 'umask 077; f=$(mktemp /opt/hv0/.maintenance-XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; dd iflag=fullblock bs={} count=1 status=none of="$f"; chmod 700 "$f"; "$f" {operation}'"#,
-        agent.len()
+        r#"sudo -k -S -p "" -- /bin/sh -ec 'umask 077; f=$(mktemp /opt/hv0/.maintenance-XXXXXXXX); trap "rm -f -- \"$f\"" EXIT; dd iflag=fullblock bs={} count=1 status=none of="$f"; echo "{}  $f" | /usr/bin/sha256sum -c --status -; chmod 700 "$f"; "$f" {operation}'"#,
+        agent.len(),
+        hex::encode(Sha256::digest(agent))
     );
     let mut child = login::silent(ssh)
         .arg("-F")

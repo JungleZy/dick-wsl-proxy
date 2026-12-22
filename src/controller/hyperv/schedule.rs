@@ -41,7 +41,7 @@ fn code(why: &str) -> &str {
 
 fn journal_run<'a>(action: &Action, expected: Option<&'a str>, new: &'a str) -> &'a str {
     match action {
-        Action::Start | Action::Local | Action::Verify => new,
+        Action::Start | Action::Local | Action::Verify | Action::UpgradeGuest => new,
         _ => expected.filter(|s| desktop::run_id(s)).unwrap_or_default(),
     }
 }
@@ -51,6 +51,7 @@ impl Audit {
         let (category, title) = match args.action {
             Action::Start => ("会话", "接管会话"),
             Action::Local => ("会话", "本地会话"),
+            Action::UpgradeGuest => ("管理", "断网更新客机服务"),
             Action::Stop => ("会话", "停止并关机"),
             Action::Recover => ("会话", "恢复隔离"),
             Action::Diagnose => ("网络", "网络诊断"),

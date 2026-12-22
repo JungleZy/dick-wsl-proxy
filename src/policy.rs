@@ -4,9 +4,9 @@ use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket,
 };
 use std::path::Path;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -209,6 +209,8 @@ pub struct Policy {
     /// Builds the TCP chains and keeps a few authenticated tunnels ready.
     dialer: Arc<Dialer>,
     vm_udp: Option<udp_probe::Recovery>,
+    // A paired Docker guest can only narrow an already loaded policy.
+    vm_residential_exit: OnceLock<Ipv4Addr>,
 }
 
 impl Drop for Policy {
@@ -636,6 +638,7 @@ impl Policy {
             fake_ip: config.fake_ip,
             dialer,
             vm_udp: None,
+            vm_residential_exit: OnceLock::new(),
         })
     }
 
@@ -875,7 +878,24 @@ impl Policy {
         })
     }
 
+    pub(crate) fn restrict_vm_to_residential(&self, ip: Ipv4Addr) -> Result<(), String> {
+        self.vm_residential_exit
+            .set(ip)
+            .map_err(|_| "vm_exit_already_set".into())
+    }
+
+    pub(crate) fn vm_residential_exit(&self) -> Option<Ipv4Addr> {
+        self.vm_residential_exit.get().copied()
+    }
+
+    pub(crate) fn residential_only(&self) -> bool {
+        self.vm_residential_exit().is_some()
+    }
+
     pub fn allows_ip(&self, ip: Ipv4Addr) -> bool {
+        if self.residential_only() {
+            return false;
+        }
         let address = u32::from(ip);
         self.direct_ips.iter().any(|network| {
             matches!(network.address, IpAddr::V4(network_ip)
@@ -884,6 +904,9 @@ impl Policy {
     }
 
     pub fn allows_ipv6(&self, ip: Ipv6Addr) -> bool {
+        if self.residential_only() {
+            return false;
+        }
         let address = u128::from(ip);
         self.direct_ips.iter().any(|network| {
             matches!(network.address, IpAddr::V6(network_ip)
@@ -892,6 +915,9 @@ impl Policy {
     }
 
     pub fn allows_domain(&self, name: &str) -> bool {
+        if self.residential_only() {
+            return false;
+        }
         let Some(name) = dns_name(name) else {
             return false;
         };
@@ -907,7 +933,8 @@ impl Policy {
     }
 
     pub(crate) fn has_domain_allowlist(&self) -> bool {
-        !self.direct_domains.is_empty() || !self.direct_suffixes.is_empty()
+        !self.residential_only()
+            && (!self.direct_domains.is_empty() || !self.direct_suffixes.is_empty())
     }
 
     /// Ingress must reject these before either a direct or a chained client connection.
@@ -940,6 +967,9 @@ impl Policy {
     /// Direct DoH settings for whitelisted names. The DNS resolver falls back
     /// to the residential chain when this optional path is unavailable.
     pub fn direct_dns(&self) -> Option<(SocketAddrV4, &str)> {
+        if self.residential_only() {
+            return None;
+        }
         self.direct_dns
             .as_ref()
             .map(|(upstream, name)| (*upstream, name.as_str()))
@@ -1527,6 +1557,29 @@ mod tests {
             credential::fixture(residential),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn docker_restriction_removes_all_direct_exceptions_for_just_one_runtime() {
+        let make = || {
+            policy(
+                "127.0.0.1:7892".parse().unwrap(),
+                "127.0.0.1:9000".parse().unwrap(),
+            )
+        };
+        let vm = make();
+        let other = make();
+        let exit = Ipv4Addr::new(192, 0, 2, 33);
+        vm.restrict_vm_to_residential(exit).unwrap();
+        assert!(vm.restrict_vm_to_residential(Ipv4Addr::LOCALHOST).is_err());
+        assert_eq!(vm.vm_residential_exit(), Some(exit));
+        for (p, allowed) in [(&vm, false), (&other, true)] {
+            assert_eq!(p.allows_ip("198.51.100.1".parse().unwrap()), allowed);
+            assert_eq!(p.allows_domain("exact.example"), allowed);
+            assert_eq!(p.allows_domain("sub.suffix.example"), allowed);
+            assert_eq!(p.has_domain_allowlist(), allowed);
+            assert_eq!(p.direct_dns().is_some(), allowed);
+        }
     }
 
     #[test]

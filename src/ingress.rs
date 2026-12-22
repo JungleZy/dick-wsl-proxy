@@ -380,10 +380,14 @@ impl Ingress {
         let stats = &self.shared.vm;
         let denied = count(&stats.denied_direct);
         let direct_udp = lock(&self.shared.counters).direct_udp;
+        let strict = runtime.policy.residential_only();
+        let allowlist_tcp = count(&stats.allowlist_tcp);
         serde_json::json!({
             "enforced": runtime.policy.residential_open() && dns["denied_direct"] == 0
-                && denied == 0 && direct_udp == 0,
-            "dns":dns, "allowlist_tcp": count(&stats.allowlist_tcp),
+                && denied == 0 && direct_udp == 0
+                && (!strict || (allowlist_tcp == 0 && dns["allowlist"] == 0)),
+            "residential_only":strict,
+            "dns":dns, "allowlist_tcp": allowlist_tcp,
             "allowlist_tcp_ok": count(&stats.allowlist_tcp_ok),
             "denied_direct":denied, "direct_udp":direct_udp,
             "chain_tcp_failed":count(&stats.chain_tcp_failed),
@@ -1017,6 +1021,13 @@ fn route_details(
     if plan.isolated_vm && protocol == "udp" && !runtime.policy.residential_open() {
         return Err("vm_udp_residential_closed".into());
     }
+    if plan.isolated_vm
+        && protocol == "udp"
+        && runtime.policy.residential_only()
+        && let Some(reason) = runtime.udp_chain_refusal()
+    {
+        return Err(reason.into());
+    }
     if original == plan.ingress || runtime.policy.is_reserved_endpoint(original) {
         return Err("reserved business endpoint rejected".into());
     }
@@ -1046,7 +1057,9 @@ fn route_details(
     {
         return Err("reserved resolved business endpoint rejected".into());
     }
-    let allowlisted = if alias.is_some() {
+    let allowlisted = if runtime.policy.residential_only() {
+        None
+    } else if alias.is_some() {
         Some("domain_alias")
     } else if runtime.policy.allows_ip(*actual.ip()) {
         Some("ip_or_cidr")
@@ -1081,7 +1094,8 @@ fn vm_direct_allowed(
     target: SocketAddrV4,
 ) -> bool {
     let Some(runtime) = runtime else { return false };
-    if target.port() != original.port()
+    if runtime.policy.residential_only()
+        || target.port() != original.port()
         || target.port() == 53
         || runtime.policy.is_reserved_endpoint(target)
         || runtime.dns.is_fake(*original.ip())

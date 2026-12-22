@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+pub(crate) mod stun;
 
 // The leading code lets the desktop translate this when it surfaces as last_error.
 const UDP_CHAIN_UNSUPPORTED: &str = "udp_chain_unavailable: chained UDP failed its readiness probe; application UDP, whitelisted or not, is refused until the next start or switch";
@@ -245,12 +246,17 @@ impl Runtime {
 
     pub(crate) fn startup_udp(&self, mode: UdpReadiness<'_>) -> bool {
         match mode {
-            UdpReadiness::Once => self.check_udp_capability().is_ok(),
+            UdpReadiness::Once => {
+                !self.policy.residential_only() && self.check_udp_capability().is_ok()
+            }
             UdpReadiness::ProvisionedVm(attempts) => {
                 // Keep the gate closed until a complete association succeeds.
                 // No application flow can trigger or wait for these retries.
                 self.record_udp_capability(false);
-                let supported = self.policy.probe_vm_udp(UDP_CHECK, attempts);
+                let supported = self.policy.probe_vm_udp(UDP_CHECK, attempts)
+                    && stun::verified(self.policy.vm_residential_exit(), || {
+                        stun::mapped_address(self)
+                    });
                 self.record_udp_capability(supported);
                 supported
             }

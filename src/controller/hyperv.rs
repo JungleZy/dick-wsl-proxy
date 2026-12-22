@@ -6,6 +6,9 @@ mod create;
 mod delete;
 #[cfg(windows)]
 mod file_stream;
+#[cfg(test)]
+#[path = "../../hyperv-guest/src/firewall.rs"]
+mod guest_firewall;
 mod login;
 #[cfg(windows)]
 mod maintenance;
@@ -193,6 +196,9 @@ enum Action {
     Start,
     /// Run a login-only session without ever connecting a network adapter.
     Local,
+    /// Replace the paired guest service on a disconnected maintenance boot.
+    #[cfg(windows)]
+    UpgradeGuest,
     /// Exercise the production path, inject VM-only faults, then shut down.
     Verify,
     Status,
@@ -710,6 +716,35 @@ fn command(args: Args, run: String) -> Result<(), String> {
         .profile()?
         .filter(|_| reg.database)
         .ok_or("vm_settings_required")?;
+    #[cfg(windows)]
+    if matches!(args.action, Action::UpgradeGuest) {
+        if args.expected_vm.is_none()
+            || prior.is_none()
+            || args.expected_run.is_none()
+            || profile.host_key.is_none()
+        {
+            return Err("vm_identity_changed".into());
+        }
+        let machine = reg.machine.as_ref().ok_or("vm_identity_changed")?;
+        desktop::resources::preflight(&root, machine.spec.memory_gb)?;
+        record("starting")?;
+        // The supervisor enforces a detached NIC throughout. An old agent's
+        // isolated command cannot enumerate interfaces once Docker starts.
+        // The uploaded maintenance binary checks the NIC and both routes
+        // itself before replacing anything. Never publish a login session.
+        let link = Link::open(&root, &reg, &run, None, true).inspect_err(|why| {
+            if why == "uac_cancelled" {
+                let _ = record("idle");
+            }
+        })?;
+        let result = login::prepare(&target, &mut profile, &link, &run)
+            .and_then(|()| snapshot::upgrade_guest(&target, &profile));
+        link.close()?;
+        record("idle")?;
+        result?;
+        event("guest_upgraded", json!({"run":run,"vm_disconnected":true}));
+        return Ok(());
+    }
     let settings: desktop_store::ResidentialSettings =
         serde_json::from_value(profile.residential.clone()).map_err(|_| "vm_database_error")?;
     if settings.protocol != reg.protocol || settings.is_blank() == reg.proxy_ready {
@@ -824,6 +859,20 @@ fn command(args: Args, run: String) -> Result<(), String> {
         }
     };
     let result = (|| {
+        // The same resolver and ingress serve the VM, dockerd and its
+        // containers. Disable *all* direct exceptions before binding them.
+        if link.system()["docker"] == true {
+            runtime.policy.restrict_vm_to_residential(ip)?;
+            event("docker", json!({"residential_only":true}));
+            #[cfg(windows)]
+            schedule::notice(
+                &target,
+                &run,
+                "网络",
+                "信息",
+                "已识别 Docker，本次虚拟机接管仅使用住宅代理，停用直连白名单",
+            );
+        }
         // Verify the guest's zoneinfo target while the startup guard is still
         // closed. Never use the host clock, the proxy server's address or a
         // previous session's saved timezone as a substitute.
@@ -852,7 +901,7 @@ fn command(args: Args, run: String) -> Result<(), String> {
             Arc::clone(&runtime),
             Arc::new(move |batch| channel.lookup(lookup_mark.load(Ordering::Acquire), batch)),
         )?;
-        link.expect(json!(["prepare", cookie]))?;
+        link.apply("prepare", cookie, &runtime)?;
         event(
             "probing",
             json!({"rules_installed":true,"timezone_verified":true}),
@@ -908,8 +957,9 @@ fn command(args: Args, run: String) -> Result<(), String> {
         if !attempts.is_empty() {
             // A GUI launch drains stdout. Retain the bounded, redacted report
             // even if a subsequent HTTPS check fails or the VM shuts down.
-            let report =
-                json!({"run":run,"path":runtime.policy.residential_path(),"attempts":attempts});
+            let report = json!({"run":run,"path":runtime.policy.residential_path(),"attempts":attempts,
+                "residential_only":runtime.policy.residential_only(),
+                "udp_supported":ready.as_ref().ok().map(|r| r.udp_supported)});
             if save(&root, &format!("{run}.udp.json"), &report).is_err() {
                 event("udp_report_unavailable", json!({"run":run}));
             }
@@ -1188,7 +1238,7 @@ fn hold_for_checks(
     let old = mark.load(Ordering::Acquire);
     let next = (old.wrapping_add(2)) | 1;
     mark.store(next, Ordering::Release);
-    link.expect(json!(["prepare", next]))?;
+    link.apply("prepare", next, runtime)?;
     link.expect(json!(["healthy", next]))?;
     event(
         "business_paused",
@@ -1209,7 +1259,7 @@ fn allow_after_checks(
     }
     let cookie = mark.load(Ordering::Acquire);
     link.expect(json!(["healthy", cookie]))?;
-    link.expect(json!(["activate", cookie]))?;
+    link.apply("activate", cookie, runtime)?;
     runtime.dns.vm_rechecking(false);
     Ok(())
 }

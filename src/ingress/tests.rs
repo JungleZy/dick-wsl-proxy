@@ -1277,6 +1277,43 @@ fn vm_direct_gate_rejects_changed_endpoints_and_udp_after_close() {
 }
 
 #[test]
+fn docker_vm_never_dials_a_direct_ip_or_a_preexisting_alias() {
+    let runtime = crate::managed::Runtime::for_test_with_direct_ips(false, &["203.0.113.0/24"]);
+    let mut plan = metadata_plan();
+    plan.isolated_vm = true;
+    plan.system_dns = Some("192.0.2.53".parse().unwrap());
+    let target: SocketAddrV4 = "203.0.113.5:443".parse().unwrap();
+    let alias = runtime
+        .dns
+        .assign_alias("allowed.example", *target.ip())
+        .unwrap();
+    runtime
+        .policy
+        .restrict_vm_to_residential(Ipv4Addr::new(192, 0, 2, 11))
+        .unwrap();
+    for original in [target, SocketAddrV4::new(alias, 443)] {
+        assert!(!vm_direct_allowed(Some(&runtime), original, target));
+        assert_eq!(
+            route(&plan, Some(&runtime), "tcp", original),
+            Ok(Route::Chain(target))
+        );
+    }
+    assert_eq!(
+        route(
+            &plan,
+            Some(&runtime),
+            "udp",
+            "192.0.2.53:53".parse().unwrap()
+        ),
+        Ok(Route::Dns)
+    );
+    runtime.policy.stop_dialing();
+    assert!(!vm_direct_allowed(Some(&runtime), target, target));
+    assert!(route(&plan, Some(&runtime), "udp", target).is_err());
+    assert!(route(&plan, Some(&runtime), "tcp", "8.8.8.8:53".parse().unwrap()).is_err());
+}
+
+#[test]
 fn allowlisted_tcp_is_direct_but_udp_stays_on_the_residential_chain() {
     let plan = Plan {
         target: "test-distro".into(),

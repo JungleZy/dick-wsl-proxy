@@ -1,5 +1,7 @@
 //! The only Linux executable shipped with a new Hyper-V environment.
 mod conntrack;
+mod firewall;
+use firewall::{DNS, Network};
 #[path = "../../src/controller/hyperv/file_stream.rs"]
 mod file_stream;
 mod install;
@@ -29,7 +31,6 @@ fn check(ok: bool) -> Result<()> {
         Err("guest invariant".into())
     }
 }
-const DNS: &str = "192.0.2.53";
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn timeout_command() -> Command {
@@ -70,22 +71,44 @@ fn command(args: &[&str]) -> Result<String> {
     run(args, None)
 }
 fn interface() -> Result<String> {
-    let mut names = vec![];
+    let mut devices = vec![];
     for e in fs::read_dir("/sys/class/net")? {
-        let name = e?.file_name().into_string().map_err(|_| "interface")?;
-        if name != "lo" {
-            names.push(name)
+        let entry = e?;
+        let device = entry.path().join("device");
+        // Virtual bridges, loopback and veth endpoints have no bus device.
+        // A second hardware NIC or an unbound driver still fails closed.
+        if device.try_exists()? {
+            let driver = fs::read_link(device.join("driver"))?;
+            check(!entry.path().join("master").try_exists()?)?;
+            devices.push((
+                entry.file_name().into_string().map_err(|_| "interface")?,
+                driver
+                    .file_name()
+                    .ok_or("driver")?
+                    .to_str()
+                    .ok_or("driver")?
+                    .to_owned(),
+            ));
         }
     }
-    check(names.len() == 1 && names[0].starts_with('e'))?;
-    Ok(names.remove(0))
+    Ok(
+        firewall::uplink(devices.iter().map(|(n, d)| (n.as_str(), d.as_str())))
+            .ok_or("uplink")?
+            .to_owned(),
+    )
 }
 
-struct Network {
-    slot: u8,
-    host: Ipv4Addr,
-    guest: Ipv4Addr,
-    port: u16,
+fn docker_installed() -> bool {
+    [
+        "/usr/bin/dockerd",
+        "/usr/sbin/dockerd",
+        "/usr/local/bin/dockerd",
+        "/var/lib/docker",
+        "/snap/bin/docker",
+        "/sys/class/net/docker0",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists())
 }
 impl Network {
     fn load(slot: u8) -> Result<Self> {
@@ -196,6 +219,7 @@ fn timezone(zone: &str) -> Result<()> {
 
 struct Session<'a> {
     net: &'a Network,
+    docker: bool,
     mark: Option<u32>,
     signature: Option<[u8; 32]>,
     active: bool,
@@ -217,37 +241,9 @@ impl Session<'_> {
     fn apply(&mut self, mark: u32, activate: bool) -> Result<()> {
         check(mark != 0 && self.net.safe()? && (!activate || self.intact(mark)))?;
         let dns_uid = command(&["id", "-u", "systemd-resolve"])?.parse::<u32>()?;
-        let uid = if activate {
-            String::new()
-        } else {
-            format!("meta skuid {{ 61077, {dns_uid} }} ")
-        };
-        let (host, guest, port, base) = (
-            self.net.host,
-            self.net.guest,
-            self.net.port,
-            self.net.slot * 4,
-        );
-        let policy=format!("delete table inet hv0_lab
-table inet hv0_lab {{
- chain vm_redirect {{
-  type nat hook output priority dstnat; policy accept;
-  oifname \"lo\" return
-  ip daddr {{ 0.0.0.0/8, 10.203.254.{base}/30, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} return
-  ip daddr != {DNS} tcp dport 53 return
-  ip daddr != {DNS} udp dport 53 return
-  ip saddr {guest} {uid}meta l4proto tcp counter ct mark set {mark} dnat ip to {host}:{port}
-  ip saddr {guest} {uid}meta l4proto udp counter ct mark set {mark} dnat ip to {host}:{port}
- }}
- chain vm_guard {{
-  type filter hook output priority filter; policy drop;
-  oifname \"lo\" accept
-  ip daddr {host} tcp dport {port} ct mark {mark} counter accept
-  ip daddr {host} udp dport {port} ct mark {mark} counter accept
-  counter drop
- }}
- chain forward_guard {{ type filter hook forward priority filter; policy drop; }}
-}}\n");
+        let policy = self
+            .net
+            .rules(&interface()?, mark, dns_uid, activate, self.docker);
         run(&["nft", "-f", "-"], Some(&policy))?;
         self.mark = Some(mark);
         self.active = activate;
@@ -268,7 +264,7 @@ table inet hv0_lab {{
                 let zone = fs::canonicalize("/etc/localtime").ok();
                 self.paired = true;
                 return Ok(
-                    json!({"version":3,"native":true,"boot":fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
+                    json!({"version":3,"native":true,"docker":self.docker,"boot":fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
                     "down":down,"protected":table()?.contains("policy drop"),"architecture":std::env::consts::ARCH,
                     "kernel":fs::read_to_string("/proc/sys/kernel/osrelease")?.trim(),
                     "distribution":release.lines().find_map(|s|s.strip_prefix("PRETTY_NAME=")).map(|s|s.trim_matches('"')),
@@ -294,11 +290,14 @@ table inet hv0_lab {{
             "login" if self.mark.is_none() => {
                 return Ok(json!(login::configure(arg(1)?, arg(2)?, arg(3)?)?));
             }
-            "prepare" | "activate" => self.apply(mark()?, op == "activate")?,
+            "prepare" | "activate" => {
+                check(!self.docker || q[2] == "residential_only")?;
+                self.apply(mark()?, op == "activate")?
+            }
             "healthy" => return Ok(json!(self.intact(mark()?) && self.net.safe()?)),
             "origins" => {
                 check(self.intact(mark()?))?;
-                return conntrack::lookup(self.net, mark()?, &q[2]);
+                return conntrack::lookup(self.net, mark()?, &q[2], self.active && self.docker);
             }
             "guard" => {
                 isolate()?;
@@ -391,6 +390,7 @@ fn serve(net: &Network, key: [u8; 32]) -> Result<()> {
     let mut ch = channel(net, key)?;
     let mut session = Session {
         net,
+        docker: docker_installed(),
         mark: None,
         signature: None,
         active: false,
@@ -410,6 +410,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [op, slot] if op == "install" => install::install(slot.parse()?),
+        [op] if op == "upgrade" => install::upgrade(),
         [op] if op == "files" => file_stream::guest().map_err(Into::into),
         [op, slot] if op == "rebind" => install::rebind(slot.parse()?),
         [op, size] if op == "grow" => install::grow(size.parse()?),

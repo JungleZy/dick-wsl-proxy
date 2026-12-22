@@ -37,6 +37,56 @@ RuntimeDirectory=sshd
 RuntimeDirectoryPreserve=yes
 ";
 
+/// Update the executable on a disconnected maintenance boot. The old
+/// process keeps its open executable and guard until normal shutdown.
+pub fn upgrade() -> Result<()> {
+    use std::io::Write;
+    let dir = Path::new("/opt/hv0");
+    let net = crate::Network::load(fs::read_to_string(dir.join("slot"))?.trim().parse()?)?;
+    let dev = crate::interface()?;
+    check(
+        fs::read_to_string(format!("/sys/class/net/{dev}/operstate"))?.trim() != "up"
+            && command(&["ip", "-4", "route", "show", "default"])?.is_empty()
+            && command(&["ip", "-6", "route", "show", "default"])?.is_empty()
+            && crate::table()?.contains("policy drop"),
+    )?;
+    let dns_uid = command(&["id", "-u", "systemd-resolve"])?.parse()?;
+    for active in [false, true] {
+        run(
+            &["nft", "-c", "-f", "-"],
+            Some(&net.rules(&dev, 1, dns_uid, active, crate::docker_installed())),
+        )?;
+    }
+    let path = dir.join("agent");
+    let agent = fs::read("/proc/self/exe")?;
+    check(fs::symlink_metadata(&path)?.is_file())?;
+    if fs::read(&path)? != agent {
+        let next = dir.join(format!(".agent-{}", std::process::id()));
+        let mut file = fs::File::create_new(&next)?;
+        let result = (|| -> Result<()> {
+            file.write_all(&agent)?;
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+            file.sync_all()?;
+            check(fs::read(&next)? == agent)?;
+            let previous = dir.join("agent.previous");
+            if previous.try_exists()? {
+                check(fs::symlink_metadata(&previous)?.is_file())?;
+                fs::remove_file(&previous)?;
+            }
+            fs::hard_link(&path, previous)?;
+            fs::rename(&next, &path)?;
+            fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(next);
+        }
+        result?;
+    }
+    println!("upgraded");
+    Ok(())
+}
+
 /// This entry point is only used on a new disconnected copy. Never replace
 /// the account, home directory or user-managed application files.
 pub fn rebind(slot: u8) -> Result<()> {

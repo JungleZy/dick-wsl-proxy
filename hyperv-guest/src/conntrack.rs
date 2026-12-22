@@ -67,7 +67,7 @@ fn encode((proto, from, to): Tuple) -> Vec<u8> {
     t
 }
 
-fn origin(body: &[u8], reply: Tuple, mark: u32) -> Result<Value> {
+fn origin(body: &[u8], reply: Tuple, mark: u32, bridges: bool) -> Result<Value> {
     check(body.starts_with(&[2, 0, 0, 0]))?;
     let data = &body[4..];
     let orig = need(data, 1)?;
@@ -75,7 +75,6 @@ fn origin(body: &[u8], reply: Tuple, mark: u32) -> Result<Value> {
     let (proto, src, dst) = parse(orig)?;
     if parse(rev)? != reply
         || proto != reply.0
-        || src.ip() != reply.2.ip()
         || src.port() == 0
         || dst.port() == 0
         || dst == reply.1
@@ -83,7 +82,7 @@ fn origin(body: &[u8], reply: Tuple, mark: u32) -> Result<Value> {
         || !zone(orig, 3)?
         || !zone(rev, 3)?
         || get(data, 8)?.map(be).transpose()? != Some(mark)
-        || be(need(data, 3)?)? & 0x128 != 0x128
+        || !crate::firewall::accepts_source(*reply.2.ip(), *src.ip(), be(need(data, 3)?)?, bridges)
         || need(data, 12)?.len() != 4
     {
         return Ok(Value::Null);
@@ -91,7 +90,7 @@ fn origin(body: &[u8], reply: Tuple, mark: u32) -> Result<Value> {
     Ok(json!(dst))
 }
 
-pub fn lookup(net: &Network, mark: u32, queries: &Value) -> Result<Value> {
+pub fn lookup(net: &Network, mark: u32, queries: &Value, bridges: bool) -> Result<Value> {
     let requests = queries.as_array().ok_or("queries")?;
     check((1..=16).contains(&requests.len()))?;
     // SAFETY: the descriptor is owned here. All kernel address and message
@@ -193,7 +192,7 @@ pub fn lookup(net: &Network, mark: u32, queries: &Value) -> Result<Value> {
                     }
                     0x100 => {
                         check(result.is_none())?;
-                        result = Some(origin(&msg[16..len], reply, mark)?);
+                        result = Some(origin(&msg[16..len], reply, mark, bridges)?);
                     }
                     _ => return Err("invalid conntrack response".into()),
                 }

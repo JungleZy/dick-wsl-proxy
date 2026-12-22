@@ -21,6 +21,9 @@ pub(super) struct Link(Mutex<Transport>, pub(super) super::Network, Value);
 
 fn system_info(hello: &Value) -> Value {
     let mut system = json!({});
+    if hello["docker"] == true {
+        system["docker"] = json!(true);
+    }
     for key in ["kernel", "architecture", "distribution", "local_zone"] {
         if let Some(text) = hello[key]
             .as_str()
@@ -335,6 +338,19 @@ impl Link {
             return Err("vm_guard_unconfirmed".into());
         }
         Ok(())
+    }
+
+    pub(super) fn apply(
+        &self,
+        operation: &str,
+        cookie: u32,
+        runtime: &crate::managed::Runtime,
+    ) -> Result<(), String> {
+        if runtime.policy.residential_only() {
+            self.expect(json!([operation, cookie, "residential_only"]))
+        } else {
+            self.expect(json!([operation, cookie]))
+        }
     }
 
     pub(super) fn close(&self) -> Result<(), String> {
