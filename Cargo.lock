@@ -8486,7 +8486,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wsl-proxy-desktop"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "embed-resource",
  "gpui-kit",
@@ -8499,7 +8499,7 @@ dependencies = [
 
 [[package]]
 name = "wsl-proxyctl"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "clap",
  "getrandom 0.4.3",
