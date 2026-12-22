@@ -295,6 +295,61 @@ fn marker(root: &Path, run: &str) -> PathBuf {
     root.join(format!("{run}.stop"))
 }
 
+fn channel_lost(why: &str) -> bool {
+    matches!(why, "vm_channel_lost" | "vm_channel_closed")
+}
+
+fn record_phase(target: &Target, run: &str, phase: &str) -> Result<(), String> {
+    save(
+        &target.root,
+        STATE,
+        json!({"vm_id":target.vm_id,"run":run,"phase":phase}),
+    )
+}
+
+fn finish_session(
+    target: &Target,
+    run: &str,
+    ready: bool,
+    mut result: Result<(), String>,
+    close: impl FnOnce(bool) -> Result<bool, String>,
+) -> Result<(), String> {
+    // Never turn a failed startup, guard check, or verification into success.
+    let lost = ready && result.as_ref().is_err_and(|why| channel_lost(why));
+    let stopping = lost.then(|| record_phase(target, run, "stopping"));
+    let independent = close(lost).inspect_err(|_| {
+        if let Err(reason) = &result {
+            event("failed_before_cleanup", json!({"reason":reason}));
+        }
+    })?;
+    if lost && independent {
+        // The scheduler uses the same run-specific marker for a desktop
+        // stop. Publish it before idle so retries cannot restart this VM.
+        let stop = marker(&target.root, run);
+        match File::create_new(&stop) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && stop.is_file() => {}
+            Err(_) => return Err("vm_stop_signal_failed".into()),
+        }
+        result = Ok(());
+        #[cfg(windows)]
+        schedule::notice(
+            target,
+            run,
+            "会话",
+            "信息",
+            "已确认虚拟机关机，网络和管理通道已清理",
+        );
+    }
+    record_phase(target, run, "idle")?;
+    stopping.transpose()?;
+    event(
+        "offline",
+        json!({"run":run,"vm_disconnected":true,"success":result.is_ok()}),
+    );
+    result
+}
+
 pub(crate) fn execute(args: Args) -> Result<u8, String> {
     #[cfg(windows)]
     if let Action::Manager { ref resume } = args.action {
@@ -688,13 +743,7 @@ fn command(args: Args, run: String) -> Result<(), String> {
         );
         return Ok(());
     }
-    let record = |phase: &str| {
-        save(
-            &root,
-            STATE,
-            json!({"vm_id":reg.vm_id,"run":run,"phase":phase}),
-        )
-    };
+    let record = |phase: &str| record_phase(&target, &run, phase);
     if matches!(args.action, Action::Recover) {
         if !idle {
             if previous["vm_id"] != reg.vm_id {
@@ -777,11 +826,11 @@ fn command(args: Args, run: String) -> Result<(), String> {
                 return Err(e);
             }
         };
+        let mut published = false;
         let result = (|| -> Result<(), String> {
             link.expect(json!(["isolated"]))?;
             login::prepare(&target, &mut profile, &link, &run)?;
             let mut monitor = metrics::Monitor::default();
-            let mut initial = true;
             while !marker(&root, &run).exists() {
                 link.expect(json!(["isolated"]))?;
                 save(
@@ -789,26 +838,22 @@ fn command(args: Args, run: String) -> Result<(), String> {
                     STATE,
                     json!({"vm_id":reg.vm_id,"run":run,"phase":"local","live":{"component":component,"login":true,"isolated":true,"system":link.system(),"resources":monitor.read(&target,&run)}}),
                 )?;
-                if initial {
+                if !published {
                     #[cfg(windows)]
                     schedule::notice(&target, &run, "会话", "信息", "本地启动就绪，网卡已断开");
                     event(
                         "local",
                         json!({"vm_id":reg.vm_id,"run":run,"network":false}),
                     );
-                    initial = false;
+                    published = true;
                 }
                 std::thread::sleep(Duration::from_secs(2));
             }
             record("stopping")
         })();
-        link.close()?;
-        record("idle")?;
-        event(
-            "offline",
-            json!({"run":run,"vm_disconnected":true,"success":result.is_ok()}),
-        );
-        return result;
+        return finish_session(&target, &run, published, result, |lost| {
+            link.close_session(lost)
+        });
     }
     let mut policy = reg.with_proxy(&settings)?;
     let net = reg.network()?;
@@ -858,6 +903,8 @@ fn command(args: Args, run: String) -> Result<(), String> {
             return Err(e);
         }
     };
+    let mut published = false;
+    let mut ingress = None;
     let result = (|| {
         // The same resolver and ingress serve the VM, dockerd and its
         // containers. Disable *all* direct exceptions before binding them.
@@ -878,7 +925,13 @@ fn command(args: Args, run: String) -> Result<(), String> {
         // previous session's saved timezone as a substitute.
         let sync_zone = || {
             link.expect(json!(["timezone", exit.timezone]))
-                .map_err(|_| "vm_timezone_unconfirmed")
+                .map_err(|why| {
+                    if channel_lost(&why) {
+                        why
+                    } else {
+                        "vm_timezone_unconfirmed".into()
+                    }
+                })
         };
         sync_zone()?;
         login::prepare(&target, &mut profile, &link, &run)?;
@@ -896,11 +949,11 @@ fn command(args: Args, run: String) -> Result<(), String> {
         let channel = Arc::clone(&link);
         let mark = Arc::new(AtomicU32::new(cookie));
         let lookup_mark = Arc::clone(&mark);
-        let mut entry = Ingress::bind_vm(
+        let entry = ingress.insert(Ingress::bind_vm(
             &plan,
             Arc::clone(&runtime),
             Arc::new(move |batch| channel.lookup(lookup_mark.load(Ordering::Acquire), batch)),
-        )?;
+        )?);
         link.apply("prepare", cookie, &runtime)?;
         event(
             "probing",
@@ -975,7 +1028,7 @@ fn command(args: Args, run: String) -> Result<(), String> {
         let (peer, _) = check_exit(&link, &runtime, ip)?;
         // Ordinary guest processes stay fenced until both DNS transports
         // and the guest's authenticated public exit have been verified.
-        allow_after_checks(&link, &runtime, &entry, &mark)?;
+        allow_after_checks(&link, &runtime, entry, &mark)?;
         let exit_ms = started.elapsed().as_millis() as u64;
         // Only publish a verified pair after the guest reported the same
         // public exit. This file is advisory and never drives a later boot.
@@ -990,15 +1043,7 @@ fn command(args: Args, run: String) -> Result<(), String> {
         }
         if verify {
             record("verifying")?;
-            verify_faults(
-                &link,
-                &runtime,
-                &mut entry,
-                &mark,
-                peer,
-                ip,
-                ready.udp_supported,
-            )?;
+            verify_faults(&link, &runtime, entry, &mark, peer, ip, ready.udp_supported)?;
         } else {
             let probe = root.join(format!("{run}.probe"));
             let stop = marker(&root, &run);
@@ -1072,6 +1117,7 @@ fn command(args: Args, run: String) -> Result<(), String> {
                 },
             );
             event("active", json!({"run":run,"vm_id":reg.vm_id}));
+            published = true;
             let mut warmup = runtime.dns.vm_warmup();
             while !stop.exists() {
                 pulse(&checks, false)?;
@@ -1109,7 +1155,7 @@ fn command(args: Args, run: String) -> Result<(), String> {
                         checks.record(Instant::now(), Ok(()))?;
                         sync_zone()?;
                     } else {
-                        hold_for_checks(&link, &runtime, &entry, &mark)?;
+                        hold_for_checks(&link, &runtime, entry, &mark)?;
                         checks.record(Instant::now(), Err("vm_guest_exit_unavailable".into()))?;
                     }
                     report["isolation"] = entry.vm_isolation(&runtime);
@@ -1146,13 +1192,13 @@ fn command(args: Args, run: String) -> Result<(), String> {
                         .map(|_| started.elapsed().as_millis() as u64);
                     if !recovering && matches!(&result, Err(e) if e == "vm_guest_exit_unavailable")
                     {
-                        hold_for_checks(&link, &runtime, &entry, &mark)?;
+                        hold_for_checks(&link, &runtime, entry, &mark)?;
                     }
                     checks.record(Instant::now(), result.map(|_| ()))?;
                     if checks.retry == 0 {
                         sync_zone()?;
                         if recovering {
-                            allow_after_checks(&link, &runtime, &entry, &mark)?;
+                            allow_after_checks(&link, &runtime, entry, &mark)?;
                             #[cfg(windows)]
                             schedule::notice(&target, &run, "网络", "信息", "住宅出口重新核验通过");
                             event("exit_recovered", json!({"recoveries":checks.recoveries}));
@@ -1177,24 +1223,21 @@ fn command(args: Args, run: String) -> Result<(), String> {
             }
         }
         record("stopping")?;
-        link.expect(json!(["guard"]))?;
-        entry
-            .stop()
-            .map_err(|_| "vm_ingress_stop_failed".to_owned())
+        link.expect(json!(["guard"]))
     })();
-    let _ = link.call(json!(["guard"]));
-    if let Err(closing) = link.close() {
-        if let Err(reason) = &result {
-            event("failed_before_cleanup", json!({"reason": reason}));
-        }
-        return Err(closing);
+    if result.is_err() {
+        let _ = link.call(json!(["guard"]));
     }
-    record("idle")?;
-    event(
-        "offline",
-        json!({"run":run,"vm_disconnected":true,"success":result.is_ok()}),
-    );
-    result
+    // Do not depend on Drop or conceal an ingress cleanup failure behind
+    // what may otherwise be an orderly power-off.
+    let stopped = ingress
+        .as_mut()
+        .map(Ingress::stop)
+        .transpose()
+        .map_err(|_| "vm_ingress_stop_failed".to_owned());
+    finish_session(&target, &run, published, stopped.and(result), |lost| {
+        link.close_session(lost)
+    })
 }
 
 // A destination rejection alone does not establish a proxy outage. Bring
@@ -1536,6 +1579,80 @@ fn verify_dns_closed(link: &Link, runtime: &Runtime, entry: &Ingress) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    const RUN: &str = "abcdef012345";
+
+    fn target() -> Target {
+        let id = uuid::Uuid::new_v4().to_string();
+        let root = std::env::temp_dir().join(format!("vm-finish-{id}"));
+        fs::create_dir(&root).unwrap();
+        Target { root, vm_id: id }
+    }
+
+    #[test]
+    fn established_sessions_stop_and_cancel_retries_only_after_power_confirmation() {
+        for (phase, why) in [
+            ("active", "vm_channel_closed"),
+            ("local", "vm_channel_lost"),
+        ] {
+            let t = target();
+            record_phase(&t, RUN, phase).unwrap();
+            finish_session(&t, RUN, true, Err(why.into()), |lost| {
+                assert!(lost);
+                assert_eq!(state(&t.root)?["phase"], "stopping");
+                assert!(!marker(&t.root, RUN).exists());
+                Ok(true)
+            })
+            .unwrap();
+            let journal = state(&t.root).unwrap();
+            assert_eq!(journal["phase"], "idle");
+            assert_eq!(journal["run"], RUN);
+            assert!(marker(&t.root, RUN).is_file());
+            assert!(!marker(&t.root, "abcdef012346").exists());
+            fs::remove_dir_all(t.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn successful_cleanup_alone_does_not_hide_a_failure() {
+        for (ready, reason, lost) in [
+            (true, "vm_channel_lost", true),
+            (true, "vm_channel_closed", true),
+            (false, "vm_channel_lost", false),
+            (true, "vm_channel_bind", false),
+            (true, "vm_guard_unconfirmed", false),
+            (true, "vm_ingress_stop_failed", false),
+            (true, "vm_guest_exit_unavailable", false),
+        ] {
+            let t = target();
+            let result = finish_session(&t, RUN, ready, Err(reason.into()), |check| {
+                assert_eq!(check, lost);
+                Ok(false)
+            });
+            assert_eq!(result.unwrap_err(), reason);
+            assert_eq!(state(&t.root).unwrap()["phase"], "idle");
+            assert!(!marker(&t.root, RUN).exists());
+            fs::remove_dir_all(t.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn unconfirmed_cleanup_cannot_publish_idle_or_prevent_recovery() {
+        let t = target();
+        let result = finish_session(&t, RUN, true, Err("vm_channel_closed".into()), |lost| {
+            assert!(lost);
+            Err("vm_shutdown_unconfirmed".into())
+        });
+        assert_eq!(result.unwrap_err(), "vm_shutdown_unconfirmed");
+        assert_eq!(state(&t.root).unwrap()["phase"], "stopping");
+        assert!(!marker(&t.root, RUN).exists());
+        fs::remove_dir_all(t.root).unwrap();
+    }
 }
 
 #[cfg(test)]

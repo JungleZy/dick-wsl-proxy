@@ -360,6 +360,22 @@ impl Link {
             .finish(Some("done"))
     }
 
+    /// Only the elevated supervisor can observe power before requesting
+    /// shutdown. Its ordinary successful cleanup also powers the VM off,
+    /// so a zero exit status and an empty completion file are insufficient.
+    pub(super) fn close_session(&self, channel_lost: bool) -> Result<bool, String> {
+        #[cfg(windows)]
+        if channel_lost {
+            let mut io = self.0.lock().map_err(|_| "vm_channel_lock")?;
+            io.finish(Some(super::supervisor::CHANNEL_LOST))?;
+            return Ok(fs::read(io.path("finished"))
+                .is_ok_and(|flag| flag == super::supervisor::POWERED_OFF.as_bytes()));
+        }
+        #[cfg(not(windows))]
+        let _ = channel_lost;
+        self.close().map(|()| false)
+    }
+
     pub(super) fn lookup(&self, cookie: u32, keys: LookupBatch) -> Result<BatchOrigins, String> {
         if keys.is_empty()
             || keys.len() > crate::query_bridge::MAX_LOOKUPS
