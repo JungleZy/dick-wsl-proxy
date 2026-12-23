@@ -171,13 +171,14 @@ pub(super) fn resize(
     run_id: String,
     before: Spec,
     after: Spec,
+    gpu_p: Option<bool>,
     tx: &std::sync::mpsc::Sender<Event>,
 ) -> Result<Event, &'static str> {
     run(
         Request {
             mode: Job::Resize,
             identity: Some((target, run_id)),
-            input: json!({"before":before,"after":after}),
+            input: json!({"before":before,"after":after,"gpu_p":gpu_p}),
         },
         tx,
     )

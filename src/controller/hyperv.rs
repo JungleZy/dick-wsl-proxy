@@ -6,6 +6,8 @@ mod create;
 mod delete;
 #[cfg(windows)]
 mod file_stream;
+#[cfg(windows)]
+mod gpu;
 #[cfg(test)]
 #[path = "../../hyperv-guest/src/firewall.rs"]
 mod guest_firewall;
@@ -811,6 +813,10 @@ fn command(args: Args, run: String) -> Result<(), String> {
     }
     #[cfg(windows)]
     desktop::resources::preflight(&root, reg.machine.as_ref().map_or(4, |r| r.spec.memory_gb))?;
+    #[cfg(windows)]
+    if !matches!(args.action, Action::Preflight) && target.gpu_p()? {
+        gpu::prepare(&target, &reg, &mut profile, &run)?;
+    }
     if local || settings.is_blank() {
         if !local {
             event("offline_preflight", json!({"local":true,"passed":true}));

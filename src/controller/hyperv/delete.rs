@@ -180,6 +180,7 @@ fn session_file(name: &str) -> bool {
         && matches!(
             suffix,
             "admin.log"
+                | "gpu"
                 | "udp.json"
                 | "probes.json"
                 | "id"
@@ -220,6 +221,10 @@ fn clean_private(entry: &Entry, terminal: &Path) -> io::Result<()> {
         "hardware.pending.json",
         "hardware.applied.json",
         "grow.pending.json",
+        "gpu-p.json",
+        "gpu-ready.json",
+        "gpu-boot.iso",
+        "gpu-restore.json",
         desktop::LAST_ZONE,
         desktop::UBUNTU_SETUP,
     ] {

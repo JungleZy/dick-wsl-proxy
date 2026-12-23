@@ -14,6 +14,8 @@ const SCRIPT: &[u8] = concat!(
     "DISPLAY_SOURCE = r'''",
     include_str!("wpldisplay.c"),
     "'''\n",
+    include_str!("gpu/desktop.py"),
+    "\n",
     include_str!("ubuntu_display.py"),
     "\n",
     include_str!("ubuntu_setup.py"),

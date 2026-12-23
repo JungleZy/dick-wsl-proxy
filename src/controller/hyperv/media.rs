@@ -226,6 +226,13 @@ fn seed(files: &[(&str, &[u8])]) -> Vec<u8> {
     image
 }
 
+#[cfg(windows)]
+pub(super) fn gpu_marker() -> Vec<u8> {
+    let mut image = seed(&[("wpl-gpu", b"1")]);
+    image[16 * SECTOR + 40..16 * SECTOR + 46].copy_from_slice(b"WPLGPU");
+    image
+}
+
 fn answers(slot: u8, key: &[u8; 32]) -> Vec<u8> {
     let host = format!("wpl-{slot:02}");
     let meta = json!({"instance-id":format!("install-{}",uuid::Uuid::new_v4().simple()),"local-hostname":host});

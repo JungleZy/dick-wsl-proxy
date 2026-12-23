@@ -30,7 +30,6 @@ use windows_sys::Win32::{
     System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
 };
 use wmi::IWbemClassWrapper as Object;
-const CA: &str = "272e7447-90a4-4563-a4b9-8e4ab00526ce";
 const SCSI: &str = "Microsoft:Hyper-V:Synthetic SCSI Controller";
 const ENHANCED_TRANSPORT: &str = "EnhancedSessionTransportType";
 const HV_SOCKET: u16 = 1;
@@ -211,8 +210,7 @@ impl Install<'_> {
         settings.put_property("AutomaticShutdownAction", 4u16)?;
         settings.put_property("AutomaticSnapshotsEnabled", false)?;
         settings.put_property("UserSnapshotType", 2u16)?;
-        settings.put_property("SecureBootEnabled", true)?;
-        settings.put_property("SecureBootTemplateId", CA.to_owned())?;
+        settings.put_property("SecureBootEnabled", false)?;
         let vm = self.h.define(&settings, vec![], false)?;
         let id = vm.id()?;
         self.vm = Some(id);
@@ -354,11 +352,7 @@ impl Install<'_> {
             "installer network attached",
         )?;
         self.h.assert_rules(&port, self.net)?;
-        ensure(
-            cfg.value::<bool>("SecureBootEnabled")?
-                && Uuid::parse_str(&cfg.string("SecureBootTemplateId")?)? == Uuid::parse_str(CA)?,
-            "secure boot",
-        )?;
+        ensure(!cfg.value::<bool>("SecureBootEnabled")?, "secure boot")?;
         Ok((vm, cfg))
     }
     fn installation_media(&self, cfg: &Object, before_boot: bool) -> R<(Vec<Object>, Object)> {

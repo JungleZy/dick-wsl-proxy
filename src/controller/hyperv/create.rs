@@ -19,6 +19,8 @@ struct Request {
     // Clients predating this option have not requested system changes.
     #[serde(default)]
     optimize_ubuntu: bool,
+    #[serde(default)]
+    gpu_p: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +36,18 @@ pub(super) struct Pending {
 }
 pub(super) const PENDING: &str = "pending-create.json";
 pub(super) const POLICY: &str = "common-policy.json";
+
+pub(super) fn save_gpu(t: &Target, enabled: bool) -> Result<(), String> {
+    catalog::check_location(&t.root.join(catalog::GPU_SETTINGS))?;
+    save(
+        &t.root,
+        catalog::GPU_SETTINGS,
+        catalog::GpuSettings {
+            vm_id: t.vm_id.clone(),
+            enabled,
+        },
+    )
+}
 
 pub(super) fn installed_policy() -> Result<Option<PathBuf>, String> {
     wsl_proxyctl::deployment::installed_policy(&wsl_proxyctl::paths::data_dir()?)
@@ -159,6 +173,9 @@ pub(super) fn execute(pool: PathBuf) -> Result<(), String> {
             STATE,
             json!({"phase":"idle","vm_id":target.vm_id,"run":run}),
         )?;
+        if req.gpu_p {
+            save_gpu(&target, true)?;
+        }
         if req.optimize_ubuntu {
             save(
                 &root,

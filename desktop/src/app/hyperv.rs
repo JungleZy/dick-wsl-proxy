@@ -257,6 +257,10 @@ fn explanation(error: &str) -> &'static str {
         "vm_duplicate_name" => "已存在同名虚拟机，请更换名称。",
         "vm_name_invalid" => "名称以英文字母开头，限 32 位字母、数字、短横线或下划线。",
         "vm_size_invalid" => "处理器限 1–16 核，启动内存限 4–32 GiB，磁盘限 32–512 GB。",
+        "vm_gpu_settings" => "GPU-P 设置无法读取，请检查虚拟机目录和权限。",
+        "vm_gpu_host" => "没有找到匹配的 Intel GPU-P 显卡、WSL 内核或驱动。可关机后关闭 GPU-P。",
+        "vm_gpu_prepare" => "GPU-P 离线准备失败。原生内核已保留，可在硬件配置中关闭 GPU-P。",
+        "vm_gpu_boot" => "GPU-P 内核或显卡未就绪，未开放网络。关机后关闭 GPU-P 可回退。",
         "vm_dynamic_memory_invalid" => {
             "动态内存上下限须为 1–32 GiB 的整数。最小值要小于最大值，启动内存须在两者之间（含边界）。"
         }

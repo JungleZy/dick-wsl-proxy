@@ -67,6 +67,8 @@ pub(super) struct Editor {
 }
 
 struct MemoryFields {
+    gpu_p: bool,
+    previous_gpu: bool,
     startup: Entity<InputState>,
     enabled: bool,
     minimum: Entity<InputState>,
@@ -83,6 +85,25 @@ impl MemoryFields {
             min_gb: self.minimum.read(cx).value().trim().parse().unwrap_or(0),
             max_gb: self.maximum.read(cx).value().trim().parse().unwrap_or(0),
         })
+    }
+
+    fn gpu_control(&self, disabled: bool, cx: &Context<Desktop>) -> Div {
+        div().flex().flex_col().gap_1()
+            .child(Checkbox::new("vm-gpu-p")
+                .label("启用 GPU-P 图形加速（实验性）")
+                .checked(self.gpu_p)
+                .disabled(disabled)
+                .on_click(cx.listener(|this, checked, _, cx| {
+                    if let Some(editor) = this.vm.editor.as_mut() {
+                        editor.memory.gpu_p = *checked;
+                        cx.notify();
+                    }
+                })))
+            .child(div().text_sm().text_color(rgb(MUTED)).child(if self.gpu_p {
+                "需要受支持的 Intel 核显和本机 WSL 内核。首次启动会断网准备驱动并重启，关闭后使用 Ubuntu 原生内核。"
+            } else {
+                "使用 Ubuntu 原生内核。虚拟机安全启动保持关闭。"
+            }))
     }
 
     fn controls(&self, disabled: bool, cx: &Context<Desktop>) -> Div {
@@ -241,6 +262,12 @@ impl Desktop {
             field
         };
         let spec = self.vm.spec.as_ref().filter(|_| !create);
+        let gpu_p = !create
+            && self
+                .vm
+                .target
+                .as_ref()
+                .is_some_and(|t| t.gpu_p().unwrap_or(false));
         let startup = spec.map_or(4, |s| s.memory_gb);
         let dynamic = spec.and_then(|s| s.dynamic_memory);
         let limits = dynamic.unwrap_or(DynamicMemory {
@@ -276,6 +303,8 @@ impl Desktop {
                 }
             }),
             memory: MemoryFields {
+                gpu_p,
+                previous_gpu: gpu_p,
                 startup: input(&startup.to_string(), "4–32", false),
                 enabled: dynamic.is_some(),
                 minimum: input(&limits.min_gb.to_string(), "1 至启动内存", false),
@@ -415,7 +444,7 @@ impl Desktop {
             }
             self.create_vm(
                 json!({"spec":spec,"account":data,"image":image,"install_parent":install_parent,
-                    "optimize_ubuntu":fields.optimize_ubuntu}),
+                    "gpu_p":f.memory.gpu_p, "optimize_ubuntu":fields.optimize_ubuntu}),
                 cx,
             );
             return;
@@ -518,6 +547,7 @@ impl Desktop {
                             .child(field("动态磁盘（GB）", &n.disk, false, disabled)),
                     )
                     .child(f.memory.controls(disabled, cx))
+                    .child(f.memory.gpu_control(disabled, cx))
                     .child(
                         div()
                             .flex()

@@ -13,6 +13,8 @@ from pathlib import Path
 
 # The controller prepends the helper and its C source for isolated execution
 # from stdin. Local tests import the same helper from this directory.
+if "gpu_chrome" not in globals():
+    from gpu.desktop import gpu_chrome
 if "UbuntuDisplay" not in globals():
     from ubuntu_display import UbuntuDisplay
 
@@ -331,6 +333,7 @@ def main():
         stage("chrome")
         install("libglib2.0-bin", "procps")
         install_chrome()
+        gpu_chrome()
         stage("defaults")
         as_login(user, configure_browser)
         stage("firefox")

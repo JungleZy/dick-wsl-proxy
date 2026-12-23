@@ -9,6 +9,32 @@ use std::{
 };
 
 pub const MAX_SLOT: u8 = 63;
+pub const GPU_SETTINGS: &str = "gpu-p.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuSettings {
+    pub vm_id: String,
+    pub enabled: bool,
+}
+
+impl Target {
+    // Keep old catalogs readable, and never inherit a host device via a disk copy.
+    pub fn gpu_p(&self) -> Result<bool, String> {
+        let file = self.root.join(GPU_SETTINGS);
+        check_location(&file)?;
+        if !file.try_exists().map_err(|_| "vm_gpu_settings")? {
+            return Ok(false);
+        }
+        let data = std::fs::read(&file).map_err(|_| "vm_gpu_settings")?;
+        let settings: GpuSettings = serde_json::from_slice(&data).map_err(|_| "vm_gpu_settings")?;
+        if settings.vm_id != self.vm_id {
+            return Err("vm_identity_changed".into());
+        }
+        Ok(settings.enabled)
+    }
+}
+
 pub const RECORD: &str = "machine.json";
 
 pub fn pool() -> Result<PathBuf, String> {
@@ -351,6 +377,30 @@ fn read_pool(root: &Path, list: &mut Vec<Entry>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_preference_is_opt_in_and_bound_to_the_machine() {
+        let root = std::env::temp_dir().join(format!("hv-gpu-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let target = Target {
+            vm_id: uuid::Uuid::new_v4().to_string(),
+            root: root.clone(),
+        };
+        let path = root.join(GPU_SETTINGS);
+        assert!(!target.gpu_p().unwrap());
+        for enabled in [true, false] {
+            let settings = GpuSettings {
+                vm_id: target.vm_id.clone(),
+                enabled,
+            };
+            std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(target.gpu_p(), Ok(enabled));
+        }
+        std::fs::write(&path, br#"{"vm_id":"other","enabled":true}"#).unwrap();
+        assert!(target.gpu_p().is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn legacy_specs_keep_their_shape_and_dynamic_limits_are_strict() {

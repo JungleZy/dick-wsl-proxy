@@ -32,6 +32,7 @@ struct Changes {
     run: Option<String>,
     account: Option<Value>,
     resize: Option<(Spec, Spec)>,
+    gpu_p: Option<bool>,
 }
 
 impl Editor {
@@ -104,6 +105,7 @@ impl Existing {
                         .child(field("磁盘上限（32–512 GB）", &h.disk, false, ro)),
                 )
                 .child(memory.controls(ro, cx))
+                .child(memory.gpu_control(ro, cx))
                 .when(!disabled, |panel| {
                     panel.child(div().text_sm().text_color(rgb(MUTED)).child(if h.retry {
                         "上次硬件操作未完成。核对原申请规格后保存可重试。"
@@ -123,6 +125,7 @@ impl Existing {
         cx: &App,
     ) -> Result<Changes, &'static str> {
         let account = changed_account(self.saved.as_ref(), data);
+        let gpu_p = (memory.gpu_p != memory.previous_gpu).then_some(memory.gpu_p);
         let resize = if let Some(h) = &self.hardware {
             let after = Spec {
                 name: h.before.name.clone(),
@@ -135,7 +138,7 @@ impl Existing {
                 &h.before,
                 after,
                 self.run.as_deref(),
-                h.retry && account.is_none(),
+                gpu_p.is_some() || (h.retry && account.is_none()),
             )?
         } else {
             None
@@ -144,6 +147,7 @@ impl Existing {
             target: self.target.clone(),
             run: self.run.clone(),
             account,
+            gpu_p,
             resize,
         })
     }
@@ -179,18 +183,26 @@ impl Changes {
         if self.account.is_some() {
             text.push("先保存登录账号和住宅代理，再申请管理员权限修改硬件。即使取消授权，已保存的账号和代理也会保留。".to_owned());
         }
+        if let Some(enabled) = self.gpu_p {
+            text.push(if enabled {
+                "下次启动将使用本机 WSL 内核和显卡驱动，首次准备期间网卡断开。原生内核保留，可在关机后取消勾选回退。"
+            } else {
+                "下次启动使用 Ubuntu 原生内核，不再分配 GPU。"
+            }.into());
+        }
         if after.disk_gb > before.disk_gb {
             text.push(format!("磁盘将从 {} GB 扩至 {} GB，无法缩小。请先备份。扩容时会断网启动客机，扩展根分区后自动关机。客机需支持 sudo、growpart 和 ext4。", before.disk_gb, after.disk_gb));
-        } else if before == after {
+        } else if before == after && self.gpu_p.is_none() {
             text.push("将按当前规格继续上次未完成的硬件操作。若需扩展根分区，客机会断网启动，完成后自动关机。".into());
         }
         (!text.is_empty()).then(|| text.join("\n"))
     }
 
     fn execute(self, tx: &std::sync::mpsc::Sender<Event>) -> Event {
+        let gpu_p = self.gpu_p;
         self.apply(write_settings, |target, run, before, after| {
             let _ = tx.send(Event::Progress("正在核对硬件配置，请留意管理员授权窗口…"));
-            management::resize(target, run, before, after, tx)
+            management::resize(target, run, before, after, gpu_p, tx)
         })
     }
 
@@ -327,6 +339,7 @@ mod tests {
             },
             run: Some("012345abcdef".into()),
             account: Some(json!({"revision":1})),
+            gpu_p: None,
             resize: Some((spec(), Spec { cpus: 4, ..spec() })),
         }
     }
@@ -405,6 +418,20 @@ mod tests {
             |_, _, _, _| Ok(Event::Maintenance(Ok("done".into()))),
         );
         assert!(matches!(event, Event::Maintenance(Ok(_))));
+    }
+
+    #[test]
+    fn gpu_only_edits_confirm_the_kernel_change_and_need_an_idle_run() {
+        let mut change = edit();
+        change.account = None;
+        assert!(resize_plan(&spec(), spec(), None, true).is_err());
+        change.resize = resize_plan(&spec(), spec(), change.run.as_deref(), true).unwrap();
+        for (enabled, expected) in [(true, "WSL 内核"), (false, "Ubuntu 原生内核")] {
+            change.gpu_p = Some(enabled);
+            let message = change.confirmation().unwrap();
+            assert!(message.contains(expected));
+            assert!(!message.contains("上次未完成"));
+        }
     }
 
     #[test]

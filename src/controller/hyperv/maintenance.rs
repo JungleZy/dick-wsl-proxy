@@ -28,6 +28,8 @@ const PENDING: &str = "vm_hardware_pending";
 struct Plan {
     before: Spec,
     after: Spec,
+    #[serde(default)]
+    gpu_p: Option<bool>,
 }
 
 impl Plan {
@@ -92,6 +94,9 @@ fn publish(t: &Target, run: &str, receipt: &Applied) -> Result<(), String> {
         if local != record && local != updated {
             return Err(UNSAFE.into());
         }
+    }
+    if let Some(enabled) = plan.gpu_p {
+        super::create::save_gpu(t, enabled)?;
     }
     // Preserve additional fields written by earlier installers.
     registration["machine"]["spec"] = json!(plan.after);
@@ -187,6 +192,7 @@ fn apply(t: &Target, run: &str, owner: u32, resize: bool, code: &mut u8) -> R<()
         Plan {
             before: old.clone(),
             after: old.clone(),
+            gpu_p: None,
         }
     };
     let new = &plan.after;
@@ -203,6 +209,7 @@ fn apply(t: &Target, run: &str, owner: u32, resize: bool, code: &mut u8) -> R<()
     }
     locked()?;
     *code = 43;
+    super::gpu::host::disable_secure(&h, &vm)?;
     let mut changes = Vec::new();
     if n != cores {
         cpu.put_property("VirtualQuantity", cores)?;
@@ -357,6 +364,7 @@ mod tests {
         };
         let mut plan = Plan {
             before: old.clone(),
+            gpu_p: None,
             after: Spec {
                 cpus: 4,
                 memory_gb: 6,

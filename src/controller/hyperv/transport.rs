@@ -172,6 +172,14 @@ impl Transport {
             }
             self.channel.take();
         };
+        // The host may attach the NIC only after the authenticated guest
+        // reports the requested kernel, with its drop rules already live.
+        let gpu = self.path("gpu");
+        if gpu.try_exists().map_err(|_| "vm_gpu_boot")?
+            && info["kernel"] != fs::read_to_string(gpu).map_err(|_| "vm_gpu_boot")?
+        {
+            return Err("vm_gpu_boot".into());
+        }
         File::create_new(self.path("paired")).map_err(|_| "vm_session_changed")?;
         self.wait(if local { "isolated" } else { "connected" }, 35)?;
         if !local && self.call(json!(["network"]))? != true {

@@ -39,7 +39,7 @@ class UbuntuSetup(unittest.TestCase):
         self.actions.as_login.side_effect = lambda user, fn: fn()
         names = ("os", "login", "edition", "run", "install", "integrate", "as_login", "UbuntuDisplay",
                  "configure_terminal", "configure_pinyin", "install_chrome",
-                 "configure_browser", "remove_firefox")
+                 "configure_browser", "remove_firefox", "gpu_chrome")
         with patch.multiple(setup, **{n: getattr(self.actions, n) for n in names}):
             with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()) as progress:
                 setup.main()
@@ -255,10 +255,58 @@ class UbuntuDisplayTests(unittest.TestCase):
         self.assertEqual(self.run.call_args, call("systemctl", "daemon-reload"))
         self.assertFalse(any(c.args[0] == "grdctl" for c in self.run.call_args_list))
 
+    def test_gpu_chrome_uses_the_same_desktop_id_without_overwriting_an_admin_entry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "usr/share/applications/google-chrome.desktop"
+            source.parent.mkdir(parents=True)
+            contents = ("[Desktop Entry]\nExec=/usr/bin/google-chrome-stable %U\n"
+                        "[Desktop Action private]\nExec=/usr/bin/google-chrome-stable --incognito\n")
+            source.write_text(contents)
+            target = root / "usr/local/share/applications/google-chrome.desktop"
+            setup.gpu_chrome(root)
+            self.assertFalse(target.exists())
+            launcher = root / "usr/local/libexec/wpl-gpu-chrome"
+            launcher.parent.mkdir(parents=True)
+            launcher.touch()
+            setup.gpu_chrome(root)
+            first = target.read_text()
+            self.assertIn("Exec=/usr/local/libexec/wpl-gpu-chrome %U", first)
+            self.assertIn("Exec=/usr/local/libexec/wpl-gpu-chrome --incognito", first)
+            self.assertEqual(source.read_text(), contents)
+            setup.gpu_chrome(root)
+            self.assertEqual(first, target.read_text())
+            target.write_text("local customization")
+            setup.gpu_chrome(root)
+            self.assertEqual(target.read_text(), "local customization")
+
+    def test_gpu_payload_limits_software_rendering_to_handover(self):
+        folder = Path(__file__).parent / "gpu"
+        payload = (folder / "desktop.py").read_text() + "\n" + (folder / "install.py").read_text()
+        env = {"__name__": "isolated"}
+        with patch("os.umask"):
+            exec(compile(payload, "gpu/install.py", "exec"), env)
+        files = {}
+        env["write"] = files.__setitem__
+        env["gpu_chrome"] = Mock()
+        env["desktop_integration"]()
+        generator = files["/etc/systemd/user-generators/80-wpl-gpu"]
+        self.assertIn("grep -qw wpl_gpu=1 /proc/cmdline || exit 0", generator)
+        self.assertIn("gnome-remote-desktop-handover.service.d", generator)
+        self.assertIn("GALLIUM_DRIVER=llvmpipe", generator)
+        self.assertNotIn("gnome-shell.service", generator)
+        launcher = files["/usr/local/libexec/wpl-gpu-chrome"]
+        self.assertIn('grep -qw wpl_gpu=1 /proc/cmdline', launcher)
+        self.assertIn('[ -c /dev/dxg ]', launcher)
+        self.assertIn('set -- --ozone-platform=x11 "$@"', launcher)
+        self.assertIn('exec /usr/bin/google-chrome-stable "$@"', launcher)
+        env["gpu_chrome"].assert_called_once_with()
+
     def test_the_embedded_payload_runs_without_importing_files_from_disk(self):
         folder = Path(__file__).parent
         module = (folder / "wpldisplay.c").read_text()
         script = ("DISPLAY_SOURCE = r" + "'" * 3 + module + "'" * 3 + "\n"
+                  + (folder / "gpu" / "desktop.py").read_text() + "\n"
                   + (folder / "ubuntu_display.py").read_text() + "\n"
                   + (folder / "ubuntu_setup.py").read_text())
         env = {"__name__": "isolated"}

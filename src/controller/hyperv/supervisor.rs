@@ -168,7 +168,7 @@ impl Session<'_> {
             )?;
         }
     }
-    fn offline(&self, signal: Signal) -> R<bool> {
+    fn offline(&self, signal: Signal, run: &str) -> R<bool> {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(SHUTDOWN_SECS.into());
         let mut plan = ShutdownPlan {
@@ -182,6 +182,7 @@ impl Session<'_> {
             let step = plan.step(linked, state, started.elapsed());
             if step == Shutdown::Confirm {
                 self.h.assert_rules(&port, self.entry.network())?;
+                super::gpu::host::restore(&self.h, &vm, &self.entry.target, run)?;
                 return Ok(plan.independent());
             }
             ensure(Instant::now() < deadline, "shutdown timeout")?;
@@ -253,7 +254,7 @@ impl Session<'_> {
                 return Ok(false);
             }
             writeln!(log, "{evidence} recovery")?;
-            let power = self.offline(Signal::Normal);
+            let power = self.offline(Signal::Normal, old);
             let firewall = fw.remove(true);
             let channel = service.remove(true);
             return power.and(firewall).and(channel).map(|()| false);
@@ -316,6 +317,8 @@ impl Session<'_> {
             "owner exited",
         )?;
         let result = (|| -> R<Signal> {
+            super::gpu::host::start(&self.h, &vm, &e.target, self.run)?;
+            self.network(idx, false, Power::Off)?;
             self.h.power_on(&vm)?;
             self.mark("id", &id.to_string())?;
             self.wait("paired", None)?;
@@ -332,7 +335,7 @@ impl Session<'_> {
         if let Err(e) = &result {
             let _ = writeln!(log, "operation failed before cleanup: {e}");
         }
-        let power = self.offline(result.as_ref().copied().unwrap_or(Signal::Normal));
+        let power = self.offline(result.as_ref().copied().unwrap_or(Signal::Normal), self.run);
         let firewall = fw.remove(false);
         let channel = service.remove(false);
         let independent = power?;

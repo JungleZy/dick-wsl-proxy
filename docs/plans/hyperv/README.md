@@ -2,6 +2,21 @@
 
 **后续安排**见[代理隔离与后续计划](后续计划.md)。第十五阶段第 1、2 项已完成，第 3 至 5 项暂缓。
 
+## 2026-12-23 · 可选的 Intel GPU-P 加速
+
+- 在新建界面或关机后的硬件配置中勾选「启用 GPU-P 图形加速」。未设置时默认关闭。每台虚拟机的选择存放在绑定虚拟机 ID 的 `gpu-p.json`，复制磁盘不会自动分配宿主机显卡。当前支持软件创建的第二代 Ubuntu 桌面虚拟机，要求根分区为普通 GPT ext4，且 `/boot` 与根目录在同一个文件系统上。
+- 受管虚拟机在创建时关闭安全启动。已有虚拟机在下一次离线调整硬件或启动前应用同一设置，关闭 GPU-P 时也保持关闭。这样不再校验客机启动链的签名。宿主机的安全启动、虚拟交换机、网卡访问控制和代理策略保持原样。
+- [控制器](../../../src/controller/hyperv/gpu.rs)从本机 WSL 读取内核、配套模块和 Direct3D 库，按显示设备的 PCI 标识匹配 Intel 驱动，排除计算加速器。首次准备或驱动、内核、安装脚本变化时，先用原生内核断网启动，通过已配对的 Hyper-V 套接字和固定主机密钥的 SSH 连接安装，再关机。无需给客机配置外部网络。
+- [客机安装程序](../../../src/controller/hyperv/gpu/install.py)保留 Ubuntu 的原生内核和初始化内存盘。单独的 GRUB 菜单项仅在受管光驱中存在启动标记时生效。关闭 GPU-P 后，Ubuntu 继续使用发行版的默认内核。若启动失败，先确认关机和清理完成，再取消勾选并重新启动。
+- [宿主机](../../../src/controller/hyperv/gpu/host.rs)在确认虚拟机关机、网卡断开后才添加分区和只读标记光盘。开机后先确认受配对保护的客机报告预期内核且防火墙已生效，再允许接入内部交换机。退出时先断开网卡，确认关机后按本次记录移除设备并恢复内存映射。
+- 临时机未配网卡。Intel Arc B370 上通过 Windows 原生 WMI 实测分区增删、光盘挂载与卸载、内存映射恢复。两次引导分别进入 `6.18.58.1-microsoft-standard-WSL2` 和 `7.0.0-30-generic`，仅前者有 `/dev/dxg`。验证了 Hyper-V 套接字、连接跟踪、网桥和 veth，并实际加载项目生成的 Docker 接管与默认丢弃规则。
+- 另用 Ubuntu 26.04.1 Desktop 镜像里的文件系统和独立 GPT 磁盘实测安装脚本。首次重新挂盘时少了前置测试盘，原生菜单仍指向 `/dev/sdb1`，导致原生启动超时。恢复原磁盘顺序后，同一份实际生成的 GRUB 配置在有标记和空光驱两种情况下都能进入系统并正常关机。两个内核均通过套接字、网桥、nftables 和 AppArmor 检查。GPU-P 内核下没有 `/dev/fb0`，基本会话的图形输出还需单独确认。
+- 本机已有的受管环境在断网准备后进入 GPU-P 内核，原生 `7.0.0-48-generic` 保留。GNOME Remote Desktop 50.2 的画面交接进程在强制使用 D3D12 时于 EGL 线程崩溃，增强会话黑屏。[安装程序](../../../src/controller/hyperv/gpu/install.py)仅在 GPU-P 启动时给 `gnome-remote-desktop-handover.service` 指定软件渲染。修复后登录增强会话，桌面显示正常，交接服务重启次数为零。GNOME Shell 打开了 `/dev/dxg` 并加载 Intel 驱动，Wayland EGL 实测返回 `D3D12 (Intel(R) Arc(TM) B370 GPU)`。
+- [Chrome 桌面入口](../../../src/controller/hyperv/gpu/desktop.py)在 GPU-P 已启用、有 `/dev/dxg` 且 Wayland 和 XWayland 均可用时追加 `--ozone-platform=x11`，其余情况按厂商命令启动。保留自定义桌面入口、隐身窗口和网址参数。切换前应完整退出旧的 Chrome 进程。使用临时配置实测 Chrome 159，原生 Wayland 下 WebGL 使用 Intel GPU，页面合成为软件模式。经桌面入口启动后页面合成、栅格化和 WebGL 均已硬件加速，WebGL 2 绘制回读正确。720p H.264 样片播放 107 帧，丢帧为零，实际解码器仍为 `FFmpegVideoDecoder`。
+- 仅在本机该环境停用闲置的 `xrdp` 与 `xrdp-sesman`，未卸载音频模块。TCP 3389 不再监听，FreeRDP 原有的 Hyper-V 套接字连接保持，独立网络命名空间只有回环接口。PipeWire 仍由 GNOME 远程桌面读取。播放两声提示音，Windows 的 VMConnect 进程音频峰值从零升至 0.128，再回到零。
+- 切换前后 DNS 的 TCP 和 UDP 查询、HTTPS 和出口诊断通过。受管客机与 Docker 默认网桥测试容器的公网出口均与控制器记录的住宅出口一致，控制器的 TCP 和 UDP 直连计数均为零。客机和容器访问内部网关未放行端口的测试均被拦截，输出链和转发链丢弃计数均增加。普通 UDP 代理通道在切换前后都不可用。
+- Windows 原生发布模式编译、打包、格式检查和 Clippy 通过，工作区测试 783 项通过、10 项忽略，Ubuntu 安装脚本测试 21 项通过。
+
 ## 2026-12-23 · Ubuntu 增强会话声音
 
 Ubuntu 26.04.1 上，VMConnect 已选择在本机播放，客机应用也在向 PipeWire 输出。GNOME Remote Desktop 50.2 创建 `AUDIO_PLAYBACK_DVC` 后立即发出音频格式包。[FreeRDP 3.33.1 转发服务](https://github.com/FreeRDP/FreeRDP/blob/3.33.1/server/proxy/channels/pf_channel_drdynvc.c#L546-L551)在等待客户端确认期间丢弃该包，随后 GNOME 报音频协议启动超时。

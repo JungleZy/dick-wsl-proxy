@@ -497,7 +497,7 @@ mod tests {
         vm.put_property("AutomaticShutdownAction", 4u16)?;
         vm.put_property("AutomaticSnapshotsEnabled", false)?;
         vm.put_property("UserSnapshotType", 2u16)?;
-        vm.put_property("SecureBootEnabled", true)?;
+        vm.put_property("SecureBootEnabled", false)?;
         let xml = unsafe { CoCreateInstance(&WbemObjectTextSrc, None, CLSCTX_INPROC_SERVER)? };
         let h = HyperV {
             net: Wmi::with_namespace_path(r"ROOT\StandardCimv2")?,
