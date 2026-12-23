@@ -633,7 +633,10 @@ impl Desktop {
                 } else if configured {
                     self.vm_notice("安装完成，虚拟机已关机。首次启动时将应用登录账号。", false);
                 } else {
-                    self.vm_notice("虚拟机已创建。请打开“编辑”重新保存账号和代理。", true)
+                    self.vm_notice(
+                        "虚拟机已创建。请通过“更多 → 编辑”重新保存账号和代理。",
+                        true,
+                    )
                 }
             }
         }

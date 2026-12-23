@@ -212,7 +212,7 @@ impl Desktop {
         let name = &vm.name;
         let action = vm.main_action();
         let title = match action {
-            Some(Action::Start) if vm.sample.as_ref().is_some_and(|s| !s.configured) => "编辑",
+            Some(Action::Start) if vm.sample.as_ref().is_some_and(|s| !s.configured) => "配置账号",
             Some(Action::Start) if vm.local_start() => "本地启动",
             Some(Action::Start) if !full => "启动",
             Some(Action::Stop) if !full => "关机",
@@ -305,7 +305,10 @@ impl Desktop {
                             .text_sm()
                             .text_color(rgb(INK))
                             .flex_1(),
-                    ),
+                    )
+                    .when(!home && vm.running(), |line| {
+                        line.child(div().text_sm().text_color(rgb(MUTED)).child("Hyper-V"))
+                    }),
             );
         if home {
             row.w(px(216.))
@@ -327,7 +330,7 @@ impl Desktop {
                         .items_center()
                         .justify_between()
                         .child(vm.badge())
-                        .child(self.vm_action(index, label, false, cx)),
+                        .child(self.vm_power_actions(index, label, false, cx)),
                 )
         } else {
             row.child(
@@ -335,10 +338,12 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child("Hyper-V"))
+                    .when(!vm.running(), |line| {
+                        line.child(div().text_sm().text_color(rgb(MUTED)).child("Hyper-V"))
+                    })
                     .child(vm.badge())
                     .child(div().flex_1())
-                    .child(self.vm_action(index, label, false, cx)),
+                    .child(self.vm_power_actions(index, label, false, cx)),
             )
         }
     }
@@ -363,6 +368,7 @@ impl Desktop {
             .unwrap_or("暂无");
         let header = div()
             .flex()
+            .flex_wrap()
             .gap_2()
             .items_center()
             .min_w_0()
@@ -371,7 +377,7 @@ impl Desktop {
                 div()
                     .flex()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(144.))
                     .items_center()
                     .flex_wrap()
                     .gap_2()

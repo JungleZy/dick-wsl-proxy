@@ -346,7 +346,7 @@ fn explanation(error: &str) -> &'static str {
         "vm_profile_open_failed" | "vm_profile_read_failed" | "vm_policy_invalid" => {
             "无法读取已登记的公共策略，请检查配置库。"
         }
-        "vm_settings_required" => "请先打开“编辑”保存登录账号。",
+        "vm_settings_required" => "请先通过“更多 → 编辑”保存登录账号。",
         "vm_proxy_missing" => "尚未设置住宅代理，可先在本地启动。",
         "guest_pairing_timeout" => "客机配对超时。请核对客机服务和配对密钥。",
         _ => "操作未完成，请查看虚拟机状态及本轮管理日志。",
@@ -895,7 +895,7 @@ impl Desktop {
                             self.vm.editor = None;
                             self.vm.details = None;
                             self.vm_notice(
-                                "已保存，下次启动时应用。可打开“编辑”查看登录密码。",
+                                "已保存，下次启动时应用。可通过“更多 → 编辑”查看登录密码。",
                                 false,
                             );
                             self.vm.last = None;

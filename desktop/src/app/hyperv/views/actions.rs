@@ -1,4 +1,4 @@
-//! Keep the normal power action and one frequent shortcut in the header.
+//! Keep console access next to the power action on every Hyper-V surface.
 use super::super::{Action, Desktop, Machine, Phase, editor::Operation, utilities::Task};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
@@ -35,28 +35,23 @@ impl Item {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shortcut {
-    Edit,
-    Terminal,
-}
-
 impl Machine {
-    fn shortcut(&self) -> Option<Shortcut> {
-        match self.phase()? {
-            Phase::Idle if self.sample.as_ref()?.configured => Some(Shortcut::Edit),
-            Phase::Active | Phase::Local => Some(Shortcut::Terminal),
-            _ => None,
-        }
+    fn can_open_console(&self) -> bool {
+        (self.running() || self.local())
+            && self.target.is_some()
+            && self.sample.as_ref().is_some_and(|s| s.run.is_some())
+            && self.pending.is_none()
+            && !self.saving
+            && !self.opening_console
     }
 
     fn more_groups(&self) -> &'static [&'static [Item]] {
         use Item::*;
         const PLANS: &[Item] = &[Plan, Logs];
-        const ACCESS: &[Item] = &[Tool(Task::Upload), Console, Edit];
         const RESTORE: &[Item] = &[Manage(Operation::Restore)];
         const IDLE: &[&[Item]] = &[
             &[Prompt(Action::Local)],
+            &[Edit],
             &[Prompt(Action::Preflight), Tool(Task::Diagnose)],
             PLANS,
             &[
@@ -82,7 +77,7 @@ impl Machine {
             Some(Phase::Idle) => &IDLE[1..],
             // Restoring a backup always creates a separate VM.
             Some(Phase::Active) => &[
-                ACCESS,
+                &[Tool(Task::Upload), Edit],
                 &[Tool(Task::Ubuntu)],
                 &[
                     Prompt(Action::Probe),
@@ -92,7 +87,12 @@ impl Machine {
                 PLANS,
                 RESTORE,
             ],
-            Some(Phase::Local) => &[ACCESS, &[Tool(Task::Diagnose)], PLANS, RESTORE],
+            Some(Phase::Local) => &[
+                &[Tool(Task::Upload), Console, Edit],
+                &[Tool(Task::Diagnose)],
+                PLANS,
+                RESTORE,
+            ],
             Some(Phase::Recover | Phase::Unconfirmed) => &[&[Tool(Task::Diagnose)], &[Logs]],
             _ => &[&[Logs]],
         }
@@ -100,13 +100,13 @@ impl Machine {
 }
 
 #[derive(Clone, PartialEq)]
-struct MenuTarget {
+struct ActionTarget {
     target: Option<super::super::Target>,
     run: Option<String>,
     phase: Option<Phase>,
 }
 
-impl MenuTarget {
+impl ActionTarget {
     fn capture(vm: &Machine) -> Self {
         Self {
             target: vm.target.clone(),
@@ -115,11 +115,18 @@ impl MenuTarget {
         }
     }
 
-    fn accepts(&self, vm: &Machine, item: Item) -> bool {
+    fn matches(&self, vm: &Machine) -> bool {
         self.target == vm.target
             && self.phase == vm.phase()
             && self.run.as_ref() == vm.sample.as_ref().and_then(|s| s.run.as_ref())
-            && vm.more_groups().iter().any(|group| group.contains(&item))
+    }
+
+    fn accepts(&self, vm: &Machine, item: Item) -> bool {
+        self.matches(vm) && vm.more_groups().iter().any(|group| group.contains(&item))
+    }
+
+    fn can_enter(&self, vm: &Machine) -> bool {
+        self.matches(vm) && vm.running() && vm.can_open_console()
     }
 }
 
@@ -142,7 +149,7 @@ impl Desktop {
                     && (!matches!(action, Action::Probe | Action::Preflight)
                         || vm.probe_count.is_none())
             }
-            Item::Console => !vm.opening_console,
+            Item::Console => vm.can_open_console(),
             Item::Tool(task) => self.can_use_tool(task),
             Item::Manage(action) => action == Operation::Restore || vm.spec.is_some(),
             Item::Plan | Item::Edit | Item::Logs => true,
@@ -168,7 +175,7 @@ impl Desktop {
 
     fn vm_more_button(&self, cx: &Context<Self>) -> AnyElement {
         let vm = &self.vm;
-        let scope = MenuTarget::capture(vm);
+        let scope = ActionTarget::capture(vm);
         let groups = vm.more_groups();
         let enabled: Vec<_> = groups
             .iter()
@@ -229,6 +236,54 @@ impl Desktop {
             .into_any_element()
     }
 
+    pub(super) fn vm_power_actions(
+        &self,
+        index: usize,
+        id: &'static str,
+        full: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let vm = &self.vm.items[index];
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .when(vm.running(), |row| {
+                let scope = ActionTarget::capture(vm);
+                row.child(
+                    Button::new(SharedString::from(format!("{id}-enter-{index}")))
+                        .small()
+                        .primary()
+                        .label("进入")
+                        .tooltip("打开控制台")
+                        .accessibility_label(format!("进入 Hyper-V {}，打开控制台", vm.name))
+                        .disabled(
+                            !vm.can_open_console()
+                                || self.vm.editing()
+                                || self.environment_editor.is_some()
+                                || self.exiting
+                                || self.confirmation.is_some(),
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            // A refresh may have replaced this row or started a new session.
+                            if !this.exiting
+                                && this
+                                    .vm
+                                    .items
+                                    .get(index)
+                                    .is_some_and(|vm| scope.can_enter(vm))
+                                && this.focus_vm(index, cx)
+                            {
+                                this.run_vm_item(Item::Console, w, cx);
+                            }
+                        })),
+                )
+            })
+            .child(self.vm_action(index, id, full, cx))
+    }
+
     pub(super) fn vm_detail_actions(&self, cx: &Context<Self>) -> Div {
         let vm = &self.vm;
         let mut row = div().flex().flex_shrink_0().items_center().gap_2();
@@ -246,38 +301,27 @@ impl Desktop {
                 )
                 .child(self.vm_more_button(cx));
         }
-        match vm.shortcut() {
-            Some(Shortcut::Edit) => {
-                row = row.child(
-                    Button::new("hyperv-edit")
-                        .small()
-                        .outline()
-                        .label("编辑")
-                        .disabled(!self.vm_item_enabled(Item::Edit))
-                        .on_click(cx.listener(|this, _, w, cx| this.edit_vm(w, cx))),
-                )
-            }
-            Some(Shortcut::Terminal) => {
-                row = row.child(
-                    Button::new("hyperv-terminal")
-                        .small()
-                        .primary()
-                        .label("打开终端")
-                        .disabled(!vm.local() && !vm.live().is_some_and(|v| v["login"] == true))
-                        .tooltip("使用 Windows OpenSSH 和这台虚拟机的专用密钥登录。")
-                        .on_click(cx.listener(|this, _, _, cx| this.vm_terminal(cx))),
-                )
-            }
-            None => {}
+        if vm.running() || vm.local() {
+            let terminal = Button::new("hyperv-terminal")
+                .small()
+                .label("打开终端")
+                .disabled(!vm.local() && !vm.live().is_some_and(|v| v["login"] == true))
+                .tooltip("使用 Windows OpenSSH 和这台虚拟机的专用密钥登录。")
+                .on_click(cx.listener(|this, _, _, cx| this.vm_terminal(cx)));
+            row = row.child(if vm.running() {
+                terminal.outline()
+            } else {
+                terminal.primary()
+            });
         }
-        row.child(self.vm_action(vm.index, "hyperv-main", true, cx))
+        row.child(self.vm_power_actions(vm.index, "hyperv-main", true, cx))
             .child(self.vm_more_button(cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Item, Machine, MenuTarget, Operation, Phase, Shortcut, Task};
+    use super::{Action, ActionTarget, Item, Machine, Operation, Phase, Task};
     use wsl_proxyctl::hyperv_desktop::{Observation, Target};
 
     fn machine(phase: Phase) -> Machine {
@@ -303,11 +347,10 @@ mod tests {
     }
 
     #[test]
-    fn idle_header_avoids_duplicate_setup_and_local_start() {
+    fn idle_edit_is_in_more_with_or_without_proxy_and_login() {
         let mut vm = machine(Phase::Idle);
-        assert_eq!(vm.shortcut(), Some(Shortcut::Edit));
         assert!(contains(&vm, Item::Prompt(Action::Local)));
-        assert!(!contains(&vm, Item::Edit));
+        assert!(contains(&vm, Item::Edit));
         assert!(!contains(&vm, Item::Console));
         assert!(contains(&vm, Item::Manage(Operation::Backup)));
         assert_eq!(Item::Edit.label(), "编辑");
@@ -322,21 +365,27 @@ mod tests {
             &&[Item::Prompt(Action::Delete)][..]
         );
         vm.sample.as_mut().unwrap().proxy_ready = false;
+        assert!(contains(&vm, Item::Edit));
         assert!(!contains(&vm, Item::Prompt(Action::Local)));
         assert!(vm.local_start());
         vm.sample.as_mut().unwrap().configured = false;
-        assert_eq!(vm.shortcut(), None);
+        assert!(contains(&vm, Item::Edit));
+        assert!(!vm.can_open_console());
         assert_eq!(vm.main_action(), Some(Action::Start));
     }
 
     #[test]
-    fn running_header_keeps_terminal_and_power_with_tools_in_the_menu() {
+    fn active_has_direct_console_access_and_local_keeps_it_in_more() {
         for phase in [Phase::Active, Phase::Local] {
             let vm = machine(phase);
-            assert_eq!(vm.shortcut(), Some(Shortcut::Terminal));
+            assert!(vm.can_open_console());
+            assert_eq!(
+                ActionTarget::capture(&vm).can_enter(&vm),
+                phase == Phase::Active
+            );
+            assert_eq!(contains(&vm, Item::Console), phase == Phase::Local);
             assert_eq!(vm.main_action(), Some(Action::Stop));
             for item in [
-                Item::Console,
                 Item::Tool(Task::Upload),
                 Item::Edit,
                 Item::Plan,
@@ -374,7 +423,8 @@ mod tests {
             Phase::Verifying,
         ] {
             let vm = machine(phase);
-            assert_eq!(vm.shortcut(), None);
+            assert!(!vm.can_open_console());
+            assert!(!contains(&vm, Item::Console));
             assert!(contains(&vm, Item::Logs));
             assert!(!contains(&vm, Item::Prompt(Action::Delete)));
             assert!(!contains(&vm, Item::Prompt(Action::Local)));
@@ -385,9 +435,30 @@ mod tests {
     }
 
     #[test]
+    fn enter_rejects_stale_rows_busy_machines_and_repeated_clicks() {
+        let mut vm = machine(Phase::Active);
+        let button = ActionTarget::capture(&vm);
+        assert!(button.can_enter(&vm));
+        vm.opening_console = true;
+        assert!(!button.can_enter(&vm));
+        vm.opening_console = false;
+        vm.pending = Some(Action::Probe);
+        assert!(!button.can_enter(&vm));
+        vm.pending = None;
+        vm.target.as_mut().unwrap().vm_id = "other".into();
+        assert!(!button.can_enter(&vm));
+        let mut vm = machine(Phase::Active);
+        vm.sample.as_mut().unwrap().run = Some("bbbbbbbbbbbb".into());
+        assert!(!button.can_enter(&vm));
+        vm.sample.as_mut().unwrap().run = None;
+        assert!(!ActionTarget::capture(&vm).can_enter(&vm));
+        assert!(!button.can_enter(&machine(Phase::Stopping)));
+    }
+
+    #[test]
     fn menu_click_cannot_follow_a_new_machine_session_or_phase() {
         let mut vm = machine(Phase::Idle);
-        let menu = MenuTarget::capture(&vm);
+        let menu = ActionTarget::capture(&vm);
         let delete = Item::Prompt(Action::Delete);
         assert!(menu.accepts(&vm, delete));
         vm.target.as_mut().unwrap().vm_id = "other".into();
