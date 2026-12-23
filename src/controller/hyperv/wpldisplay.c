@@ -7,15 +7,48 @@
 #include <stdlib.h>
 #include <string.h>
 #include <systemd/sd-login.h>
+#include <freerdp/channels/channels.h>
+#include <freerdp/channels/drdynvc.h>
+#include <freerdp/channels/rdpsnd.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/session.h>
 #include <freerdp/update.h>
 #include <freerdp/server/proxy/proxy_context.h>
 #include <freerdp/server/proxy/proxy_modules_api.h>
+#include <winpr/endian.h>
+#include <winpr/error.h>
 
 static const char name[] = "wpldisplay";
 static int greeter_seen;
 static int desktop_seen;
+
+/* GNOME sends the audio formats immediately after DVC CREATE. The FreeRDP
+ * proxy drops that packet while waiting for VMConnect's CREATE response.
+ * When the client negotiated rdpsnd, explicitly decline just the playback
+ * DVC so GNOME retries on that static channel. A filter alone leaves GNOME
+ * waiting for a reply until the audio handshake times out. */
+static BOOL on_dynamic_channel(proxyPlugin *plugin, proxyData *data, void *context) {
+    (void)plugin;
+    const proxyChannelDataEventInfo *event = context;
+    if (!event || !event->channel_name || strcmp(event->channel_name, RDPSND_DVC_CHANNEL_NAME))
+        return TRUE;
+    freerdp *client = data->pc ? data->pc->instance : NULL;
+    if (!client || !client->SendChannelData)
+        return TRUE;
+    UINT16 sound = freerdp_channels_get_id_by_name(client, RDPSND_CHANNEL_NAME);
+    UINT16 control = freerdp_channels_get_id_by_name(client, DRDYNVC_SVC_CHANNEL_NAME);
+    if (!sound || sound == UINT16_MAX || !control || control == UINT16_MAX)
+        return TRUE;
+
+    /* MS-RDPEDYC 2.2.2.2, CREATE response with a two-byte channel id. */
+    BYTE reply[7] = {0x11};
+    winpr_Data_Write_UINT16(reply + 1, event->channel_id);
+    winpr_Data_Write_UINT32(reply + 3, (UINT32)E_NOTIMPL);
+    if (!client->SendChannelData(client, control, reply, sizeof(reply)))
+        return TRUE;
+    fputs("wpldisplay: requested static rdpsnd playback\n", stderr);
+    return FALSE;
+}
 
 static int remote_desktop_active(void) {
     char **ids = NULL;
@@ -64,7 +97,8 @@ BOOL proxy_module_entry_point(proxyPluginsManager *mgr, void *unused) {
     (void)unused;
     const proxyPlugin plugin = {
         .name = name,
-        .description = "Notify VMConnect of the GNOME session handover",
+        .description = "GNOME session handover and audio playback for VMConnect",
+        .DynamicChannelCreate = on_dynamic_channel,
         .ClientRedirect = on_redirect
     };
     return mgr->RegisterPlugin(mgr, &plugin);

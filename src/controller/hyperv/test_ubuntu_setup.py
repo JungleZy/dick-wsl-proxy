@@ -194,6 +194,9 @@ class UbuntuDisplayTests(unittest.TestCase):
         self.assertEqual(ini["Target"]["Port"], "33989")
         self.assertEqual(ini["Target"]["CertificatePolicy"], "pinned")
         self.assertTrue(ini["Channels"].getboolean("DisplayControl"))
+        self.assertTrue(ini["Channels"].getboolean("AudioOutput"))
+        for channel in ("AudioInput", "DeviceRedirection", "CameraRedirection", "VideoRedirection"):
+            self.assertFalse(ini["Channels"].getboolean(channel))
         self.assertEqual(ini["Plugins"]["Required"], "wpldisplay")
         service = self.vm.service()
         self.assertIn("JoinsNamespaceOf=gnome-remote-desktop.service", service)
@@ -211,8 +214,23 @@ class UbuntuDisplayTests(unittest.TestCase):
     def test_ready_retry_does_not_rebuild_or_interrupt_a_session(self):
         self.vm.config.mkdir()
         self.vm.owned.touch()
+        self.vm.root.mkdir()
+        (self.vm.root / "wpldisplay.c").write_text(self.vm.module_source())
         with patch.object(self.vm, "ready", return_value=True):
             self.vm.setup()
+        self.vm.install.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_ready_retry_stages_changed_module_without_restarting_or_reconfiguring(self):
+        self.vm.config.mkdir()
+        self.vm.owned.touch()
+        self.vm.root.mkdir()
+        (self.vm.root / "wpldisplay.c").write_text("previous module")
+        with patch.object(self.vm, "ready", return_value=True), \
+                patch.object(self.vm, "build") as build, patch.object(self.vm, "configure") as configure:
+            self.vm.setup()
+        build.assert_called_once_with()
+        configure.assert_not_called()
         self.vm.install.assert_not_called()
         self.run.assert_not_called()
 
@@ -247,6 +265,7 @@ class UbuntuDisplayTests(unittest.TestCase):
         with patch.dict(sys.modules, {"pwd": Mock(), "ubuntu_display": None}):
             exec(compile(script, "ubuntu_setup.py", "exec"), env)
         self.assertEqual(env["DISPLAY_SOURCE"], module)
+        self.assertEqual(env["UbuntuDisplay"].module_source(), module)
         self.assertIn("INFO_TYPE_LOGON_PLAIN_NOTIFY", module)
         self.assertIn("UbuntuDisplay", env)
 

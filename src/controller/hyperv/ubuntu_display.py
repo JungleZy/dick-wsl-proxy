@@ -41,6 +41,11 @@ class UbuntuDisplay:
         return self.run("systemctl", "show", service, "--value", "-p", prop,
                         capture=True).stdout.strip()
 
+    @staticmethod
+    def module_source():
+        return (DISPLAY_SOURCE if "DISPLAY_SOURCE" in globals() else
+                Path(__file__).with_name("wpldisplay.c").read_text())
+
     def build(self):
         # Extract Ubuntu's signed packages to a temporary tree. Only the
         # runtime and the module remain installed, not a compiler or dev stack.
@@ -73,16 +78,15 @@ class UbuntuDisplay:
                 options.append(f"-B{usr}/lib/{arch}/")
             for path in [inc / "freerdp3", inc / "winpr3", inc / arch, inc]:
                 options.extend(["-isystem", path])
-            source = (DISPLAY_SOURCE if "DISPLAY_SOURCE" in globals() else
-                      Path(__file__).with_name("wpldisplay.c").read_text())
+            source = self.module_source()
             (work / "wpldisplay.c").write_text(source)
             self.run(cc, *options, "-O2", "-fPIC", "-shared", "-fstack-protector-strong",
                      "-D_FORTIFY_SOURCE=3", "-Wl,-z,relro,-z,now,-z,defs", "wpldisplay.c",
-                     "-o", "display.so", "-l:libsystemd.so.0", cwd=work)
+                     "-o", "display.so", "-l:libsystemd.so.0", "-l:libfreerdp3.so.3", cwd=work)
             target = self.root / self.module
             target.parent.mkdir(parents=True, exist_ok=True)
-            self.write(self.root / "wpldisplay.c", source)
             self.write(target, (work / "display.so").read_bytes())
+            self.write(self.root / "wpldisplay.c", source)
 
     @staticmethod
     def write(path, data, group=None):
@@ -244,6 +248,12 @@ WantedBy=graphical.target
             self.config.mkdir(mode=0o700)
             self.owned.touch(mode=0o600)
         elif self.ready():
+            # Only refresh our module on an explicit setup retry. Atomic
+            # replacement leaves the live desktop on its current mapping
+            # until the next bridge start. Keep credentials and units intact.
+            installed = self.root / "wpldisplay.c"
+            if installed.is_file() and installed.read_text() != self.module_source():
+                self.build()
             return
         elif self.active(self.bridge) or self.active(self.grd):
             raise RuntimeError("display service in use, refusing to replace it")

@@ -2,6 +2,16 @@
 
 **后续安排**见[代理隔离与后续计划](后续计划.md)。第十五阶段第 1、2 项已完成，第 3 至 5 项暂缓。
 
+## 2026-12-23 · Ubuntu 增强会话声音
+
+Ubuntu 26.04.1 上，VMConnect 已选择在本机播放，客机应用也在向 PipeWire 输出。GNOME Remote Desktop 50.2 创建 `AUDIO_PLAYBACK_DVC` 后立即发出音频格式包。[FreeRDP 3.33.1 转发服务](https://github.com/FreeRDP/FreeRDP/blob/3.33.1/server/proxy/channels/pf_channel_drdynvc.c#L546-L551)在等待客户端确认期间丢弃该包，随后 GNOME 报音频协议启动超时。
+
+- [显示扩展](../../../src/controller/hyperv/wpldisplay.c)仅在已协商 `rdpsnd` 和 `drdynvc` 时，针对播放动态通道返回[创建失败应答](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/8f284ea3-54f3-4c24-8168-8a001c63b581)，使 [GNOME](https://github.com/GNOME/gnome-remote-desktop/blob/50.2/src/grd-rdp-dvc-audio-playback.c#L434-L446)改用静态播放通道。此时日志中先看到 `Trying SVC fallback`，再看到客户端支持 PCM 属于正常结果。其他通道沿用原逻辑，麦克风、摄像头和设备重定向仍关闭。
+- [Ubuntu 安装脚本](../../../src/controller/hyperv/ubuntu_display.py)在首次配置时编译扩展。已就绪的受管环境再次执行 Ubuntu 优化时，若已安装的扩展源码有变，原子替换模块文件，保留原有服务和凭据。正在运行的服务继续使用原模块，重启显示转发服务或虚拟机后加载更新。单独重连窗口不会重载模块。
+- 实机只重启了 `wpl-gnome-vmconnect.service`。重新登录后，GNOME 与 VMConnect 协商为 PCM，浏览器播放可听。客机播放两声测试音，Windows 端 VMConnect 进程的音频峰值为 0.039。显示服务和 GNOME 共用的独立网络命名空间只有回环接口。原接管会话仍处于住宅出口限制模式，TCP、UDP 直连计数均为零。
+- [扩展回归测试](../../../scripts/hyperv-lab/test_wpldisplay.c)使用匹配的 FreeRDP 头文件验证应答内容、缺少静态通道、发送失败和非音频通道。在客机临时目录用同一版本的开发包重建，结果与实机模块逐字节相同，重复运行保留同一文件。未在其他 GNOME 或 FreeRDP 版本上实测。
+- Windows 原生格式检查、Clippy、控制器和桌面端发布模式构建均通过。工作区测试 777 项通过、10 项按原设置忽略，Ubuntu 安装脚本测试 19 项通过。用新构建的控制器查询，原会话仍处于接管状态。
+
 ## 2026-12-22 · 客机内关机后自动结束会话
 
 客机正常关机时，管理服务可能先于虚拟机退出。原先后台即使确认关机并清理完毕，仍会向桌面端返回 `vm_channel_lost` 或 `vm_channel_closed`。本次只修改 Windows 端的 Hyper-V 组件，已有客机无需更新。
