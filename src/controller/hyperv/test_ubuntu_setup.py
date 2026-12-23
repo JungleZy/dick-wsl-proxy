@@ -1,10 +1,12 @@
 """Exercise guest decisions on Windows without touching the host package manager."""
 import configparser
+import hashlib
 import io
 import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, call, patch
@@ -76,35 +78,32 @@ class UbuntuSetup(unittest.TestCase):
                  for name in request.args if name.startswith("fonts-")}
         self.assertEqual(fonts, {"fonts-jetbrains-mono", "fonts-noto-color-emoji"})
 
-    def test_desktop_registers_intelligent_pinyin_for_the_managed_user(self):
+    def test_desktop_installs_fcitx_and_builds_rime_as_the_managed_user(self):
         stages = self.exercise("desktop")
         self.assertIn("desktop pinyin", stages)
         packages = {name for request in self.actions.install.call_args_list for name in request.args}
-        self.assertTrue({"ibus-libpinyin", "ibus-gtk3", "ibus-gtk4"} <= packages)
+        self.assertTrue({"fcitx5", "im-config", "fcitx5-rime", "librime-bin", "librime-plugin-lua",
+                         "fcitx5-frontend-gtk3", "fcitx5-frontend-gtk4",
+                         "fcitx5-frontend-qt5", "fcitx5-frontend-qt6"} <= packages)
+        self.assertNotIn("ibus-libpinyin", packages)
         self.actions.as_login.assert_any_call(self.actions.login.return_value, self.actions.configure_pinyin)
         self.actions.configure_pinyin.assert_called_once_with()
 
-    def test_pinyin_preserves_layouts_order_and_existing_engine(self):
-        pinyin = ("ibus", "libpinyin")
-        self.assertEqual(setup.add_pinyin("@a(ss) []\n"), [("xkb", "us"), pinyin])
-        current = [("xkb", "de"), ("ibus", "mozc-jp"), ("xkb", "us+intl")]
-        self.assertEqual(setup.add_pinyin(repr(current)), current + [pinyin])
-        self.assertIsNone(setup.add_pinyin(repr([pinyin] + current)))
-        with self.assertRaises(ValueError):
-            setup.add_pinyin("['unexpected']")
+    def test_pinyin_failure_is_reported_and_never_claims_complete(self):
+        with self.assertRaises(SystemExit):
+            self.exercise("desktop", failed="configure_pinyin")
+        self.actions.configure_pinyin.assert_called_once()
 
-    def test_pinyin_sets_sources_before_first_login_and_verifies_the_write(self):
-        with patch.object(setup, "os") as system, patch.object(setup, "run") as command, \
-                patch.object(Path, "is_socket", return_value=False):
-            system.getuid.return_value = 1000
-            command.return_value.stdout = "@a(ss) []"
-            with self.assertRaisesRegex(RuntimeError, "did not save"):
-                setup.configure_pinyin()
-            self.assertEqual(command.call_args_list[1].args, (
-                "dbus-run-session", "--", "gsettings", "set",
-                "org.gnome.desktop.input-sources", "sources",
-                "[('xkb', 'us'), ('ibus', 'libpinyin')]",
-            ))
+    def test_wsl_kernel_requires_both_managed_boot_and_gpu_device(self):
+        kernel = "6.18.58.1-microsoft-standard-WSL2"
+        with patch.object(Path, "read_text", return_value="ro wpl_gpu=10") as cmdline, \
+                patch.object(Path, "is_char_device", return_value=True) as dxg:
+            self.assertFalse(setup.gpu_kernel(kernel))
+            cmdline.return_value = "ro wpl_gpu=1\n"
+            self.assertTrue(setup.gpu_kernel(kernel))
+            self.assertFalse(setup.gpu_kernel("7.0.0-30-generic"))
+            dxg.return_value = False
+            self.assertFalse(setup.gpu_kernel(kernel))
 
     def test_desktop_requires_a_working_default_before_removing_firefox(self):
         result = self.exercise("desktop")
@@ -161,6 +160,131 @@ class UbuntuSetup(unittest.TestCase):
             self.assertEqual((ghostty / "config").read_text(), "font-size = 16\n")
             self.assertEqual((config / "xdg-terminals.list").read_text(), "other.desktop\n")
 
+
+class UbuntuInputTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.command = Mock()
+        with patch.object(Path, "home", return_value=self.home):
+            self.ime = setup.UbuntuInput(self.command)
+
+    def test_before_login_writes_sources_on_private_bus_and_checks_result(self):
+        self.command.return_value.stdout = "@a(ss) []"
+        with self.assertRaisesRegex(RuntimeError, "did not save"):
+            self.ime.keyboards(False)
+        self.assertEqual(self.command.call_args_list[1].args, (
+            "dbus-run-session", "--", "gsettings", "set",
+            "org.gnome.desktop.input-sources", "sources", "[('xkb', 'us')]"))
+        with self.assertRaises(ValueError):
+            self.ime.sources("['unexpected']")
+
+    def test_only_old_pinyin_is_removed_from_sources_and_recents(self):
+        keep = [("xkb", "de"), ("ibus", "mozc-jp"), ("xkb", "us+intl")]
+        old = [("ibus", "libpinyin"), *keep]
+        self.command.side_effect = [Mock(stdout=repr(old)), None, Mock(stdout=repr(keep))] * 2
+        self.assertEqual(self.ime.keyboards(True), "de")
+        for i, key in [(1, "sources"), (4, "mru-sources")]:
+            self.assertEqual(self.command.call_args_list[i].args, (
+                "gsettings", "set", "org.gnome.desktop.input-sources", key, repr(keep)))
+            self.assertEqual((self.ime.backup / key).read_text(), repr(old))
+
+    def test_new_profile_defaults_to_rime_and_repeating_is_a_noop(self):
+        self.ime.configure_group("us")
+        folder = self.ime.config / "fcitx5"
+        before = (folder / "profile").read_bytes()
+        self.ime.configure_group("us")
+        self.assertIsNone(self.ime.backup)
+        self.assertEqual(before, (folder / "profile").read_bytes())
+        self.assertIn(b"DefaultIM=rime", before)
+        self.assertIn(b"Name=keyboard-us", before)
+        self.assertEqual(before.count(b"Name=rime"), 1)
+        self.assertIn("ActiveByDefault=True", (folder / "config").read_text())
+
+    def test_repeat_after_fcitx_writes_comments_keeps_files_intact(self):
+        self.ime.configure_group("us")
+        folder = self.ime.config / "fcitx5"
+        for name in ("profile", "config"):
+            path = folder / name
+            path.write_text("# Saved by Fcitx\n" + path.read_text())
+        self.ime.configure_group("us")
+        self.assertIsNone(self.ime.backup)
+
+    def test_add_missing_keyboard_keeps_existing_item_properties(self):
+        folder = self.ime.config / "fcitx5"
+        folder.mkdir(parents=True)
+        (folder / "profile").write_text(
+            "[Groups/0]\nName=Main\n[Groups/0/Items/1]\nName=pinyin\nLayout=de\n")
+        self.ime.configure_group("us+intl")
+        ini = configparser.ConfigParser()
+        ini.read(folder / "profile")
+        self.assertEqual(ini["Groups/0/Items/0"]["Name"], "keyboard-us-intl")
+        self.assertEqual(ini["Groups/0/Items/1"]["Name"], "pinyin")
+        self.assertEqual(ini["Groups/0/Items/1"]["Layout"], "de")
+        self.assertEqual(ini["Groups/0/Items/2"]["Name"], "rime")
+
+    def test_migration_preserves_user_groups_layouts_and_shortcuts(self):
+        folder = self.ime.config / "fcitx5"
+        folder.mkdir(parents=True)
+        old = ("[Groups/0]\nName=Other\nDefaultIM=other\n[GroupOrder]\n0=Main\n1=Other\n"
+               "[Groups/1]\nName=Main\nDefault Layout=de\nDefaultIM=pinyin\n"
+               "[Groups/1/Items/0]\nName=keyboard-de\n[Groups/1/Items/1]\nName=pinyin\n")
+        (folder / "profile").write_text(old)
+        (folder / "config").write_text("[Hotkey/TriggerKeys]\n0=Control+Alt+p\n")
+        self.ime.configure_group("us")
+        ini = configparser.ConfigParser()
+        ini.read(folder / "profile")
+        self.assertEqual(ini["Groups/1"]["DefaultIM"], "rime")
+        self.assertEqual(ini["Groups/0"]["DefaultIM"], "other")
+        self.assertEqual(ini["Groups/1/Items/0"]["Name"], "keyboard-de")
+        self.assertEqual(ini["Groups/1/Items/1"]["Name"], "pinyin")
+        self.assertEqual(ini["Groups/1/Items/2"]["Name"], "rime")
+        self.assertIn("0=Control+Alt+p", (folder / "config").read_text())
+        self.assertEqual((self.ime.backup / ".config/fcitx5/profile").read_text(), old)
+
+    def test_archive_pins_runtime_bytes_and_rejects_path_escape(self):
+        def archive(path, data):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.comment = self.ime.revision.encode()
+                z.writestr("rime-ice-" + self.ime.revision + "/" + path, data)
+            return buf
+        expected = hashlib.sha256(b"lua/f.lua\0" + hashlib.sha256(b"ok").digest()).hexdigest()
+        with patch.object(setup.UbuntuInput, "digest", expected):
+            self.ime.unpack(archive("lua/f.lua", b"ok"), self.home / "ok")
+            with self.assertRaisesRegex(ValueError, "integrity"):
+                self.ime.unpack(archive("lua/f.lua", b"changed"), self.home / "bad")
+            with self.assertRaisesRegex(ValueError, "path"):
+                self.ime.unpack(archive("lua/../../escaped", b"ok"), self.home / "bad")
+        self.assertFalse((self.home / "escaped").exists())
+
+    def test_failed_deployment_leaves_user_files_and_input_selection_alone(self):
+        self.ime.rime.mkdir(parents=True)
+        files = ["default.custom.yaml", "custom_phrase.txt", "old.schema.yaml",
+                 "input.userdb/CURRENT", "build/old.bin"]
+        for name in files:
+            dest = self.ime.rime / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"saved")
+        self.command.side_effect = [None, None, RuntimeError("deploy failed")]
+        with patch.object(self.ime, "unpack"), self.assertRaisesRegex(RuntimeError, "deploy failed"):
+            self.ime.deploy(self.home)
+        self.assertTrue((self.home / "rime/old.schema.yaml").is_file())
+        self.assertFalse((self.home / "rime/input.userdb").exists())
+        self.assertFalse((self.home / "rime/build/old.bin").exists())
+        self.assertFalse((self.home / ".xinputrc").exists())
+        for name in files:
+            self.assertEqual((self.ime.rime / name).read_bytes(), b"saved")
+
+    def test_existing_ice_does_not_redownload_or_change_personal_phrases(self):
+        self.ime.rime.mkdir(parents=True)
+        (self.ime.rime / "user.yaml").write_text("var:\n  previously_selected_schema: rime_ice\n")
+        (self.ime.rime / "custom_phrase.txt").write_bytes(b"keep")
+        with patch.object(self.ime, "built", return_value=True):
+            self.ime.deploy(self.home)
+        self.command.assert_not_called()
+        self.assertEqual((self.ime.rime / "custom_phrase.txt").read_bytes(), b"keep")
 
 
 class UbuntuDisplayTests(unittest.TestCase):
@@ -308,14 +432,16 @@ class UbuntuDisplayTests(unittest.TestCase):
         script = ("DISPLAY_SOURCE = r" + "'" * 3 + module + "'" * 3 + "\n"
                   + (folder / "gpu" / "desktop.py").read_text() + "\n"
                   + (folder / "ubuntu_display.py").read_text() + "\n"
+                  + (folder / "ubuntu_input.py").read_text() + "\n"
                   + (folder / "ubuntu_setup.py").read_text())
         env = {"__name__": "isolated"}
-        with patch.dict(sys.modules, {"pwd": Mock(), "ubuntu_display": None}):
+        with patch.dict(sys.modules, {"pwd": Mock(), "ubuntu_display": None, "ubuntu_input": None}):
             exec(compile(script, "ubuntu_setup.py", "exec"), env)
         self.assertEqual(env["DISPLAY_SOURCE"], module)
         self.assertEqual(env["UbuntuDisplay"].module_source(), module)
         self.assertIn("INFO_TYPE_LOGON_PLAIN_NOTIFY", module)
         self.assertIn("UbuntuDisplay", env)
+        self.assertIn("fcitx5-rime", env["UbuntuInput"].packages)
 
 
 if __name__ == "__main__":

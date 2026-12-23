@@ -1,5 +1,4 @@
 """Executed as root only in a paired Ubuntu VM, after network activation."""
-import ast
 import json
 import os
 import pwd
@@ -17,6 +16,8 @@ if "gpu_chrome" not in globals():
     from gpu.desktop import gpu_chrome
 if "UbuntuDisplay" not in globals():
     from ubuntu_display import UbuntuDisplay
+if "UbuntuInput" not in globals():
+    from ubuntu_input import UbuntuInput
 
 
 GOOGLE_SIGNER = "EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796"
@@ -69,9 +70,16 @@ def edition():
     return "headless"
 
 
+def gpu_kernel(release):
+    return (release.endswith("-microsoft-standard-WSL2")
+            and "wpl_gpu=1" in Path("/proc/cmdline").read_text().split()
+            and Path("/dev/dxg").is_char_device())
+
+
 def login():
+    release = os.uname().release
     if (os.geteuid() != 0 or not Path("/sys/bus/vmbus/devices").is_dir()
-            or "wsl" in os.uname().release.lower()
+            or ("wsl" in release.lower() and not gpu_kernel(release))
             or not any(line in ("ID=ubuntu", 'ID="ubuntu"')
                        for line in Path("/etc/os-release").read_text().splitlines())):
         raise RuntimeError("expected a Hyper-V Ubuntu guest")
@@ -115,6 +123,11 @@ def integrate():
     # Ubuntu supplies the synthetic NIC, disk, framebuffer and VMBus drivers
     # with its kernel. Do not unload them, replace the kernel or change routes.
     release = os.uname().release
+    if gpu_kernel(release):
+        # Ubuntu's KVP/VSS wrappers require a matching linux-tools ABI.
+        # Keep the native tools intact for a later stock-kernel boot.
+        print("GPU-P kernel: skipping Ubuntu kernel-specific tools", file=sys.stderr)
+        return
     tools = []
     for base in ("linux-cloud-tools", "linux-tools"):
         exact = f"{base}-{release}"
@@ -174,38 +187,8 @@ def configure_terminal():
     write_new(base / "xdg-terminals.list", GHOSTTY_ID + "\n")
 
 
-def add_pinyin(value):
-    # gsettings prints a typed empty list before the user's first GNOME login.
-    sources = ast.literal_eval(value.strip().removeprefix("@a(ss) "))
-    if not isinstance(sources, list) or not all(
-            isinstance(item, tuple) and len(item) == 2
-            and all(isinstance(part, str) for part in item) for item in sources):
-        raise ValueError("unexpected GNOME input sources")
-    pinyin = ("ibus", "libpinyin")
-    if pinyin in sources:
-        return None
-    return (sources or [("xkb", "us")]) + [pinyin]
-
-
 def configure_pinyin():
-    # Write the login user's dconf database even when setup precedes GDM login.
-    # Respect GNOME's active input method and shortcut preferences.
-    runtime = Path("/run/user") / str(os.getuid())
-    bus = runtime / "bus"
-    prefix = []
-    if bus.is_socket():
-        os.environ.update(XDG_RUNTIME_DIR=str(runtime),
-                          DBUS_SESSION_BUS_ADDRESS=f"unix:path={bus}")
-    else:
-        prefix = ["dbus-run-session", "--"]
-    key = ["org.gnome.desktop.input-sources", "sources"]
-    desired = add_pinyin(run("gsettings", "get", *key, capture=True).stdout)
-    if desired is None:
-        return
-    run(*prefix, "gsettings", "set", *key, repr(desired))
-    saved = run("gsettings", "get", *key, capture=True).stdout
-    if ast.literal_eval(saved.strip().removeprefix("@a(ss) ")) != desired:
-        raise RuntimeError("GNOME did not save the input sources")
+    UbuntuInput(run).configure()
 
 
 def install_chrome():
@@ -323,8 +306,7 @@ def main():
 
         stage("pinyin")
         try:
-            install("ibus", "ibus-libpinyin", "ibus-gtk3", "ibus-gtk4",
-                    "libglib2.0-bin", "gsettings-desktop-schemas", "dbus-daemon")
+            install(*UbuntuInput.packages)
             as_login(user, configure_pinyin)
         except Exception:
             traceback.print_exc()

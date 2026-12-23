@@ -2,6 +2,15 @@
 
 **后续安排**见[代理隔离与后续计划](后续计划.md)。第十五阶段第 1、2 项已完成，第 3 至 5 项暂缓。
 
+## 2026-12-23 · Ubuntu 桌面默认使用 Fcitx5 和雾凇拼音
+
+- 新建页默认勾选「首次接管后自动优化 Ubuntu」。已有虚拟机同时更新桌面和 Hyper-V 后台，在新一次接管后选择「更多 → 优化 Ubuntu」。两处共用同一个优化任务，都会配置终端、浏览器和输入法，关闭 Firefox 后再执行。无桌面系统跳过这些步骤。命令行创建仍需显式预约优化。
+- [输入法安装程序](../../../src/controller/hyperv/ubuntu_input.py)使用发行版的 Fcitx5、Rime、Lua 和 GTK、Qt 模块，不额外请求中文字体。由登录账号在接管网络内下载[固定版本的雾凇拼音](https://github.com/iDvel/rime-ice/tree/1b6b7d8f02889df9a7fb17e6597bcb4b3835c8f9)，校验版本和所需文件的 SHA-256 摘要后，在临时目录编译并检查词库。已有完整部署时复用，免去重复下载。
+- 仅从 GNOME 输入源及最近使用列表移除旧的 `ibus/libpinyin`，保留其他输入源和键盘布局。不删除 IBus 数据，也不把 IBus 学习记录转换成 Rime 词库。保留其他 Rime 方案、个人词库和自定义短语。被替换的配置和变动前的输入源列表保存在 `~/.local/state/wsl-proxy/ubuntu-input/before-*`。
+- 启用 Fcitx5 自启动，首选输入法设为 Rime，首选方案设为雾凇拼音。默认用 `Ctrl + 空格` 切换输入法，左 `Shift` 切换中英文。保留已有 Fcitx5 快捷键。若应用尚未读取输入法环境变量，请保存工作，注销并重新登录 Ubuntu。
+- 已启用 GPU-P 的受管虚拟机可以重新优化。识别微软内核时同时检查受管启动参数和图形设备，仍检查 VMBus、系统和配对账号。使用此内核时跳过仅匹配 Ubuntu 内核的 KVP、VSS 工具安装，保留原生内核工具供回退。
+- 在 Windows 运行[客机脚本测试](../../../src/controller/hyperv/test_ubuntu_setup.py)，覆盖桌面和无桌面分流、下载校验、编译失败保护、配置迁移和重复执行。在 Ubuntu 26.04.1 客机用独立用户目录、D-Bus 和 Xvfb 分别验证空白配置和带旧方案的配置。向 GTK 输入框送入按键，得到「你好abc中文」、日期和「拼音」。测试保留旧方案、短语、用户词库样本和两种键盘布局。未重装整台虚拟机或在日常桌面重跑完整优化。
+
 ## 2026-12-23 · Hyper-V 控制台快捷入口
 
 - 在详情页通过「更多 → 编辑」查看或修改设置。未设置登录账号时，主按钮显示「配置账号」。本地运行时仍通过「更多 → 打开控制台」连接。
@@ -149,7 +158,7 @@ Windows MSVC 发布构建通过，工作区全目标测试 760 项通过、10 �
 | 两种系统 | 沿用 Ubuntu 内核的 [Hyper-V 集成驱动](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/supported-ubuntu-virtual-machines-on-hyper-v)。优先补齐运行内核对应的工具包，缺少对应版本时使用 Ubuntu 的 [虚拟机工具包](https://packages.ubuntu.com/resolute/linux-cloud-tools-virtual)。按设备启动 KVP 和 VSS，补齐证书、curl、Git、Bash 补全、tmux、unzip。保留原内核、网络配置和登录 shell。 |
 | 无图形界面 | 到此结束，不安装图形组件，不改动浏览器。 |
 | 图形界面 | 补齐 Mesa、JetBrains Mono、表情字体、[Ghostty](https://packages.ubuntu.com/en/resolute/ghostty)。以登录用户权限写入[终端配置](https://ghostty.org/docs/config)及 [XDG 终端偏好](https://manpages.ubuntu.com/manpages/resolute/man1/xdg-terminal-exec.1.html)，已有配置保留。 |
-| 图形界面的中文输入 | 为登录账号添加 [IBus 智能拼音](https://packages.ubuntu.com/resolute/ibus-libpinyin)，不额外安装中文字体。保留已有输入源和顺序，列表为空时同时添加美式英文键盘。GNOME 默认用 [Super + 空格](https://help.gnome.org/gnome-help/keyboard-layouts.html) 切换输入源。已登录桌面时，如果列表没有刷新，可注销后重新登录。 |
+| 图形界面的中文输入 | 为登录账号配置 Fcitx5 和雾凇拼音，保留其他键盘布局和个人词库，不额外安装中文字体。默认按 `Ctrl + 空格` 切换输入法。 |
 | 图形界面的浏览器 | 使用 [Google 公布的签名密钥](https://www.google.com/linuxrepositories/)校验 Chrome 稳定版仓库。检查版本、桌面入口和登录账号的网页关联后再处理 Firefox。Firefox 正在运行时中止卸载。Snap 版先[保留数据快照](https://snapcraft.io/docs/how-to-guides/manage-snaps/create-data-snapshots/)，deb 版只移除 Firefox 包，不清理个人主目录。 |
 
 ### 2026-12-21 验证记录

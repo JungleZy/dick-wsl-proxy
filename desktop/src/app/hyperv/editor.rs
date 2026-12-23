@@ -602,7 +602,7 @@ impl Desktop {
                             })),
                     )
                     .child(div().text_sm().text_color(rgb(MUTED)).child(if n.optimize_ubuntu {
-                        "安装 Hyper-V 集成和命令行工具。原生 Ubuntu GNOME 桌面支持增强会话，分辨率随窗口调整。桌面版还会配置智能拼音、Ghostty 和 Chrome，设为默认浏览器后卸载 Firefox。无桌面系统跳过图形组件。下载沿用接管规则。"
+                        "安装 Hyper-V 集成和命令行工具。Ubuntu GNOME 桌面支持增强会话和动态分辨率。桌面版默认使用 Fcitx5 + 雾凇拼音，还会配置 Ghostty，设 Chrome 为默认浏览器后卸载 Firefox。无桌面系统跳过图形组件。下载沿用接管规则。"
                     } else {
                         "保持原始软件配置。接管后也可以从“更多”中选择“优化 Ubuntu”。"
                     }))

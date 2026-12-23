@@ -109,7 +109,7 @@ impl Machine {
             Some("display") => "GNOME 增强会话与动态分辨率",
             Some("display_ready") => "增强会话服务已就绪",
             Some("terminal") => "Ghostty 和字体",
-            Some("pinyin") => "中文输入法（智能拼音）",
+            Some("pinyin") => "Fcitx5 + 雾凇拼音",
             Some("chrome") => "Chrome 安装",
             Some("defaults") => "默认浏览器设置",
             Some("firefox") => "Firefox 卸载",
@@ -143,6 +143,8 @@ impl Machine {
                         Some("display") =>
                             "可继续使用基本会话。请检查远程登录服务是否已被占用，或从“更多”重试。",
                         Some("firefox") => "请先关闭 Firefox，再从“更多”重试。",
+                        Some("pinyin") =>
+                            "请检查软件源和 GitHub 下载是否可用，再从“更多”重试。详情见 /var/log/wpl-ubuntu-setup.log。",
                         Some("connect") => "请检查登录和 sudo 密码，再从“更多”重试。",
                         _ => "可从“更多”重试，客机日志见 /var/log/wpl-ubuntu-setup.log。",
                     }

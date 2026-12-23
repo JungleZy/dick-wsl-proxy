@@ -18,6 +18,8 @@ const SCRIPT: &[u8] = concat!(
     "\n",
     include_str!("ubuntu_display.py"),
     "\n",
+    include_str!("ubuntu_input.py"),
+    "\n",
     include_str!("ubuntu_setup.py"),
 )
 .as_bytes();
@@ -215,7 +217,7 @@ mod tests {
 
     #[test]
     fn enhanced_progress_is_desktop_only() {
-        for step in ["display", "display_ready"] {
+        for step in ["display", "display_ready", "pinyin"] {
             assert!(valid_progress("desktop", step));
             assert!(!valid_progress("headless", step));
         }

@@ -22,6 +22,8 @@ Windows desktop app `wsl-proxy-desktop` · controller and CLI `wsl-proxyctl`
 
 **To use Hyper-V**, enable it in Windows and create a VM in the desktop app. The wizard currently accepts the official Ubuntu 26.04.1 Desktop amd64 ISO. Installation runs with the network adapter disconnected and shuts down the VM when complete. You can leave the residential proxy blank and configure it later in the editor. Update both the desktop and Hyper-V components before enabling dynamic memory. See the [Hyper-V guide and test notes in Chinese](docs/plans/hyperv/README.md). The rest of this guide focuses on WSL2.
 
+The wizard enables Ubuntu optimization by default. The first successful proxy session sets up **Fcitx5 and Rime Ice** on Ubuntu Desktop. For an existing VM, update both components, start a new proxy session and choose **更多 → 优化 Ubuntu**. Close Firefox first. This runs the full setup, which configures Ghostty, makes Chrome the default browser and removes Firefox. Use `Ctrl + Space` to toggle the input method and left `Shift` to switch between Chinese and English. If running apps still use the old settings, sign out of Ubuntu and back in.
+
 | Overview | Getting started | Reference | Development |
 | --- | --- | --- | --- |
 | [What it does](#what-it-does) | [Requirements](#requirements) | [Policy reference](#policy-reference) | [Building from source](#building-from-source) |

@@ -22,6 +22,8 @@ Windows 桌面端 `wsl-proxy-desktop` · 控制器与命令行 `wsl-proxyctl`
 
 **使用 Hyper-V** 时，请在已启用 Hyper-V 的 Windows 上，从桌面端新建虚拟机。向导当前支持 Ubuntu 26.04.1 Desktop amd64 官方 ISO。安装时网卡断开，完成后自动关机。可以先留空住宅代理，之后通过「更多 → 编辑」配置。启动接管后，点击关机按钮左侧的「进入」即可打开控制台。
 
+新建页默认勾选「首次接管后自动优化 Ubuntu」。桌面版会为登录账号配置 **Fcitx5 + 雾凇拼音**。已有虚拟机请同时更新桌面端和 Hyper-V 后台，重新接管后选择「更多 → 优化 Ubuntu」。这会执行完整优化，包括配置 Ghostty、把 Chrome 设为默认浏览器并卸载 Firefox，请先退出 Firefox。默认按 `Ctrl + 空格` 切换输入法，按左 `Shift` 切换中英文。已打开的应用如未生效，请注销并重新登录 Ubuntu。
+
 使用动态内存或 Intel GPU-P 前请同时更新桌面和 Hyper-V 后台。GPU-P 默认关闭，可以在新建时或关机后通过「更多 → 编辑」切换。受管虚拟机创建时或下次离线调整硬件、启动时会关闭客机安全启动，无论是否启用 GPU-P。Windows 宿主机的安全启动设置保持不变。详见 [Hyper-V 使用与验证记录](docs/plans/hyperv/README.md)。下文主要介绍 WSL2。
 
 | 了解 | 上手 | 参考 | 开发 |
