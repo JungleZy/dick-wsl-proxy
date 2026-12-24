@@ -2,6 +2,15 @@
 
 **后续安排**见[代理隔离与后续计划](后续计划.md)。第十五阶段第 1、2 项已完成，第 3 至 5 项暂缓。
 
+## 2026-12-24 · GPU-P 下分开配置桌面合成和应用渲染
+
+- 现场复现增强会话画面冻结。独立 SSH 和系统服务仍响应，Wayland 往返、GNOME Shell 属性读取和 Mutter 显示请求均超时。两次调用栈显示 GNOME Shell 主线程在更新纹理时通过 Mesa 进入互斥锁等待，锁持有者正是该线程。此次定位到使用 D3D12 时的自锁，尚未确定具体驱动缺陷。
+- [GPU-P 安装程序](../../../src/controller/hyperv/gpu/install.py)和[优化 Ubuntu](../../../src/controller/hyperv/ubuntu_setup.py)共用[桌面配置](../../../src/controller/hyperv/gpu/desktop.py)。启用 GPU-P 即会准备配置，不依赖新建时勾选自动优化。安装脚本纳入控制器已有的准备记录摘要。后台升级后，已开启 GPU-P 的虚拟机下次启动可能需要额外一次断网准备。
+- 受管启动标记和图形设备同时存在时，systemd 用户生成器为 GNOME Shell 和增强会话交接服务指定 [Mesa 软件渲染](https://docs.mesa3d.org/envvars.html#envvar-GALLIUM_DRIVER)。桌面合成会增加 CPU 开销。用户会话仍向应用提供 D3D12 和 Intel 驱动。关闭 GPU-P 重新启动后，原生内核不生成这些覆盖项。
+- 由 GNOME Shell 直接启动的应用也可能继承软件渲染。仅在这个服务中指定 [GLib 的 GIO 启动入口](https://github.com/GNOME/glib/blob/main/gio/gdesktopappinfo.c)，恢复受管 GPU 环境，清除启动入口变量，再将参数交回发行版的 `gio-launch-desktop`。该入口属于 GLib 内部实现，发行版升级后需复测。Chrome 入口独立恢复驱动设置，继续优先使用 XWayland。保留管理员和用户自定义的桌面文件。应用是否实际使用核显还取决于渲染后端和自身设置。
+- 已有虚拟机同时更新桌面端和 Hyper-V 后台，在新的接管会话执行「更多 → 优化 Ubuntu」。GPU-P 桌面在下载其他软件前更新配置。若登录账号的 systemd 已运行，会重新加载生成器，保留当前桌面和接管。已经登录时请保存工作，注销后重新登录 Ubuntu。无桌面或未启用 GPU-P 时跳过该步骤。优化仍会配置终端、输入法和浏览器，并在 Chrome 设为默认浏览器后卸载 Firefox。
+- 在 Ubuntu 26.04.1 客机的独立目录核对新装和两次更新的脚本内容，验证 systemd 能为 `org.gnome.Shell@ubuntu.service` 读取模板配置。在同一 Wayland 会话，桌面环境测试返回 llvmpipe，分别通过 GIO 桌面文件和 systemd 启动的 EGL 测试返回 Intel Arc B370 并打开 `/dev/dxg`。临时 Chrome 的页面合成、栅格化和 WebGL 已启用，WebGL 2 绘制回读正确。模拟无启动标记、错误标记及设备缺失均未生成覆盖项。未在日常虚拟机上重跑整套优化或切换内核。
+
 ## 2026-12-23 · Ubuntu 桌面默认使用 Fcitx5 和雾凇拼音
 
 - 新建页默认勾选「首次接管后自动优化 Ubuntu」。已有虚拟机同时更新桌面和 Hyper-V 后台，在新一次接管后选择「更多 → 优化 Ubuntu」。两处共用同一个优化任务，都会配置终端、浏览器和输入法，关闭 Firefox 后再执行。无桌面系统跳过这些步骤。命令行创建仍需显式预约优化。

@@ -24,6 +24,8 @@ Windows desktop app `wsl-proxy-desktop` · controller and CLI `wsl-proxyctl`
 
 The wizard enables Ubuntu optimization by default. The first successful proxy session sets up **Fcitx5 and Rime Ice** on Ubuntu Desktop. For an existing VM, update both components, start a new proxy session and choose **更多 → 优化 Ubuntu**. Close Firefox first. This runs the full setup, which configures Ghostty, makes Chrome the default browser and removes Firefox. Use `Ctrl + Space` to toggle the input method and left `Shift` to switch between Chinese and English. If running apps still use the old settings, sign out of Ubuntu and back in.
 
+With Intel GPU-P enabled, the GNOME compositor uses software rendering by default. Chrome and other compatible applications can still use the GPU. To apply this change to an existing GPU-P desktop, run **更多 → 优化 Ubuntu**, save your work, then sign out of Ubuntu and sign back in. Reconnecting to the same enhanced session keeps the old compositor running.
+
 | Overview | Getting started | Reference | Development |
 | --- | --- | --- | --- |
 | [What it does](#what-it-does) | [Requirements](#requirements) | [Policy reference](#policy-reference) | [Building from source](#building-from-source) |

@@ -297,7 +297,7 @@ impl Desktop {
                 "hyperv-ubuntu-setup",
                 format!("优化 {} 的 Ubuntu", self.vm.name),
                 "开始优化",
-                "使用这台虚拟机的 sudo 账号安装 Hyper-V 集成和命令行工具。支持 HvSocket 的 Ubuntu GNOME 桌面会配置增强会话。桌面版将切换到 Fcitx5 + 雾凇拼音，保留个人词库，配置 Ghostty，设 Chrome 为默认浏览器后卸载 Firefox。请关闭 Firefox 并保持接管。若输入法未生效，请注销后重新登录 Ubuntu。无桌面系统跳过图形组件。",
+                "使用虚拟机的 sudo 账号安装集成和命令行工具。支持 HvSocket 的 GNOME 桌面会配置增强会话。启用 GPU-P 时，GNOME 桌面改用软件渲染，应用仍可使用核显。桌面版会配置 Ghostty 和 Fcitx5 + 雾凇拼音，保留个人词库，设 Chrome 为默认浏览器后卸载 Firefox。请先关闭 Firefox 并保持接管。完成后注销并重新登录 Ubuntu 以应用桌面设置。无桌面系统跳过图形组件。",
             ),
             _ => return,
         };

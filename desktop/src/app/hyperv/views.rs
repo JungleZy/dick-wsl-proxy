@@ -106,6 +106,7 @@ impl Machine {
         let step = match state["step"].as_str() {
             Some("packages") => "软件源和命令行工具",
             Some("integration") => "Hyper-V 集成工具",
+            Some("gpu_desktop") => "GPU-P 桌面渲染与应用加速",
             Some("display") => "GNOME 增强会话与动态分辨率",
             Some("display_ready") => "增强会话服务已就绪",
             Some("terminal") => "Ghostty 和字体",
@@ -124,13 +125,24 @@ impl Machine {
             "running" if live.is_some() => {
                 (TEAL, format!("{edition} 优化中 · {step}。请保持接管。"))
             }
-            "done" if state["enhanced"] == true => (
-                MUTED,
-                format!(
-                    "{edition} · 优化已完成。在控制台选择“查看 → 增强会话”，登录后拖动窗口边角可调整分辨率。"
-                ),
-            ),
-            "done" => (MUTED, format!("{edition} · 使用优化已完成")),
+            "done" => {
+                let mut message = format!("{edition} · 优化已完成。");
+                if state["gpu_desktop"] == true
+                    && self.sample.as_ref().is_some_and(|s| {
+                        s.run.is_some() && s.run.as_deref() == state["run"].as_str()
+                    })
+                {
+                    message.push_str(
+                        "GPU-P 桌面设置已更新。若已登录，请保存工作、注销后重新登录 Ubuntu。",
+                    );
+                }
+                if state["enhanced"] == true {
+                    message.push_str(
+                        "在控制台选择“查看 → 增强会话”，登录后拖动窗口边角可调整分辨率。",
+                    );
+                }
+                (MUTED, message)
+            }
             "running" | "interrupted" => (
                 AMBER,
                 format!("{edition} 上次优化中断，接管后可从“更多”重试。"),
@@ -140,6 +152,8 @@ impl Machine {
                 format!(
                     "{edition} 优化未完成 · {step}。{}",
                     match state["step"].as_str() {
+                        Some("gpu_desktop") =>
+                            "请检查 GPU-P 驱动和客机日志 /var/log/wpl-ubuntu-setup.log，再从“更多”重试。",
                         Some("display") =>
                             "可继续使用基本会话。请检查远程登录服务是否已被占用，或从“更多”重试。",
                         Some("firefox") => "请先关闭 Firefox，再从“更多”重试。",

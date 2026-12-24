@@ -22,15 +22,6 @@ def require(ok):
         raise RuntimeError("unsupported GPU-P configuration")
 
 
-def write(path, data, mode=0o755):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        f.write(data.encode())
-        os.fchmod(f.fileno(), mode)
-    os.replace(f.name, path)
-
-
 def receive(stream, directory, files):
     for name, size, _ in files:
         require(name in ("kernel", "artifacts.vhd") or
@@ -65,29 +56,6 @@ def install_modules(tmp, version):
         run("umount", source)
 
 
-def desktop_integration():
-    write("/etc/systemd/user-generators/80-wpl-gpu", """#!/bin/sh
-# GNOME Remote Desktop 50.2 crashes on its EGL thread when forced onto D3D12.
-# Keep the compositor and clients on the GPU. Only the RDP bridge uses Mesa software.
-grep -qw wpl_gpu=1 /proc/cmdline || exit 0
-dir="$1/gnome-remote-desktop-handover.service.d"
-mkdir -p "$dir" || exit 1
-cat >"$dir/80-wpl-gpu.conf" <<'WPL'
-[Service]
-Environment=GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1
-UnsetEnvironment=MESA_D3D12_DEFAULT_ADAPTER_NAME LD_LIBRARY_PATH
-WPL
-""")
-    write("/usr/local/libexec/wpl-gpu-chrome", """#!/bin/sh
-if [ -n "$DISPLAY" ] && [ -n "$WAYLAND_DISPLAY" ] && [ -c /dev/dxg ] &&
-    grep -qw wpl_gpu=1 /proc/cmdline; then
-    set -- --ozone-platform=x11 "$@"
-fi
-exec /usr/bin/google-chrome-stable "$@"
-""")
-    gpu_chrome()
-
-
 def graphics(tmp, driver, version):
     base = Path("/usr/lib/wsl")
     for directory in (base, base / "lib", base / "drivers", base / "drivers" / driver):
@@ -98,14 +66,14 @@ def graphics(tmp, driver, version):
         os.replace(file, base / target / file.name)
     # Neither native Ubuntu nor a machine copied from this disk inherits GPU
     # environment variables. GDM and GNOME start their own user managers.
-    write("/etc/systemd/user-environment-generators/80-wpl-gpu", f"""#!/bin/sh
-grep -qw wpl_gpu=1 /proc/cmdline && [ -c /dev/dxg ] || exit 0
+    gpu_write(GPU_ENVIRONMENT, f"""#!/bin/sh
+{GPU_BOOT} || exit 0
 echo GALLIUM_DRIVER=d3d12
 echo MESA_D3D12_DEFAULT_ADAPTER_NAME=Intel
 echo LD_LIBRARY_PATH=/usr/lib/wsl/lib:/usr/lib/wsl/drivers/{driver}
 """)
-    desktop_integration()
-    write("/usr/local/libexec/wpl-gpu-check", f"""#!/bin/sh
+    gpu_desktop()
+    gpu_write("/usr/local/libexec/wpl-gpu-check", f"""#!/bin/sh
 set -eu
 grep -qw wpl_gpu=1 /proc/cmdline || exit 0
 [ "$(uname -r)" = "{version}" ]
@@ -115,8 +83,8 @@ modprobe hyperv_fb || :
 for n in $(seq 1 50); do [ -c /dev/dxg ] && exit 0; sleep .1; done
 exit 1
 """)
-    write("/etc/systemd/system/hv0.service.d/80-wpl-gpu.conf",
-          "[Service]\nExecStartPre=/usr/local/libexec/wpl-gpu-check\n", 0o644)
+    gpu_write("/etc/systemd/system/hv0.service.d/80-wpl-gpu.conf",
+              "[Service]\nExecStartPre=/usr/local/libexec/wpl-gpu-check\n", 0o644)
 
 
 def boot(tmp, version, part, fsid):
@@ -142,7 +110,7 @@ fi
 WPL
 """
     old = script.read_bytes() if script.is_file() else None
-    write(script, text)
+    gpu_write(script, text)
     try:
         config = tmp / "grub.cfg"
         run("grub-mkconfig", "-o", config)

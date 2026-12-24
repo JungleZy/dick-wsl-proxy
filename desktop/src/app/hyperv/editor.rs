@@ -100,7 +100,7 @@ impl MemoryFields {
                     }
                 })))
             .child(div().text_sm().text_color(rgb(MUTED)).child(if self.gpu_p {
-                "需要受支持的 Intel 核显和本机 WSL 内核。首次启动会断网准备驱动并重启，关闭后使用 Ubuntu 原生内核。"
+                "需要受支持的 Intel 核显和本机 WSL 内核。GNOME 桌面使用软件渲染，Chrome 和支持加速的应用使用核显。首次启动会断网准备驱动并重启，关闭后使用 Ubuntu 原生内核。"
             } else {
                 "使用 Ubuntu 原生内核。虚拟机安全启动保持关闭。"
             }))

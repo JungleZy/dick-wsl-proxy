@@ -49,9 +49,8 @@ enum Update {
 fn valid_progress(edition: &str, step: &str) -> bool {
     match step {
         "packages" | "integration" | "complete" => matches!(edition, "desktop" | "headless"),
-        "display" | "display_ready" | "terminal" | "pinyin" | "chrome" | "defaults" | "firefox" => {
-            edition == "desktop"
-        }
+        "gpu_desktop" | "display" | "display_ready" | "terminal" | "pinyin" | "chrome"
+        | "defaults" | "firefox" => edition == "desktop",
         _ => false,
     }
 }
@@ -188,6 +187,9 @@ impl Job {
                         if step == "display_ready" {
                             self.state["enhanced"] = json!(true);
                         }
+                        if step == "gpu_desktop" {
+                            self.state["gpu_desktop"] = json!(true);
+                        }
                         self.state["edition"] = json!(edition);
                         self.state["step"] = json!(step);
                         changed = true;
@@ -217,7 +219,7 @@ mod tests {
 
     #[test]
     fn enhanced_progress_is_desktop_only() {
-        for step in ["display", "display_ready", "pinyin"] {
+        for step in ["gpu_desktop", "display", "display_ready", "pinyin"] {
             assert!(valid_progress("desktop", step));
             assert!(!valid_progress("headless", step));
         }

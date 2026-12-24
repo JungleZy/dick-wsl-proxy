@@ -12,8 +12,8 @@ from pathlib import Path
 
 # The controller prepends the helper and its C source for isolated execution
 # from stdin. Local tests import the same helper from this directory.
-if "gpu_chrome" not in globals():
-    from gpu.desktop import gpu_chrome
+if "gpu_desktop" not in globals():
+    from gpu.desktop import gpu_chrome, gpu_desktop
 if "UbuntuDisplay" not in globals():
     from ubuntu_display import UbuntuDisplay
 if "UbuntuInput" not in globals():
@@ -74,6 +74,16 @@ def gpu_kernel(release):
     return (release.endswith("-microsoft-standard-WSL2")
             and "wpl_gpu=1" in Path("/proc/cmdline").read_text().split()
             and Path("/dev/dxg").is_char_device())
+
+
+def reload_gpu_units():
+    # SSH can keep the user manager alive across a graphical logout. Reload
+    # the generators without terminating the running Wayland session.
+    runtime = Path("/run/user") / str(os.getuid())
+    if (runtime / "bus").is_socket():
+        os.environ.update(XDG_RUNTIME_DIR=str(runtime),
+                          DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
+        run("systemctl", "--user", "daemon-reload")
 
 
 def login():
@@ -274,6 +284,15 @@ def main():
     def stage(name):
         print(kind, name, flush=True)
         print(f"\n[{kind} {name}]", file=sys.stderr, flush=True)
+
+    if kind == "desktop" and gpu_kernel(os.uname().release):
+        stage("gpu_desktop")
+        try:
+            gpu_desktop()
+            as_login(user, reload_gpu_units)
+        except Exception:
+            traceback.print_exc()
+            failed.append("gpu_desktop")
 
     stage("packages")
     run(*APT, "update")

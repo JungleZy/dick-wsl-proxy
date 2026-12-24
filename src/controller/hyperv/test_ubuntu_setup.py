@@ -30,9 +30,10 @@ class UbuntuSetup(unittest.TestCase):
             with patch.dict("os.environ", {"DISPLAY": ":0"}), patch.object(setup, "installed", return_value=False):
                 self.assertEqual(setup.edition(), "headless")
 
-    def exercise(self, kind, failed=None, gnome=False):
+    def exercise(self, kind, failed=None, gnome=False, gpu=False):
         self.actions = MagicMock()
         self.actions.edition.return_value = kind
+        self.actions.gpu_kernel.return_value = gpu
         self.actions.UbuntuDisplay.supported.return_value = gnome
         if failed == "display":
             self.actions.UbuntuDisplay.return_value.setup.side_effect = RuntimeError("display failed")
@@ -40,6 +41,7 @@ class UbuntuSetup(unittest.TestCase):
             getattr(self.actions, failed).side_effect = RuntimeError("unavailable")
         self.actions.as_login.side_effect = lambda user, fn: fn()
         names = ("os", "login", "edition", "run", "install", "integrate", "as_login", "UbuntuDisplay",
+                 "gpu_kernel", "gpu_desktop", "reload_gpu_units",
                  "configure_terminal", "configure_pinyin", "install_chrome",
                  "configure_browser", "remove_firefox", "gpu_chrome")
         with patch.multiple(setup, **{n: getattr(self.actions, n) for n in names}):
@@ -48,17 +50,43 @@ class UbuntuSetup(unittest.TestCase):
                 return progress.getvalue().splitlines()
 
     def test_no_graphics_or_browser_changes_on_server(self):
-        self.assertEqual(self.exercise("headless", gnome=True),
+        self.assertEqual(self.exercise("headless", gnome=True, gpu=True),
                          ["headless packages", "headless integration", "headless complete"])
         self.actions.integrate.assert_called_once_with()
         self.actions.install.assert_called_once_with(
             "ca-certificates", "curl", "git", "bash-completion", "tmux", "unzip")
         self.actions.as_login.assert_not_called()
+        self.actions.gpu_desktop.assert_not_called()
         self.actions.configure_pinyin.assert_not_called()
         self.actions.install_chrome.assert_not_called()
         self.actions.remove_firefox.assert_not_called()
         self.actions.UbuntuDisplay.supported.assert_not_called()
         self.actions.UbuntuDisplay.assert_not_called()
+
+    def test_online_optimization_refreshes_only_gpu_desktops_before_downloads(self):
+        self.assertNotIn("desktop gpu_desktop", self.exercise("desktop", gnome=True))
+        self.actions.gpu_desktop.assert_not_called()
+        self.actions.reload_gpu_units.assert_not_called()
+        steps = self.exercise("desktop", gnome=True, gpu=True)
+        self.assertEqual(steps[:2], ["desktop gpu_desktop", "desktop packages"])
+        self.actions.gpu_desktop.assert_called_once_with()
+        self.actions.as_login.assert_any_call(self.actions.login.return_value, self.actions.reload_gpu_units)
+        self.actions.reload_gpu_units.assert_called_once_with()
+        self.actions.gpu_chrome.assert_called_once_with()
+        self.assertEqual(steps[-1], "desktop complete")
+        with self.assertRaises(SystemExit):
+            self.exercise("desktop", failed="gpu_desktop", gpu=True)
+        self.actions.reload_gpu_units.assert_not_called()
+
+    def test_running_desktop_only_reloads_generated_units_without_logout(self):
+        with patch.object(setup, "os") as os, patch.object(setup, "run") as run, \
+                patch.object(Path, "is_socket", return_value=False) as active:
+            os.getuid.return_value = 1000
+            setup.reload_gpu_units()
+            run.assert_not_called()
+            active.return_value = True
+            setup.reload_gpu_units()
+            run.assert_called_once_with("systemctl", "--user", "daemon-reload")
 
     def test_only_matching_gnome_guests_announce_a_ready_display(self):
         self.assertNotIn("desktop display", self.exercise("desktop"))
@@ -404,27 +432,49 @@ class UbuntuDisplayTests(unittest.TestCase):
             setup.gpu_chrome(root)
             self.assertEqual(target.read_text(), "local customization")
 
-    def test_gpu_payload_limits_software_rendering_to_handover(self):
+    def test_gpu_install_and_optimization_publish_the_same_desktop_rules(self):
         folder = Path(__file__).parent / "gpu"
         payload = (folder / "desktop.py").read_text() + "\n" + (folder / "install.py").read_text()
         env = {"__name__": "isolated"}
-        with patch("os.umask"):
+        with patch("os.umask"), patch.dict("os.environ"):
             exec(compile(payload, "gpu/install.py", "exec"), env)
-        files = {}
-        env["write"] = files.__setitem__
-        env["gpu_chrome"] = Mock()
-        env["desktop_integration"]()
-        generator = files["/etc/systemd/user-generators/80-wpl-gpu"]
-        self.assertIn("grep -qw wpl_gpu=1 /proc/cmdline || exit 0", generator)
-        self.assertIn("gnome-remote-desktop-handover.service.d", generator)
-        self.assertIn("GALLIUM_DRIVER=llvmpipe", generator)
-        self.assertNotIn("gnome-shell.service", generator)
-        launcher = files["/usr/local/libexec/wpl-gpu-chrome"]
-        self.assertIn('grep -qw wpl_gpu=1 /proc/cmdline', launcher)
-        self.assertIn('[ -c /dev/dxg ]', launcher)
-        self.assertIn('set -- --ozone-platform=x11 "$@"', launcher)
-        self.assertIn('exec /usr/bin/google-chrome-stable "$@"', launcher)
-        env["gpu_chrome"].assert_called_once_with()
+        self.assertIn("gpu_desktop", env["graphics"].__code__.co_names)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            user_env = root / "etc/systemd/user-environment-generators/80-wpl-gpu"
+            units = root / "etc/systemd/user-generators/80-wpl-gpu"
+            gio = root / "usr/local/libexec/wpl-gpu-launch"
+            chrome = root / "usr/local/libexec/wpl-gpu-chrome"
+            with self.assertRaisesRegex(RuntimeError, "environment generator missing"):
+                setup.gpu_desktop(root)
+            self.assertFalse(units.exists())
+            user_env.parent.mkdir(parents=True)
+            user_env.write_text("echo GALLIUM_DRIVER=d3d12\n")
+            user_env.chmod(0o755)
+            env["gpu_desktop"](root)
+            expected = [file.read_bytes() for file in (units, gio, chrome)]
+            units.write_text("old handover only")
+            chrome.write_text("old launcher")
+            for _ in range(2):
+                setup.gpu_desktop(root)
+                self.assertEqual(expected, [file.read_bytes() for file in (units, gio, chrome)])
+                self.assertEqual(user_env.read_text(), "echo GALLIUM_DRIVER=d3d12\n")
+            generator, apps, launcher = (file.read_text() for file in (units, gio, chrome))
+            for script in (generator, apps, launcher):
+                self.assertIn(env["GPU_BOOT"], script)
+            self.assertIn("gnome-remote-desktop-handover.service", generator)
+            self.assertIn("org.gnome.Shell@.service", generator)
+            self.assertIn("GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1", generator)
+            self.assertIn("GIO_LAUNCH_DESKTOP=/usr/local/libexec/wpl-gpu-launch", generator)
+            for script in (apps, launcher):
+                self.assertIn("unset LIBGL_ALWAYS_SOFTWARE", script)
+                self.assertIn("export GALLIUM_DRIVER=d3d12", script)
+                self.assertIn(env["GPU_ENVIRONMENT"], script)
+                self.assertNotIn("eval ", script)
+            self.assertIn('unset GIO_LAUNCH_DESKTOP', apps)
+            self.assertIn('exec "$gio" "$@"', apps)
+            self.assertIn('set -- --ozone-platform=x11 "$@"', launcher)
+            self.assertIn('exec /usr/bin/google-chrome-stable "$@"', launcher)
 
     def test_the_embedded_payload_runs_without_importing_files_from_disk(self):
         folder = Path(__file__).parent
@@ -435,12 +485,14 @@ class UbuntuDisplayTests(unittest.TestCase):
                   + (folder / "ubuntu_input.py").read_text() + "\n"
                   + (folder / "ubuntu_setup.py").read_text())
         env = {"__name__": "isolated"}
-        with patch.dict(sys.modules, {"pwd": Mock(), "ubuntu_display": None, "ubuntu_input": None}):
+        with patch.dict(sys.modules, {"pwd": Mock(), "ubuntu_display": None, "ubuntu_input": None,
+                                     "gpu.desktop": None}):
             exec(compile(script, "ubuntu_setup.py", "exec"), env)
         self.assertEqual(env["DISPLAY_SOURCE"], module)
         self.assertEqual(env["UbuntuDisplay"].module_source(), module)
         self.assertIn("INFO_TYPE_LOGON_PLAIN_NOTIFY", module)
         self.assertIn("UbuntuDisplay", env)
+        self.assertIn("gpu_desktop", env)
         self.assertIn("fcitx5-rime", env["UbuntuInput"].packages)
 
 
