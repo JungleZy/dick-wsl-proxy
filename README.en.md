@@ -26,6 +26,8 @@ The wizard enables Ubuntu optimization by default. The first successful proxy se
 
 With Intel GPU-P enabled, the GNOME compositor uses software rendering by default. Chrome and other compatible applications can still use the GPU. To apply this change to an existing GPU-P desktop, run **更多 → 优化 Ubuntu**, save your work, then sign out of Ubuntu and sign back in. Reconnecting to the same enhanced session keeps the old compositor running.
 
+If the residential proxy becomes unavailable during an active Hyper-V session, **断网重试中** means the desktop and terminal stay up while application traffic is blocked. The controller waits 5, 10 and 20 seconds after successive failures, then 30 seconds after each further failure. Traffic resumes automatically when both DNS transports and the original residential exit pass verification. If the exit IP changes, the VM stays isolated. After confirming the change, save your work, shut down and start a new proxy session to verify the new exit.
+
 | Overview | Getting started | Reference | Development |
 | --- | --- | --- | --- |
 | [What it does](#what-it-does) | [Requirements](#requirements) | [Policy reference](#policy-reference) | [Building from source](#building-from-source) |

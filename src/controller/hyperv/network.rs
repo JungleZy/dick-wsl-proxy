@@ -1,7 +1,8 @@
 //! Live checks run in the session owner so a separate probe cannot bypass
 //! the selected VM's forwarding path or mistake another exit for its own.
 use super::{
-    Link, REG, Registration, Runtime, Target, UdpReadiness, check_exit_while,
+    DNS_TCP_DOWN, DNS_UDP_DOWN, EXIT_CHANGED, EXIT_DOWN, Link, REG, Registration, Runtime, Target,
+    UdpReadiness, check_exit_while,
     desktop::{
         Observation, Phase,
         catalog::{self, Entry},
@@ -316,6 +317,20 @@ fn refresh_udp(
     })
 }
 
+pub(super) fn outage(report: &Value) -> Option<&'static str> {
+    if report["exit_changed"] == true {
+        Some(EXIT_CHANGED)
+    } else if report["dns_udp"] != true {
+        Some(DNS_UDP_DOWN)
+    } else if report["dns_tcp"] != true {
+        Some(DNS_TCP_DOWN)
+    } else if report["exit"] != true {
+        Some(EXIT_DOWN)
+    } else {
+        None
+    }
+}
+
 pub(super) fn probe(
     job: &Job,
     link: &Link,
@@ -362,7 +377,11 @@ pub(super) fn probe(
     let started = Instant::now();
     let verified = match check_exit_while(link, runtime, ip, &mut pulse) {
         Ok(_) => true,
-        Err(e) if e == "vm_guest_exit_unavailable" => false,
+        Err(e) if e == EXIT_DOWN => false,
+        Err(e) if e == EXIT_CHANGED => {
+            report["exit_changed"] = json!(true);
+            false
+        }
         Err(e) => return Err(e),
     };
     report["exit"] = json!(verified);
@@ -376,6 +395,20 @@ pub(super) fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_diagnostics_cannot_clear_an_outage() {
+        let mut report = json!({"exit":true});
+        assert_eq!(outage(&report), Some(DNS_UDP_DOWN));
+        report["dns_udp"] = json!(true);
+        assert_eq!(outage(&report), Some(DNS_TCP_DOWN));
+        report["dns_tcp"] = json!(true);
+        assert_eq!(outage(&report), None);
+        report["exit"] = json!(false);
+        assert_eq!(outage(&report), Some(EXIT_DOWN));
+        report["exit_changed"] = json!(true);
+        assert_eq!(outage(&report), Some(EXIT_CHANGED));
+    }
 
     #[test]
     fn a_later_diagnosis_cannot_authorize_an_abandoned_repair() {

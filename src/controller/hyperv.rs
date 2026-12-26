@@ -1102,7 +1102,8 @@ fn command(args: Args, run: String) -> Result<(), String> {
                                 "counters":counters,"active_tcp":info["active_tcp"],"isolation":isolation,
                                 "network_tools":true,"udp":runtime.udp_chain_refusal().is_none(), "dns_ms":ready.dns_latency_ms,
                                 "https":ready.https_status,"exit_checks":checks.confirmed,
-                                "exit_retry":checks.retry,"exit_recoveries":checks.recoveries}
+                                "exit_retry":checks.retry,"exit_recoveries":checks.recoveries,
+                                "exit_issue":checks.issue,"exit_retry_secs":checks.retry_secs(Instant::now())}
                         }),
                     )?;
                     next_sample = Instant::now() + Duration::from_secs(2);
@@ -1128,7 +1129,10 @@ fn command(args: Args, run: String) -> Result<(), String> {
             while !stop.exists() {
                 pulse(&checks, false)?;
                 #[cfg(windows)]
-                if let Some(job) = network::take(&root, &run, &target.vm_id) {
+                // Repeated diagnostics must not starve a scheduled recovery.
+                if (checks.retry == 0 || !checks.due(Instant::now(), false))
+                    && let Some(job) = network::take(&root, &run, &target.vm_id)
+                {
                     let mut keep_alive = || {
                         if stop.exists() {
                             return Err("vm_stop_requested".into());
@@ -1137,8 +1141,12 @@ fn command(args: Args, run: String) -> Result<(), String> {
                     };
                     // A repair must never activate a quarantined guest.
                     if checks.retry != 0 {
-                        let _ = job.reply(&root, json!({"phase":"active","guard":true,"repair":job.repair,
-                            "isolation":entry.vm_isolation(&runtime),"exit":false,"rechecking":true}));
+                        let _ = job.reply(
+                            &root,
+                            json!({"phase":"active","guard":true,"repair":job.repair,
+                            "isolation":entry.vm_isolation(&runtime),"exit":false,"rechecking":true,
+                            "exit_retry":checks.retry,"exit_issue":checks.issue}),
+                        );
                         continue;
                     }
                     let report = network::probe(
@@ -1154,15 +1162,13 @@ fn command(args: Args, run: String) -> Result<(), String> {
                     }
                     let mut report = report?;
                     checks.latency = report["exit_ms"].as_u64();
-                    if report["exit"] == true
-                        && report["dns_tcp"] == true
-                        && report["dns_udp"] == true
-                    {
+                    if let Some(reason) = network::outage(&report) {
+                        hold_for_checks(&link, &runtime, entry, &mark)?;
+                        checks.record(Instant::now(), Err(reason.into()))?;
+                        checks.notify(&target, &run);
+                    } else {
                         checks.record(Instant::now(), Ok(()))?;
                         sync_zone()?;
-                    } else {
-                        hold_for_checks(&link, &runtime, entry, &mark)?;
-                        checks.record(Instant::now(), Err("vm_guest_exit_unavailable".into()))?;
                     }
                     report["isolation"] = entry.vm_isolation(&runtime);
                     pulse(&checks, true)?;
@@ -1188,7 +1194,9 @@ fn command(args: Args, run: String) -> Result<(), String> {
                     };
                     let result = recheck_dns(&link, &runtime, &mut keep_alive)
                         .and_then(|()| check_exit_while(&link, &runtime, ip, &mut keep_alive));
-                    if matches!(&result, Err(e) if e == "vm_stop_requested") {
+                    if matches!(&result, Err(e) if e == "vm_stop_requested")
+                        || (result.is_ok() && stop.exists())
+                    {
                         break;
                     }
                     let recovering = checks.retry != 0;
@@ -1196,29 +1204,23 @@ fn command(args: Args, run: String) -> Result<(), String> {
                         .as_ref()
                         .ok()
                         .map(|_| started.elapsed().as_millis() as u64);
-                    if !recovering && matches!(&result, Err(e) if e == "vm_guest_exit_unavailable")
-                    {
+                    checks.record(Instant::now(), result.map(|_| ()))?;
+                    if !recovering && checks.retry != 0 {
                         hold_for_checks(&link, &runtime, entry, &mark)?;
                     }
-                    checks.record(Instant::now(), result.map(|_| ()))?;
                     if checks.retry == 0 {
                         sync_zone()?;
                         if recovering {
+                            if stop.exists() {
+                                break;
+                            }
                             allow_after_checks(&link, &runtime, entry, &mark)?;
                             #[cfg(windows)]
                             schedule::notice(&target, &run, "网络", "信息", "住宅出口重新核验通过");
                             event("exit_recovered", json!({"recoveries":checks.recoveries}));
                         }
                     } else {
-                        #[cfg(windows)]
-                        schedule::notice(
-                            &target,
-                            &run,
-                            "网络",
-                            "警告",
-                            "住宅出口暂不可达，已暂停业务，等待 DNS 和出口复核",
-                        );
-                        event("exit_retry", json!({"attempt":checks.retry}));
+                        checks.notify(&target, &run);
                     }
                     pulse(&checks, true)?;
                 }
@@ -1329,17 +1331,30 @@ fn recheck_dns(
         match link.probe_while(&action, &name, &mut pulse) {
             Ok(answer) if answer.trim() == "ok" && runtime.dns.probe_seen() => {}
             Err(e) if e != format!("guest_{action}_failed") => return Err(e),
-            _ => return Err("vm_guest_exit_unavailable".into()),
+            _ => {
+                return Err(if transport == "udp" {
+                    DNS_UDP_DOWN
+                } else {
+                    DNS_TCP_DOWN
+                }
+                .into());
+            }
         }
     }
     Ok(())
 }
 
+const DNS_UDP_DOWN: &str = "vm_guest_dns_udp_unavailable";
+const DNS_TCP_DOWN: &str = "vm_guest_dns_tcp_unavailable";
+const EXIT_DOWN: &str = "vm_guest_exit_unavailable";
+const EXIT_CHANGED: &str = "vm_guest_exit_changed";
+
 struct ExitChecks {
     latency: Option<u64>,
     next: Instant,
     confirmed: u64,
-    retry: usize,
+    retry: u64,
+    issue: Option<&'static str>,
     recoveries: u64,
 }
 
@@ -1352,6 +1367,7 @@ impl ExitChecks {
             latency: None,
             confirmed: 1,
             retry: 0,
+            issue: None,
             recoveries: 0,
         }
     }
@@ -1360,22 +1376,65 @@ impl ExitChecks {
         now >= self.next || (requested && self.retry == 0)
     }
 
+    fn retry_secs(&self, now: Instant) -> Option<u64> {
+        (self.retry != 0).then(|| self.next.saturating_duration_since(now).as_secs())
+    }
+
+    fn notify(&self, _target: &Target, _run: &str) {
+        // Keep the operation history usable even during a multi-day outage.
+        #[cfg(windows)]
+        if matches!(self.retry, 1 | 4) || self.retry.is_multiple_of(120) {
+            let reason = match self.issue {
+                Some(DNS_UDP_DOWN) => "住宅 UDP DNS 核验失败",
+                Some(DNS_TCP_DOWN) => "住宅 TCP DNS 核验失败",
+                Some(EXIT_CHANGED) => "公网出口与本次接管不符",
+                _ => "住宅 HTTPS 出口暂不可达",
+            };
+            schedule::notice(
+                _target,
+                _run,
+                "网络",
+                "警告",
+                &format!(
+                    "{reason}，已隔离业务网络，虚拟机保持运行，等待第 {} 次自动重试",
+                    self.retry
+                ),
+            );
+        }
+        event(
+            "exit_retry",
+            json!({"attempt":self.retry,"reason":self.issue}),
+        );
+    }
+
     fn record(&mut self, now: Instant, result: Result<(), String>) -> Result<(), String> {
         match result {
             Ok(()) => {
-                self.confirmed += 1;
-                self.recoveries += u64::from(self.retry != 0);
+                self.confirmed = self.confirmed.saturating_add(1);
+                self.recoveries = self.recoveries.saturating_add(u64::from(self.retry != 0));
                 self.retry = 0;
+                self.issue = None;
                 self.next = now + Self::INTERVAL;
             }
-            Err(e) if e == "vm_guest_exit_unavailable" => {
-                let Some(&delay) = [5, 10, 20].get(self.retry) else {
-                    return Err(e);
+            Err(e) => {
+                // Only completed negative network probes are recoverable.
+                // An unresponsive agent, lost guard or unsafe route still
+                // requires supervised disconnection.
+                let issue = [DNS_UDP_DOWN, DNS_TCP_DOWN, EXIT_DOWN, EXIT_CHANGED]
+                    .into_iter()
+                    .find(|&reason| reason == e)
+                    .ok_or(e)?;
+                self.issue = Some(issue);
+                self.latency = None;
+                let delay = match self.retry {
+                    0 => 5,
+                    1 => 10,
+                    2 => 20,
+                    _ => 30,
                 };
-                self.retry += 1;
+                self.retry = self.retry.saturating_add(1);
                 self.next = now + Duration::from_secs(delay);
             }
-            Err(e) => return Err(e),
         }
         Ok(())
     }
@@ -1408,16 +1467,18 @@ fn check_exit_while(
         let peer = remote
             .parse::<Ipv4Addr>()
             .map_err(|_| "vm_bad_exit_probe")?;
-        if runtime.policy.allows_ip(peer)
-            || runtime.dns.direct_alias(peer)?.is_some()
-            || seen.parse::<Ipv4Addr>().ok() != Some(ip)
-        {
+        if runtime.policy.allows_ip(peer) || runtime.dns.direct_alias(peer)?.is_some() {
             return Err("vm_residential_exit_mismatch".into());
+        }
+        // Never adopt a changed egress as the new baseline. Only a later
+        // authenticated response with the original IP may reopen the guest.
+        if seen.parse::<Ipv4Addr>().map_err(|_| "vm_bad_exit_probe")? != ip {
+            return Err(EXIT_CHANGED.into());
         }
         event("guest_exit", json!({"tls":true,"matches_baseline":true}));
         return Ok((peer, host));
     }
-    Err("vm_guest_exit_unavailable".into())
+    Err(EXIT_DOWN.into())
 }
 
 fn blocked(link: &Link, kind: &str, peer: Ipv4Addr) -> Result<(), String> {
@@ -1663,7 +1724,10 @@ mod shutdown_tests {
 
 #[cfg(test)]
 mod exit_tests {
-    use super::{Duration, ExitChecks, Failures, Instant};
+    use super::{
+        DNS_TCP_DOWN, DNS_UDP_DOWN, Duration, EXIT_CHANGED, EXIT_DOWN, ExitChecks, Failures,
+        Instant,
+    };
 
     #[test]
     fn dns_loss_and_repeated_tcp_failures_advance_checks_with_a_cooldown() {
@@ -1700,11 +1764,11 @@ mod exit_tests {
     }
 
     #[test]
-    fn guard_and_identity_failures_bypass_retries_and_outages_have_a_limit() {
+    fn guard_and_identity_failures_bypass_retries_even_while_offline() {
         let mut now = Instant::now();
         let mut checks = ExitChecks::new(now);
         let unavailable = || Err("vm_guest_exit_unavailable".to_owned());
-        for seconds in [5, 10, 20] {
+        for seconds in [5, 10, 20, 30, 30] {
             checks.record(now, unavailable()).unwrap();
             for reason in [
                 "vm_residential_exit_mismatch",
@@ -1712,7 +1776,10 @@ mod exit_tests {
                 "vm_probe_timeout",
                 "vm_guard_unconfirmed",
                 "vm_channel_lost",
+                "vm_channel_closed",
                 "vm_ingress_failed",
+                "vm_isolation_blocked",
+                "vm_stop_requested",
             ] {
                 assert_eq!(checks.record(now, Err(reason.into())).unwrap_err(), reason);
             }
@@ -1720,7 +1787,40 @@ mod exit_tests {
             assert!(!checks.due(now - Duration::from_millis(1), true));
             assert!(checks.due(now, false));
         }
-        assert_eq!(checks.record(now, unavailable()), unavailable());
+        assert_eq!(checks.retry, 5);
         assert_eq!(checks.confirmed, 1);
+    }
+
+    #[test]
+    fn long_outages_stay_isolated_until_a_complete_recheck() {
+        let mut now = Instant::now();
+        let mut checks = ExitChecks::new(now);
+        checks.latency = Some(10);
+        let outages = [DNS_UDP_DOWN, DNS_TCP_DOWN, EXIT_DOWN, EXIT_CHANGED];
+        for (i, issue) in outages.into_iter().cycle().take(3000).enumerate() {
+            checks.record(now, Err(issue.into())).unwrap();
+            let seconds = [5, 10, 20].get(i).copied().unwrap_or(30);
+            assert_eq!(checks.retry_secs(now), Some(seconds));
+            assert_eq!(checks.issue, Some(issue));
+            assert_eq!(checks.latency, None);
+            assert_eq!((checks.confirmed, checks.recoveries), (1, 0));
+            now += Duration::from_secs(seconds);
+            assert!(!checks.due(now - Duration::from_millis(1), true));
+            assert!(checks.due(now, false));
+        }
+        checks.retry = u64::MAX;
+        checks.record(now, Err(EXIT_DOWN.into())).unwrap();
+        assert_eq!(checks.retry, u64::MAX);
+        assert_eq!(checks.retry_secs(now), Some(30));
+        now += Duration::from_secs(30);
+        checks.record(now, Ok(())).unwrap();
+        assert_eq!(
+            (checks.confirmed, checks.retry, checks.recoveries),
+            (2, 0, 1)
+        );
+        assert_eq!(checks.issue, None);
+        assert_eq!(checks.retry_secs(now), None);
+        checks.record(now, Err(DNS_TCP_DOWN.into())).unwrap();
+        assert_eq!(checks.retry_secs(now), Some(5));
     }
 }

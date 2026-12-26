@@ -340,6 +340,7 @@ fn explanation(error: &str) -> &'static str {
         "vm_ingress_unavailable" => "专用入口不可用，请检查内部交换机和端口占用。",
         "vm_residential_exit_unavailable"
         | "vm_guest_exit_unavailable"
+        | "vm_guest_exit_changed"
         | "vm_residential_exit_mismatch" => {
             "住宅出口核验未通过，已停止本轮接管。请检查住宅代理后再试。"
         }
@@ -557,6 +558,12 @@ impl Machine {
     pub(super) fn running(&self) -> bool {
         self.phase() == Some(Phase::Active)
     }
+    pub(super) fn rechecking(&self) -> bool {
+        self.live().is_some_and(|live| {
+            live["exit_retry"].as_u64().unwrap_or(0) > 0
+                || live["isolation"]["dns"]["rechecking"] == true
+        })
+    }
     pub(super) fn local(&self) -> bool {
         self.phase() == Some(Phase::Local)
     }
@@ -596,6 +603,7 @@ impl Machine {
             Some(Phase::Idle) => "未接管",
             Some(Phase::DeletePending) => "删除未完成",
             Some(Phase::Starting) => "启动中",
+            Some(Phase::Active) if self.rechecking() => "断网重试中",
             Some(Phase::Active) => "接管中",
             Some(Phase::Local) => "仅本地",
             Some(Phase::Stopping) => "隔离中",

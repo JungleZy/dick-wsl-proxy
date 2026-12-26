@@ -15,10 +15,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 
-fn phase_badge(phase: Option<Phase>, label: impl Into<SharedString>) -> Div {
+fn phase_badge(phase: Option<Phase>, label: impl Into<SharedString>, rechecking: bool) -> Div {
     let (ink, bg) = match phase {
         Some(Phase::Idle) => (MUTED, SURFACE_SOFT),
-        Some(Phase::Active) => (TEAL, SUCCESS_BG),
+        Some(Phase::Active) if !rechecking => (TEAL, SUCCESS_BG),
         Some(Phase::Recover | Phase::Unconfirmed | Phase::DeletePending) | None => {
             (RUST, DANGER_BG)
         }
@@ -61,7 +61,7 @@ impl super::Fleet {
     }
     pub(crate) fn fleet_badge(&self) -> Div {
         let (phase, label) = self.headline();
-        phase_badge(phase, label)
+        phase_badge(phase, label, self.rows().any(Machine::rechecking))
     }
 }
 
@@ -204,7 +204,7 @@ impl Machine {
         )
     }
     pub(super) fn badge(&self) -> Div {
-        phase_badge(self.phase(), self.label())
+        phase_badge(self.phase(), self.label(), self.rechecking())
     }
     fn facts(&self) -> (&'static str, &'static str) {
         match self.phase() {
@@ -212,6 +212,7 @@ impl Machine {
                 ("上次确认已关机", "上次确认网卡已断开")
             }
             Some(Phase::Local) => ("运行中", "网卡已断开 · 仅本地"),
+            Some(Phase::Active) if self.rechecking() => ("运行中", "业务网络已隔离 · 自动重试"),
             Some(Phase::Active) => ("运行中", "专用网卡 · 客机保护正常"),
             Some(Phase::Recover | Phase::Unconfirmed) => ("待核实", "隔离未确认，请检查"),
             Some(Phase::Starting) => ("正在启动", "等待隔离和出口核验"),
@@ -606,11 +607,13 @@ impl Desktop {
 }
 
 fn network_section(vm: &Machine, isolation: &'static str) -> Div {
+    let waiting = vm.rechecking();
     let proxy = vm.sample.as_ref().map_or("未读取", |s| s.proxy.as_str());
     let details = vm.details.as_ref();
     let grid = || div().grid().grid_cols(3).gap_3().min_w_0();
     let mode = match vm.phase() {
         Some(Phase::Local) => "仅本地",
+        Some(Phase::Active) if waiting => "断网重试中",
         Some(Phase::Active) => "出口已核验",
         Some(Phase::Idle) if vm.local_start() => "未配置代理",
         Some(Phase::Idle) => "接管时同步时区",
@@ -632,7 +635,7 @@ fn network_section(vm: &Machine, isolation: &'static str) -> Div {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("网络接管"),
                 )
-                .child(phase_badge(vm.phase(), mode)),
+                .child(phase_badge(vm.phase(), mode, waiting)),
         )
         .child(
             grid()
@@ -678,6 +681,18 @@ fn network_section(vm: &Machine, isolation: &'static str) -> Div {
         network = network.child(account);
     }
     if let Some(live) = vm.live() {
+        if waiting {
+            let reason = match live["exit_issue"].as_str() {
+                Some("vm_guest_dns_udp_unavailable") => "UDP DNS 核验失败",
+                Some("vm_guest_dns_tcp_unavailable") => "TCP DNS 核验失败",
+                Some("vm_guest_exit_changed") => "公网出口与原住宅 IP 不符",
+                Some("vm_guest_exit_unavailable") => "住宅 HTTPS 出口暂不可达",
+                _ => "住宅网络正在复核",
+            };
+            network = network.child(div().text_sm().text_color(rgb(AMBER)).child(format!(
+                "{reason}。虚拟机保持运行，业务网络已隔离。DNS 和原住宅出口核验通过后自动恢复。"
+            )));
+        }
         let counters = &live["counters"];
         let n = |k: &str| counters[k].as_u64().unwrap_or(0);
         let traffic = &live["traffic"];
@@ -689,7 +704,11 @@ fn network_section(vm: &Machine, isolation: &'static str) -> Div {
         network = network.child(
             grid()
                 .child(info_cell(
-                    "公网出口 IP",
+                    if waiting {
+                        "待核验的原出口 IP"
+                    } else {
+                        "公网出口 IP"
+                    },
                     live["exit_ip"].as_str().unwrap_or("未上报").to_owned(),
                 ))
                 .child(info_cell(
@@ -715,19 +734,37 @@ fn network_section(vm: &Machine, isolation: &'static str) -> Div {
                     "出口核验",
                     match live["exit_retry"].as_u64().unwrap_or(0) {
                         0 => format!("{} 次一致", live["exit_checks"]),
-                        attempt => format!("暂时不可达，等待第 {attempt} 次重试"),
+                        attempt => match live["exit_retry_secs"].as_u64() {
+                            Some(0) => format!("第 {attempt} 次复核中"),
+                            Some(seconds) => format!("{seconds} 秒后第 {attempt} 次重试"),
+                            None => format!("等待第 {attempt} 次重试"),
+                        },
                     },
                 ))
                 .child(info_cell(
                     "普通 UDP",
-                    if live["udp"] == true {
+                    if !waiting && live["udp"] == true {
                         "经代理"
                     } else {
                         "已阻断"
                     },
                 ))
-                .child(info_cell("HTTPS", live["https"].to_string()))
-                .child(info_cell("DNS 延迟", format!("{} ms", live["dns_ms"])))
+                .child(info_cell(
+                    "HTTPS",
+                    if waiting {
+                        "已暂停".into()
+                    } else {
+                        live["https"].to_string()
+                    },
+                ))
+                .child(info_cell(
+                    "DNS 延迟",
+                    if waiting {
+                        "待复核".into()
+                    } else {
+                        format!("{} ms", live["dns_ms"])
+                    },
+                ))
                 .child(info_cell("活动 TCP", live["active_tcp"].to_string())),
         );
         if let Some(guard) = live.get("isolation") {

@@ -281,6 +281,7 @@ impl Fleet {
             Some(Phase::Unconfirmed | Phase::DeletePending) => 5,
             None => 4,
             Some(Phase::Starting | Phase::Stopping | Phase::Verifying) => 3,
+            Some(Phase::Active) if m.rechecking() => 3,
             Some(Phase::Active) => 2,
             Some(Phase::Local) => 1,
             Some(Phase::Idle) => 0,
@@ -289,7 +290,10 @@ impl Fleet {
         };
         let phase = first.phase();
         let label = if self.count() > 1 && phase != Some(Phase::Idle) {
-            let count = self.rows().filter(|m| m.phase() == phase).count();
+            let count = self
+                .rows()
+                .filter(|m| m.phase() == phase && m.rechecking() == first.rechecking())
+                .count();
             format!("{count} 台{}", first.label())
         } else {
             first.label().to_owned()
@@ -301,9 +305,16 @@ impl Fleet {
         if self.count() <= 1 {
             return label;
         }
-        let active = self.rows().filter(|v| v.running()).count();
+        let active = self
+            .rows()
+            .filter(|v| v.running() && !v.rechecking())
+            .count();
+        let waiting = self.rows().filter(|v| v.rechecking()).count();
         let local = self.rows().filter(|v| v.local()).count();
         let mut summary = format!("{} 台 · {active} 台接管 · {local} 台本地", self.count());
+        if waiting != 0 {
+            summary.push_str(&format!(" · {waiting} 台断网重试中"));
+        }
         if !matches!(phase, Some(Phase::Active | Phase::Idle | Phase::Local)) {
             summary.push_str(" · ");
             summary.push_str(&label);
@@ -905,6 +916,23 @@ mod tests {
             fleet.index = index;
             assert_eq!(fleet.headline(), (Some(Phase::Active), "1 台接管中".into()));
         }
+        fleet.items[0] = row("online", Phase::Active, 0);
+        fleet.items[1].sample.as_mut().unwrap().live["exit_retry"] = serde_json::json!(17);
+        assert!(fleet.items[1].running());
+        assert_eq!(
+            fleet.items[1].main_action(),
+            Some(super::super::Action::Stop)
+        );
+        assert_eq!(
+            fleet.headline(),
+            (Some(Phase::Active), "1 台断网重试中".into())
+        );
+        assert_eq!(
+            fleet.summary(),
+            "3 台 · 1 台接管 · 0 台本地 · 1 台断网重试中"
+        );
+        fleet.items[1].sample.as_mut().unwrap().live["exit_retry"] = serde_json::json!(0);
+        assert_eq!(fleet.headline(), (Some(Phase::Active), "2 台接管中".into()));
         fleet.items[0].sample.as_mut().unwrap().phase = Phase::Recover;
         assert_eq!(
             fleet.headline(),
