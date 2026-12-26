@@ -1064,6 +1064,11 @@ impl Resolver {
         let stale = count(&self.stats.stale_served);
         let misses = count(&self.stats.cache_misses);
         let lookups = hits.saturating_add(stale).saturating_add(misses);
+        let cache_hit_rate = if lookups == 0 {
+            None
+        } else {
+            Some(hits as f64 / lookups as f64)
+        };
         serde_json::json!({
             "cache_entries": usage.entries,
             "cache_limit_entries": cache::MAX_ENTRIES,
@@ -1072,7 +1077,7 @@ impl Resolver {
             "cache_evictions": usage.evictions,
             "cache_hits": hits,
             "cache_misses": misses,
-            "cache_hit_rate": (lookups != 0).then(|| hits as f64 / lookups as f64),
+            "cache_hit_rate": cache_hit_rate,
             "stale_served": stale,
             "active_direct": self.direct_slots.busy(),
             "direct_circuit": self.policy.direct_dns().map(|_| self.direct_circuit.report(Instant::now())),

@@ -172,8 +172,13 @@ impl ChainTiming {
     pub(super) fn snapshot(&self) -> Value {
         let state = super::lock(&self.0);
         let (latency, failures) = &*state;
+        let failure_rate = if latency.count == 0 {
+            None
+        } else {
+            Some(*failures as f64 / latency.count as f64)
+        };
         json!({"latency":latency.snapshot(), "attempts":latency.count, "failures":failures,
-               "failure_rate":(latency.count > 0).then(|| *failures as f64 / latency.count as f64)})
+               "failure_rate":failure_rate})
     }
 }
 
